@@ -1,0 +1,9 @@
+#!/bin/bash
+# starter 中转 LaunchAgent 的程序（8222 / 8223 共用）：只把目标 plist bootstrap 进当前用户 GUI domain。
+# 单独成文件是为了让“登录项与扩展 / 后台项目”列表显示 ccextra-starter 而不是 launchctl。
+# 用法: ccextra-starter <目标 plist 绝对路径>（由 install-starter.sh 写进 starter plist）
+if [ "$#" -ne 1 ]; then
+    echo "用法: $0 <target-plist>" >&2
+    exit 64
+fi
+exec /bin/launchctl bootstrap "gui/$(id -u)" "$1"

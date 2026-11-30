@@ -40,6 +40,12 @@ OFFICIAL_BIN_UPDATED=no
 OFFICIAL_LAUNCHD_DIR="${HOME}/Library/Application Support/ccextra/launchd"
 OFFICIAL_DST="${OFFICIAL_LAUNCHD_DIR}/${OFFICIAL_LABEL}.plist"
 OFFICIAL_LEGACY_DST="${HOME}/Library/LaunchAgents/${OFFICIAL_LABEL}.plist"
+# 中转 LaunchAgent(见 scripts/macos/install-starter.sh):由它 bootstrap 8223,不归属当前终端 App
+STARTER_SH="$SCRIPT_DIR/scripts/macos/install-starter.sh"
+OFFICIAL_STARTER_LABEL="com.wanghao.ccextra-official-starter"
+OFFICIAL_STARTER_SERVICE="${DOMAIN}/${OFFICIAL_STARTER_LABEL}"
+OFFICIAL_STARTER_DST="${HOME}/Library/LaunchAgents/${OFFICIAL_STARTER_LABEL}.plist"
+OFFICIAL_STARTER_LOG="$OFFICIAL_DIR/logs/ccextra.starter.log"
 # 匹配 launchd 拉起的绝对路径与手工 ./ccextra 两种命令行(转义路径正则元字符)
 OFFICIAL_CONFIG_RE=$(printf '%s' "$OFFICIAL_CONFIG" | sed 's/[.[\\*^$+?(){}|]/\\&/g')
 OFFICIAL_RE="ccextra --config ${OFFICIAL_CONFIG_RE}( |\$)"
@@ -193,6 +199,11 @@ official_stop() {
     if official_loaded; then
         echo "bootout $OFFICIAL_SERVICE"
         launchctl bootout "$OFFICIAL_SERVICE" 2>/dev/null || true
+        # bootout 异步完成后 launchd 才会释放 label；不等会撞上 kickstart/bootstrap 竞态
+        for _ in $(seq 1 20); do
+            official_loaded || break
+            sleep 0.1
+        done
     fi
     for _ in $(seq 1 20); do
         [ -z "$(official_pids)" ] && break
@@ -214,6 +225,11 @@ official_stop() {
     if [ "$remove_plist" = yes ] && [ -f "$OFFICIAL_DST" ]; then
         echo "removed: $OFFICIAL_DST"
         rm -f "$OFFICIAL_DST"
+    fi
+    if [ "$remove_plist" = yes ] && [ -f "$OFFICIAL_STARTER_DST" ]; then
+        launchctl bootout "$OFFICIAL_STARTER_SERVICE" 2>/dev/null || true
+        echo "removed: $OFFICIAL_STARTER_DST"
+        rm -f "$OFFICIAL_STARTER_DST"
     fi
     if [ -n "$(official_pids)" ]; then
         echo "错误: 8223 官方实例未能停止" >&2
@@ -299,8 +315,10 @@ official_start() {
             done
             official_fail_if_foreign_listener
             rotate_official_logs
-            echo "bootstrap $DOMAIN <- $OFFICIAL_DST"
-            launchctl bootstrap "$DOMAIN" "$OFFICIAL_DST"
+            # 不在此进程里直接 bootstrap:经 starter 中转,8223 不归属当前终端 App
+            "$STARTER_SH" "$OFFICIAL_STARTER_LABEL" "$OFFICIAL_DST" "$OFFICIAL_STARTER_LOG"
+            echo "kickstart $OFFICIAL_STARTER_SERVICE (bootstrap $DOMAIN <- $OFFICIAL_DST)"
+            launchctl kickstart "$OFFICIAL_STARTER_SERVICE"
         fi
     fi
 
@@ -314,6 +332,10 @@ official_start() {
         sleep 0.2
     done
     echo "错误: 等待 8223 /health 超时，请查看 $OFFICIAL_DIR/logs/ccextra.launchd.log" >&2
+    if [ -s "$OFFICIAL_STARTER_LOG" ]; then
+        echo "starter 日志最后几行 ($OFFICIAL_STARTER_LOG):" >&2
+        tail -n 5 "$OFFICIAL_STARTER_LOG" >&2
+    fi
     return 1
 }
 

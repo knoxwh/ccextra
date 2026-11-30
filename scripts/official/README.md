@@ -29,8 +29,8 @@ cd ~/tools/ccextra
 ./service.sh start|stop|restart
 ```
 
-- `on`:`start` / `restart` 先 `official-init`,再安装 `~/Library/Application Support/ccextra/launchd/com.wanghao.ccextra-official.plist` 并拉起 8223(不在 LaunchAgents,登录不自启;崩溃 / 非零退出由 KeepAlive 重拉;旧版 `~/Library/LaunchAgents` 里的同名 plist 会被迁移删除;label 被禁用时报错提示 `launchctl enable`)。
-- `off`:bootout 并删除该 plist,8223 不运行,重启电脑也不会起;运行目录保留。
+- `on`:`start` / `restart` 先 `official-init`,再安装 `~/Library/Application Support/ccextra/launchd/com.wanghao.ccextra-official.plist` 并拉起 8223(不在 LaunchAgents,登录不自启;崩溃 / 非零退出由 KeepAlive 重拉;旧版 `~/Library/LaunchAgents` 里的同名 plist 会被迁移删除;label 被禁用时报错提示 `launchctl enable`;bootstrap 经中转 LaunchAgent `~/Library/LaunchAgents/com.wanghao.ccextra-official-starter.plist` 执行(`RunAtLoad=false`,登录不运行;程序为仓库内 `scripts/macos/ccextra-starter`,登录项显示为 ccextra-starter),避免 8223 归属到执行脚本的终端 App 而在 App 退出时被移除,输出见 `logs/ccextra.starter.log`(按日滚动),starter 被禁用时同样提示 `launchctl enable`)。
+- `off`:bootout 并删除该 plist 及其 starter plist,8223 不运行,重启电脑也不会起;运行目录保留。
 - 改开关后执行 `./service.sh restart`(或 `start`)才生效;8222 进程本身不使用这个开关。
 
 ## 有 Claude 订阅账号后的启用步骤

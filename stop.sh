@@ -52,6 +52,11 @@ log_stop_caller
 if launchctl print "$SERVICE" >/dev/null 2>&1; then
     echo "bootout $SERVICE"
     launchctl bootout "$SERVICE" 2>/dev/null || true
+    # bootout 异步完成后 launchd 才会释放 label；不等会撞上 restart 时 start.sh 的 kickstart -k 竞态
+    for _ in $(seq 1 20); do
+        launchctl print "$SERVICE" >/dev/null 2>&1 || break
+        sleep 0.1
+    done
 fi
 
 # 等待 launchd 子进程退出

@@ -10,6 +10,10 @@ UID_NUM="$(id -u)"
 DOMAIN="gui/${UID_NUM}"
 SERVICE="${DOMAIN}/${LABEL}"
 INSTALL_SH="$SCRIPT_DIR/scripts/macos/install-launchagent.sh"
+# 中转 LaunchAgent：由它执行 bootstrap，避免服务归属到运行本脚本的 GUI App（见 install-starter.sh）
+STARTER_SH="$SCRIPT_DIR/scripts/macos/install-starter.sh"
+STARTER_LABEL="com.wanghao.ccextra-starter"
+STARTER_LOG="$LOG_DIR/ccextra.starter.log"
 # 与 install-launchagent.sh 的 DST 一致（不在 LaunchAgents，登录不自启）
 PLIST="${HOME}/Library/Application Support/ccextra/launchd/${LABEL}.plist"
 
@@ -38,10 +42,12 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
-if [ ! -x "$INSTALL_SH" ]; then
-    echo "错误: 缺少 $INSTALL_SH" >&2
-    exit 1
-fi
+for sh in "$INSTALL_SH" "$STARTER_SH"; do
+    if [ ! -x "$sh" ]; then
+        echo "错误: 缺少 $sh" >&2
+        exit 1
+    fi
+done
 
 # 确保 plist 已安装（不在这里 bootstrap，避免无谓 bounce）
 "$INSTALL_SH"
@@ -142,6 +148,10 @@ wait_health() {
         sleep 0.2
     done
     echo "错误: 等待 /health 超时，请查看 $LOG_DIR/ccextra.launchd.log" >&2
+    if [ -s "$STARTER_LOG" ]; then
+        echo "starter 日志最后几行 ($STARTER_LOG):" >&2
+        tail -n 5 "$STARTER_LOG" >&2
+    fi
     return 1
 }
 
@@ -170,8 +180,10 @@ else
         sleep 0.5
     fi
     rotate_launchd_logs
-    echo "bootstrap $DOMAIN <- $PLIST"
-    launchctl bootstrap "$DOMAIN" "$PLIST"
+    # 不在此进程里直接 bootstrap：经 starter 中转，服务不归属当前终端 App
+    "$STARTER_SH" "$STARTER_LABEL" "$PLIST" "$STARTER_LOG"
+    echo "kickstart ${DOMAIN}/${STARTER_LABEL} (bootstrap $DOMAIN <- $PLIST)"
+    launchctl kickstart "${DOMAIN}/${STARTER_LABEL}"
 fi
 
 wait_health
