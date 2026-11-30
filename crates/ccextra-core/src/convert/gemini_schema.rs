@@ -152,9 +152,14 @@ fn clean_json_schema(schema: &Value, opts: CleanOptions) -> Value {
     s = inline_local_refs_for_clean(&s);
     convert_refs_to_hints(&mut s, opts.antigravity_semantics);
     convert_const_to_enum(&mut s);
-    convert_enum_values_to_strings(&mut s, opts.force_enum_string_type);
+    let stripped_enum_hints = convert_enum_values_to_strings(
+        &mut s,
+        opts.force_enum_string_type,
+        opts.antigravity_semantics,
+    );
     add_enum_hints(&mut s);
     drop_ignored_enums_to_hints(&mut s, opts);
+    apply_stripped_enum_hints(&mut s, &stripped_enum_hints);
     // 保留模式下 additionalProperties 与约束原样保留(对齐 CPA b532db9c)
     if !opts.preserve_json_schema_constraints {
         if !opts.preserve_additional_properties_false {
@@ -852,20 +857,78 @@ fn convert_const_to_enum(schema: &mut Value) {
     });
 }
 
-/// enum 值全转 string(Gemini proto 要求);force_string_type 时 type 强制 string
-fn convert_enum_values_to_strings(schema: &mut Value, force_string_type: bool) {
+const EMPTY_STRING_ENUM_ALLOWED_HINT: &str = "Empty string \"\" allowed";
+const EMPTY_STRING_ENUM_ONLY_HINT: &str = "Allowed: \"\"";
+
+/// enum 值全转 string(Gemini proto 要求);force_string_type 时 type 强制 string。
+/// 剥离空串/纯空白/null 成员(Google 报 `enum[N]: cannot be empty`),剥空则删 enum;
+/// 返回待在 enum 提示之后追加的 description 提示(对齐 CPA 54ed2ba2 / #8571)。
+fn convert_enum_values_to_strings(
+    schema: &mut Value,
+    force_string_type: bool,
+    preserve_native_nullable: bool,
+) -> Vec<(Vec<String>, &'static str)> {
+    let mut hints = Vec::new();
     let mut path = Vec::new();
-    walk_objects(schema, &mut path, &mut |_, map| {
+    walk_objects(schema, &mut path, &mut |path, map| {
         let Some(Value::Array(arr)) = map.get("enum") else {
             return;
         };
-        let strings: Vec<Value> = arr
-            .iter()
-            .map(|item| Value::String(value_display_string(item)))
-            .collect();
-        map.insert("enum".into(), Value::Array(strings));
-        if force_string_type {
-            map.insert("type".into(), json!("string"));
+        let mut saw_empty_string = false;
+        let mut saw_null = false;
+        let mut strings = Vec::with_capacity(arr.len());
+        for item in arr {
+            if item.is_null() {
+                saw_null = true;
+                continue;
+            }
+            let val = value_display_string(item);
+            if val.trim().is_empty() {
+                saw_empty_string = true;
+                continue;
+            }
+            strings.push(Value::String(val));
+        }
+        let originally_empty = arr.is_empty();
+
+        if !originally_empty && strings.is_empty() {
+            map.shift_remove("enum");
+            if saw_empty_string {
+                if force_string_type || !map.contains_key("type") {
+                    map.insert("type".into(), json!("string"));
+                }
+                hints.push((path.to_vec(), EMPTY_STRING_ENUM_ONLY_HINT));
+            } else if saw_null && !map.contains_key("type") {
+                map.insert("type".into(), json!("null"));
+            }
+        } else {
+            map.insert("enum".into(), Value::Array(strings));
+            if force_string_type {
+                map.insert("type".into(), json!("string"));
+            }
+            if saw_empty_string {
+                hints.push((path.to_vec(), EMPTY_STRING_ENUM_ALLOWED_HINT));
+            }
+        }
+        if saw_null {
+            if preserve_native_nullable {
+                map.insert("nullable".into(), Value::Bool(true));
+            }
+            hints.push((path.to_vec(), "(nullable)"));
+        }
+    });
+    hints
+}
+
+/// 在 Allowed 提示之后追加剥离 enum 成员留下的提示(对齐 CPA applyStrippedEnumHints)
+fn apply_stripped_enum_hints(schema: &mut Value, hints: &[(Vec<String>, &'static str)]) {
+    if hints.is_empty() {
+        return;
+    }
+    let mut path = Vec::new();
+    walk_objects(schema, &mut path, &mut |path, map| {
+        for (_, hint) in hints.iter().filter(|(p, _)| p.as_slice() == path) {
+            append_hint(map, hint);
         }
     });
 }
@@ -4834,6 +4897,240 @@ mod cpa_7917_7925_tests {
             let out = clean_json_schema_for_antigravity(&input);
             assert_eq!(out["properties"]["reason"]["type"], "string", "{out}");
             assert_eq!(out["required"], json!(["reason"]), "{out}");
+        }
+    }
+}
+
+/// 对齐 CPA TestIssue8571_EmptyEnumValuesStripped(54ed2ba2)
+#[cfg(test)]
+mod cpa_8571_tests {
+    use super::*;
+    use serde_json::json;
+
+    type Cleaner = fn(&Value) -> Value;
+
+    fn enum_strings(v: &Value) -> Vec<String> {
+        v.as_array()
+            .map(|a| a.iter().map(|x| x.as_str().unwrap().to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    fn keeps_enum_cleaners() -> Vec<(&'static str, Cleaner)> {
+        vec![
+            ("gemini", clean_json_schema_for_gemini as Cleaner),
+            ("ag_response", clean_json_schema_for_antigravity_response),
+        ]
+    }
+
+    fn all_cleaners() -> Vec<(&'static str, Cleaner)> {
+        let mut v = keeps_enum_cleaners();
+        v.push(("ag", clean_json_schema_for_antigravity));
+        v.push(("ag_tool", |s| {
+            clean_json_schema_for_antigravity_tool(s, false)
+        }));
+        v.push((
+            "ag_claude_tool",
+            clean_json_schema_for_antigravity_claude_tool,
+        ));
+        v
+    }
+
+    #[test]
+    fn issue8571_mixed_empty_enum_stripped_with_idempotent_hints() {
+        let input = json!({
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "style": {"type": "string", "enum": ["", "llm", "dossier"]},
+                "described": {"type": "string", "description": "Output style", "enum": ["", "llm", "dossier"]}
+            },
+            "required": ["target"]
+        });
+        let keeps: Vec<&str> = keeps_enum_cleaners().iter().map(|(n, _)| *n).collect();
+        for (name, clean) in all_cleaners() {
+            let got = clean(&input);
+            for field in ["style", "described"] {
+                let prop = &got["properties"][field];
+                let desc = prop["description"].as_str().unwrap_or("");
+                assert!(!desc.contains("Allowed: ,"), "{name}/{field}: {desc}");
+                assert!(
+                    desc.contains("Allowed: llm, dossier"),
+                    "{name}/{field}: {desc}"
+                );
+                assert_eq!(
+                    desc.matches(EMPTY_STRING_ENUM_ALLOWED_HINT).count(),
+                    1,
+                    "{name}/{field}: {desc}"
+                );
+                if keeps.contains(&name) {
+                    assert_eq!(
+                        enum_strings(&prop["enum"]),
+                        ["llm", "dossier"],
+                        "{name}: {got}"
+                    );
+                } else {
+                    assert!(prop.get("enum").is_none(), "{name}: {got}");
+                }
+            }
+            assert_eq!(clean(&got), got, "{name} not idempotent");
+        }
+    }
+
+    #[test]
+    fn issue8571_whitespace_member_stripped_leaving_single_value() {
+        let input =
+            json!({"type":"object","properties":{"mode":{"type":"string","enum":["   ","a"]}}});
+        for (name, clean) in keeps_enum_cleaners() {
+            let got = clean(&input);
+            assert_eq!(
+                enum_strings(&got["properties"]["mode"]["enum"]),
+                ["a"],
+                "{name}: {got}"
+            );
+            assert_eq!(
+                got["properties"]["mode"]["description"], EMPTY_STRING_ENUM_ALLOWED_HINT,
+                "{name}"
+            );
+            assert_eq!(clean(&got), got, "{name} not idempotent");
+        }
+        let ag = clean_json_schema_for_antigravity_tool(&input, false);
+        assert!(ag["properties"]["mode"].get("enum").is_none(), "{ag}");
+        let desc = ag["properties"]["mode"]["description"].as_str().unwrap();
+        assert!(
+            desc.contains("Allowed: a") && desc.contains(EMPTY_STRING_ENUM_ALLOWED_HINT),
+            "{desc}"
+        );
+    }
+
+    #[test]
+    fn issue8571_empty_only_enum_and_const_deleted_with_string_type() {
+        let cases = [
+            json!({"type":"object","properties":{"v":{"type":"string","enum":[""]}}}),
+            json!({"type":"object","properties":{"v":{"type":"string","enum":["   ","\t"]}}}),
+            json!({"type":"object","properties":{"v":{"type":"string","const":""}}}),
+            json!({"type":"object","properties":{"v":{"const":""}}}),
+            json!({"type":"object","properties":{"v":{"const":"   "}}}),
+        ];
+        for input in &cases {
+            for (name, clean) in all_cleaners() {
+                let got = clean(input);
+                let prop = &got["properties"]["v"];
+                assert!(
+                    prop.get("enum").is_none() && prop.get("const").is_none(),
+                    "{name}: {got}"
+                );
+                assert_eq!(prop["type"], "string", "{name}: {got}");
+                assert_eq!(
+                    prop["description"], EMPTY_STRING_ENUM_ONLY_HINT,
+                    "{name}: {got}"
+                );
+                assert_eq!(clean(&got), got, "{name} not idempotent");
+            }
+        }
+    }
+
+    #[test]
+    fn issue8571_null_members_become_nullable_hint() {
+        for input in [
+            json!({"type":"object","properties":{"status":{"type":["string","null"],"enum":["open","closed",null]}}}),
+            json!({"type":"object","properties":{"status":{"type":"string","enum":["open","closed",null]}}}),
+        ] {
+            for (name, clean) in keeps_enum_cleaners() {
+                let got = clean(&input);
+                let prop = &got["properties"]["status"];
+                assert_eq!(
+                    enum_strings(&prop["enum"]),
+                    ["open", "closed"],
+                    "{name}: {got}"
+                );
+                let desc = prop["description"].as_str().unwrap();
+                assert!(
+                    !desc.contains(EMPTY_STRING_ENUM_ALLOWED_HINT),
+                    "{name}: {desc}"
+                );
+                assert!(desc.contains("(nullable)"), "{name}: {desc}");
+                if name == "ag_response" {
+                    assert_eq!(prop["nullable"], true, "{name}: {got}");
+                } else {
+                    assert!(prop.get("nullable").is_none(), "{name}: {got}");
+                }
+                assert_eq!(clean(&got), got, "{name} not idempotent");
+            }
+        }
+        let input = json!({"type":"object","properties":{"nothing":{"const":null}}});
+        for (name, clean) in keeps_enum_cleaners() {
+            let got = clean(&input);
+            let prop = &got["properties"]["nothing"];
+            assert!(prop.get("enum").is_none(), "{name}: {got}");
+            assert_eq!(prop["type"], "null", "{name}: {got}");
+            let desc = prop["description"].as_str().unwrap();
+            assert!(
+                desc.contains("(nullable)") && !desc.contains(EMPTY_STRING_ENUM_ONLY_HINT),
+                "{name}: {desc}"
+            );
+            if name == "ag_response" {
+                assert_eq!(prop["nullable"], true, "{name}: {got}");
+            }
+            assert_eq!(clean(&got), got, "{name} not idempotent");
+        }
+    }
+
+    #[test]
+    fn issue8571_initially_empty_enum_stays_empty_array() {
+        let input = json!({"type":"object","properties":{"tag":{"type":"string","enum":[]}}});
+        for (name, clean) in keeps_enum_cleaners() {
+            let got = clean(&input);
+            assert_eq!(got["properties"]["tag"]["enum"], json!([]), "{name}: {got}");
+            assert_eq!(clean(&got), got, "{name} not idempotent");
+        }
+    }
+
+    #[test]
+    fn issue8571_large_enum_keeps_empty_string_hint() {
+        let input = json!({"type":"object","properties":{"code":{"type":"string","enum":["","v1","v2","v3","v4","v5","v6","v7","v8","v9","v10","v11"]}}});
+        for (name, clean) in keeps_enum_cleaners() {
+            let got = clean(&input);
+            let vals = enum_strings(&got["properties"]["code"]["enum"]);
+            assert_eq!((vals.len(), vals[0].as_str()), (11, "v1"), "{name}: {got}");
+            assert_eq!(
+                got["properties"]["code"]["description"], EMPTY_STRING_ENUM_ALLOWED_HINT,
+                "{name}"
+            );
+            assert_eq!(clean(&got), got, "{name} not idempotent");
+        }
+    }
+
+    #[test]
+    fn issue8571_root_level_empty_const_and_enum() {
+        let got = clean_json_schema_for_gemini(&json!({"const": ""}));
+        assert!(got.get("enum").is_none(), "{got}");
+        assert_eq!(got["type"], "string", "{got}");
+        assert_eq!(got["description"], EMPTY_STRING_ENUM_ONLY_HINT, "{got}");
+        assert_eq!(clean_json_schema_for_gemini(&got), got);
+
+        let got = clean_json_schema_for_gemini(&json!({"type":"string","enum":["","a","b"]}));
+        assert_eq!(enum_strings(&got["enum"]), ["a", "b"], "{got}");
+        let desc = got["description"].as_str().unwrap();
+        assert!(
+            desc.contains("Allowed: a, b") && desc.contains(EMPTY_STRING_ENUM_ALLOWED_HINT),
+            "{desc}"
+        );
+        assert_eq!(clean_json_schema_for_gemini(&got), got);
+    }
+
+    #[test]
+    fn issue8571_property_named_enum_untouched() {
+        let input = json!({"type":"object","properties":{"enum":{"type":"string","description":"Enum identifier","enum":["","alpha","beta"]}},"required":["enum"]});
+        for (name, clean) in keeps_enum_cleaners() {
+            let got = clean(&input);
+            assert_eq!(got["properties"]["enum"]["type"], "string", "{name}: {got}");
+            assert_eq!(
+                enum_strings(&got["properties"]["enum"]["enum"]),
+                ["alpha", "beta"],
+                "{name}: {got}"
+            );
+            assert!(got.get("enum").is_none(), "{name}: {got}");
+            assert_eq!(clean(&got), got, "{name} not idempotent");
         }
     }
 }
