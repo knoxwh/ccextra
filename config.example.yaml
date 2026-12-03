@@ -48,11 +48,12 @@ secret_key: "sk-ccextra-xxx"
 # off 时确保它停止并移除其 plist(含 ~/Library/LaunchAgents 下的中转 starter plist)。不改变本进程任何行为,/reload 不生效;改后执行 ./service.sh restart。
 official_instance: off
 
-# Antigravity 连接池(可选)。默认短连接:空闲连接响应结束即关闭,
-# 防止凭证轮换下 socket 堆积与陈旧连接错误;仅显式 enabled: true 才保留池。
+# Antigravity 连接池(可选)。默认启用连接池:单账户无凭证轮换,短连接每请求
+# 重做 TCP+TLS 握手,官方 agy(Go net/http)默认复用连接。
+# 多凭证轮换场景可显式 enabled: false 回到短连接(防 socket 堆积与陈旧连接错误)。
 # antigravity:
 #   connection-pool:
-#     enabled: false             # 是否启用连接池(默认 false = 短连接)
+#     enabled: true              # 是否启用连接池(默认 true;false = 短连接)
 #     idle-conn-timeout: "30s"   # 空闲连接存活时长(默认 30s,上限 210s)
 #     max-idle-conns-per-host: 2 # 每凭证每 host 最大空闲连接数(默认 2,上限 100)
 

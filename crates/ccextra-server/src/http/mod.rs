@@ -76,7 +76,7 @@ pub struct ReloadData {
     pub secret: Option<String>,
     /// 全局代理 URL;`direct`/`none` = 直连,缺省/空值/非法为配置错误(见 `ccextra_core::proxy`)
     pub proxy_url: Option<String>,
-    /// Antigravity 连接池配置(默认短连接,对齐 CPA connection-pool)
+    /// Antigravity 连接池配置(缺省启用连接池,`enabled: false` 为短连接;字段对齐 CPA connection-pool)
     pub antigravity: Option<crate::upstream::AntigravityConfig>,
     pub user_agents: UserAgentSet,
     pub thinking_registry: Arc<Vec<ccextra_core::thinking::ModelCapability>>,

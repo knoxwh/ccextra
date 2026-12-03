@@ -54,7 +54,7 @@ flowchart LR
 | `openai_chat` | Chat Completions | 消息 / 工具 / 图片；Kimi 思考参数与温度约束 |
 | `openai_responses` | Responses | `instructions` + `input`；reasoning replay、搜索域过滤 |
 | `gemini` | Gemini GenerateContent | 内容块、工具结果、schema |
-| `antigravity` | Cloud Code Assist | 封装 Gemini；工具名与输出上限；默认短连接 |
+| `antigravity` | Cloud Code Assist | 封装 Gemini；工具名与输出上限；默认启用连接池 |
 | `anthropic_official` | Anthropic Messages（官方订阅） | 原样透传客户端 `Authorization` 与请求字节；`alias == name`；不转换、不重建错误、不插心跳；仅 `https://api.anthropic.com` |
 
 > **OAuth 合成**：xAI / Codex → `openai_responses`。Codex 自动带 `Chatgpt-Account-Id`，请求体 zstd（对齐 CLI）。
@@ -165,7 +165,7 @@ curl -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" http://127.0.0.1:8222/v1/m
 - 访问日志 — `/v1/messages` 每请求一行 INFO `access …`（model / provider / protocol / upstream_model / stream / status / first_byte_ms / total_ms；流式在流结束或断开时记总耗时），不含 header、body 与 key
 - 热重载 — 监视 `config.yaml` 与启动时钉死的 `models.json`（保存即重载，150ms debounce + 内容 hash）；亦可 `POST /reload`。原子发布 providers、payload、归一化、认证、代理、UA、reasoning 表与刷新参数；失败不改快照；`logging.level` 需重启
 - 后台刷新用最近成功发布的静态配置；显式 reload 优先应用删除 / 禁用 / 目录切换
-- `antigravity.connection-pool` — 默认短连接；`enabled: true` 后按 idle / per-host 上限保留池
+- `antigravity.connection-pool` — 默认启用连接池（idle 30s、每 host 2 条；单账户无凭证轮换，避免每请求重握手）；`enabled: false` 回到短连接（多凭证轮换场景）
 
 </details>
 

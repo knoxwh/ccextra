@@ -333,10 +333,11 @@ fn user_agent(
     }
 }
 
-/// Antigravity 连接池配置(对齐 CPA AntigravityConnectionPoolConfig)
+/// Antigravity 连接池配置(字段对齐 CPA AntigravityConnectionPoolConfig)
 ///
-/// 默认短连接:空闲连接响应结束即关闭,防止凭证轮换下 socket 堆积与
-/// 陈旧连接错误(CPA #5494);仅在显式启用时保留连接池。
+/// 默认启用连接池(有意偏离 CPA 的默认短连接):单账户无凭证轮换,短连接
+/// 每请求重做 TCP+TLS 握手且像机器行为,官方 agy(Go net/http)默认复用连接。
+/// 多凭证轮换场景显式 `enabled: false` 回到短连接(防 socket 堆积与陈旧连接,CPA #5494)。
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct AntigravityConfig {
     /// 连接池子配置;字段缺失按默认值处理
@@ -346,7 +347,7 @@ pub struct AntigravityConfig {
 
 #[derive(Debug, Deserialize, Clone, Default)]
 pub struct AntigravityConnectionPoolConfig {
-    /// 是否启用连接池;默认 false(短连接模式)
+    /// 是否启用连接池;缺省 = true;显式 false = 短连接模式
     #[serde(default)]
     pub enabled: Option<bool>,
     /// 空闲连接存活时长,如 "30s";默认 30s,上限 210s(防超 GFE 240s cutoff)
@@ -371,25 +372,27 @@ pub(crate) const ANTIGRAVITY_DEFAULT_MAX_IDLE_CONNS_PER_HOST: usize = 2;
 pub(crate) const ANTIGRAVITY_MAX_ALLOWED_MAX_IDLE_CONNS_PER_HOST: usize = 100;
 
 impl AntigravityPoolSettings {
-    /// 按配置解析连接池设置(对齐 CPA resolveAntigravityPoolSettings)
+    /// 按配置解析连接池设置(clamp/回退语义对齐 CPA resolveAntigravityPoolSettings;
+    /// 与 CPA 不同:缺省启用池,仅显式 `enabled: false` 才短连接)
     pub fn resolve(cfg: Option<&AntigravityConfig>) -> Self {
-        let defaults = Self {
-            short_mode: true,
+        let pooled = Self {
+            short_mode: false,
             idle_conn_timeout: ANTIGRAVITY_DEFAULT_IDLE_CONN_TIMEOUT,
             max_idle_conns_per_host: ANTIGRAVITY_DEFAULT_MAX_IDLE_CONNS_PER_HOST,
         };
+        let short = Self {
+            short_mode: true,
+            ..pooled
+        };
         let Some(cfg) = cfg else {
-            return defaults;
+            return pooled;
         };
         let pool = &cfg.connection_pool;
-        // 仅显式 enabled: true 才启用连接池,其余一律短连接
-        if !pool.enabled.unwrap_or(false) {
-            return defaults;
+        // 仅显式 enabled: false 才短连接;缺省或 true 保留连接池
+        if !pool.enabled.unwrap_or(true) {
+            return short;
         }
-        let mut settings = Self {
-            short_mode: false,
-            ..defaults
-        };
+        let mut settings = pooled;
         if let Some(raw) = pool
             .idle_conn_timeout
             .as_deref()
@@ -398,7 +401,7 @@ impl AntigravityPoolSettings {
         {
             match parse_go_duration(raw) {
                 // 0/负值(归一为 ZERO)回退短连接(对齐 CPA d <= 0)
-                Ok(d) if d.is_zero() => return defaults,
+                Ok(d) if d.is_zero() => return short,
                 Ok(d) => {
                     settings.idle_conn_timeout = d.min(ANTIGRAVITY_MAX_ALLOWED_IDLE_CONN_TIMEOUT)
                 }
@@ -409,7 +412,7 @@ impl AntigravityPoolSettings {
         }
         if let Some(val) = pool.max_idle_conns_per_host {
             if val < 0 {
-                return defaults;
+                return short;
             }
             settings.max_idle_conns_per_host =
                 (val as usize).min(ANTIGRAVITY_MAX_ALLOWED_MAX_IDLE_CONNS_PER_HOST);
@@ -639,8 +642,9 @@ impl UpstreamClient {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }
         if ant {
-            // Antigravity 专属池:默认短连接(不保留空闲连接,响应结束即关,
-            // 不发 Connection: close);显式启用时按配置保留池
+            // Antigravity 专属池:默认保留空闲连接(idle 30s / 每 host 2);
+            // 显式 enabled: false 或 0/负值时短连接(不保留空闲连接,响应结束即关,
+            // 不发 Connection: close)
             let pool = self.ant_pool;
             if pool.short_mode {
                 builder = builder.pool_max_idle_per_host(0);
@@ -2364,8 +2368,10 @@ mod tests {
 
     #[test]
     fn test_antigravity_short_connection_isolation() {
-        // Antigravity 默认短连接:缓存键独立于其他协议(#ant 后缀)
-        let client = UpstreamClient::new(Some("direct".into()));
+        // Antigravity 缓存键独立于其他协议;显式 enabled: false 为短连接
+        let cfg: super::AntigravityConfig =
+            yaml_serde::from_str("connection-pool:\n  enabled: false").unwrap();
+        let client = UpstreamClient::with_ant_pool(Some("direct".into()), Some(&cfg));
         let _c1 = client
             .client_for("direct", Protocol::Antigravity, false, "")
             .unwrap();
@@ -2374,8 +2380,14 @@ mod tests {
             .unwrap();
         assert_eq!(client.clients.lock().unwrap().len(), 2);
 
-        // 默认(未启用连接池)解析为短连接
+        // 显式 enabled: false 解析为短连接
         assert!(client.ant_pool.short_mode);
+        // 未配置默认启用连接池
+        assert!(
+            !UpstreamClient::new(Some("direct".into()))
+                .ant_pool
+                .short_mode
+        );
     }
 
     #[test]
@@ -2413,7 +2425,9 @@ mod tests {
             .unwrap();
         assert_eq!(client.clients.lock().unwrap().len(), 2);
         // 短连接模式忽略 scope，共用一个 AG 短连接条目
-        let short = UpstreamClient::new(Some("direct".into()));
+        let short_cfg: AntigravityConfig =
+            yaml_serde::from_str("connection-pool:\n  enabled: false").unwrap();
+        let short = UpstreamClient::with_ant_pool(Some("direct".into()), Some(&short_cfg));
         let _s1 = short
             .client_for("direct", Protocol::Antigravity, false, &scope_a)
             .unwrap();
@@ -2427,8 +2441,24 @@ mod tests {
     fn test_antigravity_pool_settings_resolution() {
         use super::{AntigravityConfig, AntigravityPoolSettings};
 
-        // 缺省:短连接
-        assert!(AntigravityPoolSettings::resolve(None).short_mode);
+        // 缺省(无 antigravity 段):启用连接池,30s / 每 host 2
+        let s = AntigravityPoolSettings::resolve(None);
+        assert!(!s.short_mode);
+        assert_eq!(s.max_idle_conns_per_host, 2);
+        assert_eq!(s.idle_conn_timeout, Duration::from_secs(30));
+
+        // 有 antigravity 段但未写 connection-pool / enabled:同样默认启用
+        for yaml in [
+            "{}",
+            "connection-pool: {}",
+            "connection-pool:\n  max-idle-conns-per-host: 3",
+        ] {
+            let cfg: AntigravityConfig = yaml_serde::from_str(yaml).unwrap();
+            assert!(
+                !AntigravityPoolSettings::resolve(Some(&cfg)).short_mode,
+                "{yaml}"
+            );
+        }
 
         // enabled: true → 默认 2 连接 / 30s
         let cfg: AntigravityConfig =
@@ -2438,6 +2468,11 @@ mod tests {
         assert_eq!(s.max_idle_conns_per_host, 2);
         assert_eq!(s.idle_conn_timeout, Duration::from_secs(30));
 
+        // enabled: false → 短连接
+        let cfg: AntigravityConfig =
+            yaml_serde::from_str("connection-pool:\n  enabled: false").unwrap();
+        assert!(AntigravityPoolSettings::resolve(Some(&cfg)).short_mode);
+
         // 超上限钳制:timeout ≤210s,idle ≤100
         let cfg: AntigravityConfig =
             yaml_serde::from_str("connection-pool:\n  enabled: true\n  idle-conn-timeout: \"600s\"\n  max-idle-conns-per-host: 500").unwrap();
@@ -2445,16 +2480,19 @@ mod tests {
         assert_eq!(s.idle_conn_timeout, Duration::from_secs(210));
         assert_eq!(s.max_idle_conns_per_host, 100);
 
-        // 负值 / 0 timeout 回退短连接
-        let cfg: AntigravityConfig = yaml_serde::from_str(
-            "connection-pool:\n  enabled: true\n  max-idle-conns-per-host: -1",
-        )
-        .unwrap();
-        assert!(AntigravityPoolSettings::resolve(Some(&cfg)).short_mode);
-        let cfg: AntigravityConfig =
-            yaml_serde::from_str("connection-pool:\n  enabled: true\n  idle-conn-timeout: \"0s\"")
-                .unwrap();
-        assert!(AntigravityPoolSettings::resolve(Some(&cfg)).short_mode);
+        // 负值 / 0 timeout 回退短连接(显式 enabled: true 与缺省 enabled 均如此)
+        for enabled in ["  enabled: true\n", ""] {
+            let cfg: AntigravityConfig = yaml_serde::from_str(&format!(
+                "connection-pool:\n{enabled}  max-idle-conns-per-host: -1"
+            ))
+            .unwrap();
+            assert!(AntigravityPoolSettings::resolve(Some(&cfg)).short_mode);
+            let cfg: AntigravityConfig = yaml_serde::from_str(&format!(
+                "connection-pool:\n{enabled}  idle-conn-timeout: \"0s\""
+            ))
+            .unwrap();
+            assert!(AntigravityPoolSettings::resolve(Some(&cfg)).short_mode);
+        }
     }
 
     #[tokio::test]

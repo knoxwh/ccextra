@@ -54,7 +54,7 @@ Inbound is always Anthropic-shaped; outbound is restored to Anthropic responses.
 | `openai_chat` | Chat Completions | Messages / tools / images; Kimi thinking params and temperature constraints |
 | `openai_responses` | Responses | `instructions` + `input`; reasoning replay, search-domain filtering |
 | `gemini` | Gemini GenerateContent | Content blocks, tool results, schema |
-| `antigravity` | Cloud Code Assist | Gemini wrapper; tool names and output caps; short connections by default |
+| `antigravity` | Cloud Code Assist | Gemini wrapper; tool names and output caps; connection pool enabled by default |
 | `anthropic_official` | Anthropic Messages (official subscription) | Verbatim passthrough of client `Authorization` and request bytes; `alias == name`; no conversion, no rebuilt errors, no keepalive; `https://api.anthropic.com` only |
 
 > **OAuth synthesis**: xAI / Codex → `openai_responses`. Codex auto-attaches `Chatgpt-Account-Id` and zstd request bodies (CLI-aligned).
@@ -165,7 +165,7 @@ Full fields: [config.example.yaml](config.example.yaml). Common items:
 - Access log — one `INFO` `access …` line per `/v1/messages` request (`model` / `provider` / `protocol` / `upstream_model` / `stream` / `status` / `first_byte_ms` / `total_ms`; streaming 2xx logs total duration on stream end or client disconnect), with no headers, body, or keys
 - Hot reload — watches `config.yaml` and the startup-pinned `models.json` (save-to-reload, 150ms debounce + content hash); `POST /reload` also works. Atomically publishes providers, payload, normalize, auth, proxy, UA, reasoning table, and refresh params; failed loads leave the snapshot unchanged; `logging.level` needs a restart
 - Background refresh uses the last successfully published static config; explicit reload prefers removals / disables / directory switches
-- `antigravity.connection-pool` — short connections by default; with `enabled: true`, keep the pool per idle / per-host caps
+- `antigravity.connection-pool` — pool enabled by default (idle 30s, 2 per host; a single account has no credential rotation, so no per-request re-handshake); `enabled: false` switches to short connections (multi-credential rotation)
 
 </details>
 
