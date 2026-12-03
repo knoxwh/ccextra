@@ -6,7 +6,8 @@
 // - 对齐 CPA ef99119e:tool 块开启未收尾期间到达的 text/thinking 进缓冲,
 //   收尾后按独立块冲刷,保证 Anthropic 内容块严格顺序
 // - 尾帧 usage-only / [DONE] / EOF 时统一 finalize(close 全部 + 刷缓冲 + message_delta + message_stop);
-//   finish+usage 同帧只缓存 usage,不提前收尾(对齐 CPA trailing usage)
+//   finish+usage 同帧只缓存 usage,不提前收尾;usage-only 帧仅在已收到 finish_reason 后才收尾,
+//   中途 usage-only 只缓存(对齐 CPA trailing usage / b5978ab2)
 //
 // 核心难点:工具调用 index 一致。OpenAI 的 tool_calls[N] 用 index 标识,
 // Anthropic 的 content_block 用连续 index 分配。两者需映射。
@@ -217,14 +218,10 @@ impl ChatRelay {
         frames
     }
 
-    /// 尾帧 usage-only 可收尾的前置:已见 finish 或已有可见内容(对齐 CPA)
+    /// 尾帧 usage-only 可收尾的前置:必须已收到 finish_reason(对齐 CPA b5978ab2)。
+    /// 中途 usage-only 帧只缓存 usage,否则会提前 finished 并丢弃后续内容。
     fn can_finalize_on_trailing_usage(&self) -> bool {
         !self.finish_reason.is_empty()
-            || self.saw_tool_call
-            || self.has_text
-            || !self.thinking_parts.is_empty()
-            || !self.interleaved.is_empty()
-            || self.started
     }
 
     /// 缓存 usage 并做 cached 减法(与 extractOpenAIUsage 一致)
@@ -1682,6 +1679,49 @@ mod tests {
         assert_eq!(v["usage"]["input_tokens"], 889); // 140025 - 139136
         assert_eq!(v["usage"]["output_tokens"], 741);
         assert!(out2.iter().any(|b| b.starts_with(b"event: message_stop")));
+    }
+
+    #[test]
+    fn test_mid_stream_usage_only_does_not_finalize() {
+        // 对齐 CPA b5978ab2:finish_reason 之前的 usage-only 帧只缓存,不收尾、不丢后续内容
+        let mut r = ChatRelay::new(None);
+        r.process(&sse_ev(
+            r#"{"id":"c1","model":"m","choices":[{"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]}"#,
+        ));
+        let mid = r.process(&sse_ev(
+            r#"{"id":"c1","model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+        ));
+        assert!(mid.is_empty(), "中途 usage-only 不得产出事件: {mid:?}");
+        let mut all = r
+            .process(&sse_ev(
+                r#"{"id":"c1","model":"m","choices":[{"delta":{"content":" world"},"finish_reason":"stop"}]}"#,
+            ))
+            .concat();
+        all.extend(r.process(&done_ev()).concat());
+        let s = String::from_utf8_lossy(&all);
+        assert!(s.contains("world"), "后续内容不得被丢弃: {s}");
+        assert_eq!(s.matches("event: message_delta").count(), 1);
+        assert_eq!(s.matches("event: message_stop").count(), 1);
+        assert!(
+            s.find("world").unwrap() < s.find("event: message_stop").unwrap(),
+            "message_stop 不得早于剩余文本: {s}"
+        );
+    }
+
+    #[test]
+    fn test_mid_stream_usage_only_then_eof_without_finish_errors() {
+        // 对齐 CPA b5978ab2 EOF 用例:中途 usage-only 后无 finish_reason/[DONE] 截断 → error,不 message_stop
+        let mut r = ChatRelay::new(None);
+        r.process(&sse_ev(
+            r#"{"id":"c1","model":"m","choices":[{"delta":{"role":"assistant","content":"partial"},"finish_reason":null}]}"#,
+        ));
+        r.process(&sse_ev(
+            r#"{"id":"c1","model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+        ));
+        let out = r.finish_eof().concat();
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("event: error"), "应报 error: {s}");
+        assert!(!s.contains("event: message_stop"), "不得 message_stop: {s}");
     }
 
     #[test]
