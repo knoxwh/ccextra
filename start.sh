@@ -5,14 +5,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TODAY=$(date +%Y-%m-%d)
 LOG_DIR="$SCRIPT_DIR/logs"
 BIN="$SCRIPT_DIR/ccextra"
-LABEL="com.wanghao.ccextra"
+LABEL="io.github.knoxwh.ccextra"
 UID_NUM="$(id -u)"
 DOMAIN="gui/${UID_NUM}"
 SERVICE="${DOMAIN}/${LABEL}"
 INSTALL_SH="$SCRIPT_DIR/scripts/macos/install-launchagent.sh"
 # 中转 LaunchAgent：由它执行 bootstrap，避免服务归属到运行本脚本的 GUI App（见 install-starter.sh）
 STARTER_SH="$SCRIPT_DIR/scripts/macos/install-starter.sh"
-STARTER_LABEL="com.wanghao.ccextra-starter"
+STARTER_LABEL="io.github.knoxwh.ccextra-starter"
 STARTER_LOG="$LOG_DIR/ccextra.starter.log"
 # 与 install-launchagent.sh 的 DST 一致（不在 LaunchAgents，登录不自启）
 PLIST="${HOME}/Library/Application Support/ccextra/launchd/${LABEL}.plist"

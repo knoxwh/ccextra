@@ -1,12 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
-# 安装/更新 ~/Library/Application Support/ccextra/launchd/com.wanghao.ccextra.plist
+# 安装/更新 ~/Library/Application Support/ccextra/launchd/io.github.knoxwh.ccextra.plist
 # （不放 ~/Library/LaunchAgents：登录不自启，由 start.sh 经 starter 中转 bootstrap（见 install-starter.sh）；KeepAlive 只拉回异常退出）
 # 用法: install-launchagent.sh（只写入 plist，不 bootstrap；启动走 start.sh）
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-LABEL="com.wanghao.ccextra"
+LABEL="io.github.knoxwh.ccextra"
 UID_NUM="$(id -u)"
 DOMAIN="gui/${UID_NUM}"
 SRC="${REPO}/scripts/macos/${LABEL}.plist"

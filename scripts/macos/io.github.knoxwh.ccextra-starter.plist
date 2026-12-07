@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.wanghao.ccextra-official-starter</string>
+	<string>io.github.knoxwh.ccextra-starter</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>@REPO@/scripts/macos/ccextra-starter</string>

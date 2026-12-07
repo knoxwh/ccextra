@@ -4,7 +4,7 @@ server:
   host: "127.0.0.1"
   port: 8222
   # 全局代理兜底；provider 未配置时必填。"direct"/"none" 直连，支持 http/https/socks5h（socks5 改写为 socks5h），缺失/空值/非法值报错
-  proxy_url: "http://127.0.0.1:7897"
+  proxy_url: "direct"
 
 # User-Agent 自定义(可选)。以下为默认值。
 user_agents:
@@ -43,7 +43,7 @@ secret_key: "sk-ccextra-xxx"
 # models_file: "models.json"
 
 # 官方订阅透传独立实例(127.0.0.1:8223,目录 ../ccextra-official)开关:on/off,缺省 off(也接受 true/false)。
-# 仅 service.sh 读取:on 时 start/restart 同时拉起该实例(LaunchAgent com.wanghao.ccextra-official,plist 不在 LaunchAgents,登录不自启),
+# 仅 service.sh 读取:on 时 start/restart 同时拉起该实例(LaunchAgent io.github.knoxwh.ccextra-official,plist 不在 LaunchAgents,登录不自启),
 # 运行目录缺失时自动由 scripts/official/config.yaml.example 生成(也可 ./service.sh official-init),二进制随仓库根 ./ccextra 同步;
 # off 时确保它停止并移除其 plist(含 ~/Library/LaunchAgents 下的中转 starter plist)。不改变本进程任何行为,/reload 不生效;改后执行 ./service.sh restart。
 official_instance: off

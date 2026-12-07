@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.wanghao.ccextra</string>
+	<string>io.github.knoxwh.ccextra</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>@REPO@/ccextra</string>

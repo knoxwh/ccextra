@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # 统一入口: ./service.sh start|stop|restart|status|official-init
-# - 始终管理 8222 主实例(复用 start.sh / stop.sh,LaunchAgent com.wanghao.ccextra)
+# - 始终管理 8222 主实例(复用 start.sh / stop.sh,LaunchAgent io.github.knoxwh.ccextra)
 # - 按 config.yaml 顶层 official_instance(on/off,只读这一行)管理 8223 官方透传实例:
 #   on  → official-init(补齐运行目录、同步二进制)后安装 plist 并 bootstrap
-#         LaunchAgent com.wanghao.ccextra-official(plist 装在 ~/Library/Application Support/ccextra/launchd/,
+#         LaunchAgent io.github.knoxwh.ccextra-official(plist 装在 ~/Library/Application Support/ccextra/launchd/,
 #         登录不自启;KeepAlive 只拉回异常退出;旧版 ~/Library/LaunchAgents 里的同名 plist 会被迁移删除)
 #   off → bootout 并移除该 plist,确保 8223 未运行
 # - official-init:不看开关,只准备 $CCEXTRA_OFFICIAL_DIR(纯运行目录,可删后重建):
@@ -16,7 +16,7 @@ SCRIPT_REAL="$(cd "$SCRIPT_DIR" && pwd -P)"
 CONFIG="$SCRIPT_DIR/config.yaml"
 UID_NUM="$(id -u)"
 DOMAIN="gui/${UID_NUM}"
-MAIN_SERVICE="${DOMAIN}/com.wanghao.ccextra"
+MAIN_SERVICE="${DOMAIN}/io.github.knoxwh.ccextra"
 
 OFFICIAL_DIR="${CCEXTRA_OFFICIAL_DIR:-$(dirname "$SCRIPT_DIR")/ccextra-official}"
 [ "$OFFICIAL_DIR" != "/" ] && OFFICIAL_DIR="${OFFICIAL_DIR%/}"
@@ -31,7 +31,7 @@ OFFICIAL_BIN="$OFFICIAL_DIR/ccextra"
 OFFICIAL_CONFIG="$OFFICIAL_DIR/config.yaml"
 OFFICIAL_PID_FILE="$OFFICIAL_DIR/ccextra.pid"
 OFFICIAL_PORT=8223
-OFFICIAL_LABEL="com.wanghao.ccextra-official"
+OFFICIAL_LABEL="io.github.knoxwh.ccextra-official"
 OFFICIAL_SERVICE="${DOMAIN}/${OFFICIAL_LABEL}"
 OFFICIAL_SRC="$SCRIPT_DIR/scripts/macos/${OFFICIAL_LABEL}.plist"
 OFFICIAL_TEMPLATE="$SCRIPT_DIR/scripts/official/config.yaml.example"
@@ -42,7 +42,7 @@ OFFICIAL_DST="${OFFICIAL_LAUNCHD_DIR}/${OFFICIAL_LABEL}.plist"
 OFFICIAL_LEGACY_DST="${HOME}/Library/LaunchAgents/${OFFICIAL_LABEL}.plist"
 # 中转 LaunchAgent(见 scripts/macos/install-starter.sh):由它 bootstrap 8223,不归属当前终端 App
 STARTER_SH="$SCRIPT_DIR/scripts/macos/install-starter.sh"
-OFFICIAL_STARTER_LABEL="com.wanghao.ccextra-official-starter"
+OFFICIAL_STARTER_LABEL="io.github.knoxwh.ccextra-official-starter"
 OFFICIAL_STARTER_SERVICE="${DOMAIN}/${OFFICIAL_STARTER_LABEL}"
 OFFICIAL_STARTER_DST="${HOME}/Library/LaunchAgents/${OFFICIAL_STARTER_LABEL}.plist"
 OFFICIAL_STARTER_LOG="$OFFICIAL_DIR/logs/ccextra.starter.log"
