@@ -55,6 +55,160 @@ fn finish_gemini_relay(relay: &mut GeminiRelayState) -> Vec<Bytes> {
     output
 }
 
+/// google.rpc 错误对象至少有一个非空字段(忽略 proto3 OK 的 `code: 0`)
+/// (对齐 CPA HasNonEmptyGoogleRPCErrorFields)
+fn has_non_empty_rpc_error_fields(error: &serde_json::Map<String, serde_json::Value>) -> bool {
+    error.iter().any(|(key, value)| match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::Number(number) => !(key == "code" && number.as_i64() == Some(0)),
+        serde_json::Value::String(text) => !text.trim().is_empty(),
+        serde_json::Value::Bool(_) | serde_json::Value::Object(_) => true,
+        serde_json::Value::Array(items) => !items.is_empty(),
+    })
+}
+
+/// 数组元素是否带错误(对齐 CPA hasGoogleRPCErrorField:`error` 为对象时只看其字段,
+/// 不再回看 `response.error`)
+fn has_google_rpc_error_field(item: &serde_json::Value) -> bool {
+    match item.get("error") {
+        Some(serde_json::Value::Object(error)) => return has_non_empty_rpc_error_fields(error),
+        Some(serde_json::Value::String(text)) if !text.trim().is_empty() => return true,
+        _ => {}
+    }
+    item.pointer("/response/error")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(has_non_empty_rpc_error_fields)
+}
+
+/// RPC 数组帧(`[{"error":{...}}]` / `[{"candidates":[]},{"error":{...}}]`)解包:取首个带
+/// error/response.error 的对象元素,否则取首元素对象;非数组原样返回
+/// (对齐 CPA UnwrapGoogleRPCErrorObjectBytes)
+fn unwrap_google_rpc_error_array(value: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Array(items) = value else {
+        return value;
+    };
+    let matched = items
+        .iter()
+        .position(|item| item.is_object() && has_google_rpc_error_field(item));
+    match matched {
+        Some(index) => items.into_iter().nth(index).unwrap_or_default(),
+        None => match items.into_iter().next() {
+            Some(first) if first.is_object() => first,
+            _ => serde_json::Value::Null,
+        },
+    }
+}
+
+/// 正整数(数字或纯数字字符串);浮点、科学计数、布尔不算(对齐 CPA parseGeminiInBandErrorInt)
+fn parse_in_band_error_int(value: Option<&serde_json::Value>) -> Option<i64> {
+    let parsed = match value? {
+        serde_json::Value::Number(number) => number.as_i64()?,
+        serde_json::Value::String(text) => {
+            let raw = text.trim();
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            raw.parse::<i64>().ok()?
+        }
+        _ => return None,
+    };
+    (parsed > 0).then_some(parsed)
+}
+
+/// google.rpc code/status → HTTP;4xx/5xx 原样,其余按 gRPC 映射,未识别 502
+/// (对齐 CPA MapGoogleRPCStatusToHTTP)
+fn map_google_rpc_status_to_http(code: i64, status: &str) -> u16 {
+    if (400..=599).contains(&code) {
+        return code as u16;
+    }
+    match code {
+        1 => return 499,
+        2 | 13 | 15 => return 500,
+        3 | 9 | 11 => return 400,
+        4 => return 504,
+        5 => return 404,
+        6 | 10 => return 409,
+        7 => return 403,
+        8 => return 429,
+        12 => return 501,
+        14 => return 503,
+        16 => return 401,
+        _ => {}
+    }
+    match status.trim().to_ascii_uppercase().as_str() {
+        "CANCELLED" => 499,
+        "INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE" => 400,
+        "UNAUTHENTICATED" => 401,
+        "PERMISSION_DENIED" => 403,
+        "NOT_FOUND" => 404,
+        "ALREADY_EXISTS" | "ABORTED" => 409,
+        "RESOURCE_EXHAUSTED" => 429,
+        "UNKNOWN" | "INTERNAL" | "DATA_LOSS" => 500,
+        "UNIMPLEMENTED" => 501,
+        "UNAVAILABLE" => 503,
+        "DEADLINE_EXCEEDED" => 504,
+        _ => 502,
+    }
+}
+
+/// 流内错误帧识别(对齐 CPA 44c9b4e06 geminiInBandError):Gemini 直连带非空 candidates
+/// 不算错误;Antigravity 不豁免(CPA AG 执行器 extractAntigravityInBandError 只看
+/// error / response.error,不看 candidates,也与本函数此前对 AG 的行为一致)。
+/// 取 error / response.error(对象或非空字符串);code 缺失或不在 400..=599 时回退
+/// status_code,再经 gRPC code/status 映射。返回 (HTTP 状态, 归一化 `{"error":...}` body)
+fn gemini_in_band_error(chunk: &serde_json::Value, antigravity: bool) -> Option<(u16, Vec<u8>)> {
+    let has_candidates = |path: &str| {
+        chunk
+            .pointer(path)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|c| !c.is_empty())
+    };
+    if !antigravity && (has_candidates("/candidates") || has_candidates("/response/candidates")) {
+        return None;
+    }
+    let error = [chunk.get("error"), chunk.pointer("/response/error")]
+        .into_iter()
+        .flatten()
+        .find(|e| e.is_object() || e.as_str().is_some_and(|text| !text.trim().is_empty()))?;
+    let mut code = parse_in_band_error_int(error.get("code"));
+    match code {
+        None => code = parse_in_band_error_int(error.get("status_code")),
+        Some(c) if !(400..=599).contains(&c) => {
+            if let Some(sc) = parse_in_band_error_int(error.get("status_code"))
+                .filter(|sc| (400..=599).contains(sc))
+            {
+                code = Some(sc);
+            }
+        }
+        Some(_) => {}
+    }
+    let status = error.get("status").and_then(|s| s.as_str()).unwrap_or("");
+    let http_status = map_google_rpc_status_to_http(code.unwrap_or(0), status);
+    // 字符串 error 包成 {"message":...},response.error 提到根,便于提取上游文案;网关封装帧
+    // 的顶层 request_id 保留(与 HTTP 错误路径 anthropic_error_value 一致)
+    let mut normalized = match error {
+        serde_json::Value::String(text) => serde_json::json!({"error": {"message": text}}),
+        _ => serde_json::json!({"error": error}),
+    };
+    if let Some(request_id) = chunk.get("request_id").filter(|id| id.is_string()) {
+        normalized["request_id"] = request_id.clone();
+    }
+    Some((
+        http_status,
+        serde_json::to_vec(&normalized).unwrap_or_default(),
+    ))
+}
+
+/// AG replay 账本旁路(AgStreamReplayExtractor)复用:与 relay 同口径判定 AG 流内错误帧
+/// (RPC 数组先解包,error / response.error,Antigravity 不因 candidates 豁免)
+pub(crate) fn is_antigravity_in_band_error_frame(frame: &serde_json::Value) -> bool {
+    if frame.is_array() {
+        gemini_in_band_error(&unwrap_google_rpc_error_array(frame.clone()), true).is_some()
+    } else {
+        gemini_in_band_error(frame, true).is_some()
+    }
+}
+
 fn process_gemini_events(
     events: Vec<SseEvent>,
     relay: &mut GeminiRelayState,
@@ -86,26 +240,21 @@ fn process_gemini_events(
         }
 
         let chunk: serde_json::Value = match serde_json::from_str(&event.data) {
-            Ok(value) => value,
+            // RPC 数组包装帧先解包(对齐 CPA normalizeGeminiSSEFrame / UnwrapGoogleRPCErrorObjectBytes)
+            Ok(value) => unwrap_google_rpc_error_array(value),
             Err(error) => {
                 tracing::warn!("Gemini SSE 解析失败: {} data={}", error, event.data);
                 continue;
             }
         };
 
-        // 无 `event: error` 的 `data: {"error":{...}}` 帧:转 Anthropic error 收尾,不再按正常结束
-        // (对齐 CPA antigravity stream:error.code 不在 400..=599 按 502)
-        if let Some(code) = chunk.get("error").filter(|e| e.is_object()).map(|e| {
-            e.get("code")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|c| u16::try_from(c).ok())
-                .filter(|c| (400..=599).contains(c))
-                .unwrap_or(502)
-        }) {
+        // 无 `event: error` 的流内错误帧:转 Anthropic error 收尾,不再按正常结束
+        // (对齐 CPA 44c9b4e06 geminiInBandError;Antigravity 同经 MapGoogleRPCStatusToHTTP)
+        if let Some((code, error_body)) = gemini_in_band_error(&chunk, signature_model.is_some()) {
             let status = axum::http::StatusCode::from_u16(code)
                 .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
             // Google 输入 token 超限加 `prompt is too long: ` 前缀(对齐 CPA ff9339fe)
-            let body = crate::http::error::to_google_anthropic_error(event.data.as_bytes(), status);
+            let body = crate::http::error::to_google_anthropic_error(&error_body, status);
             let mut buf = BytesMut::new();
             buf.put(b"event: error\ndata: " as &[u8]);
             buf.put(body.as_slice());
@@ -632,6 +781,196 @@ mod tests {
         .await;
         assert!(output.contains("\"type\":\"api_error\""), "{output}");
         assert!(output.contains("weird"), "{output}");
+    }
+
+    #[test]
+    fn test_gemini_in_band_error_edge_cases() {
+        // 对齐 CPA 44c9b4e06 TestGeminiInBandErrorEdgeCases
+        let cases: &[(&str, Option<u16>)] = &[
+            (r#"{"error":null}"#, None),
+            (r#"{"error":false}"#, None),
+            (r#"{"error":"   "}"#, None),
+            (
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"error":{"code":503}}"#,
+                None,
+            ),
+            (
+                r#"{"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"error":{"code":503}}}"#,
+                None,
+            ),
+            (
+                r#"{"candidates":[],"error":{"code":503,"message":"overload"}}"#,
+                Some(503),
+            ),
+            (r#"{"error":"upstream overloaded"}"#, Some(502)),
+            (r#"{"error":{}}"#, Some(502)),
+            (
+                r#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"rate limited"}}"#,
+                Some(429),
+            ),
+            (
+                r#"{"error":{"code":200,"status_code":503,"message":"proxy 503"}}"#,
+                Some(503),
+            ),
+            (
+                r#"{"response":{"error":{"code":400,"message":"bad request"}}}"#,
+                Some(400),
+            ),
+            (r#"{"error":{"code":true}}"#, Some(502)),
+            (
+                r#"{"error":{"code":true,"status":"UNAVAILABLE"}}"#,
+                Some(503),
+            ),
+            (r#"{"error":{"code":503.7}}"#, Some(502)),
+            (r#"{"error":{"code":503.7,"status_code":503}}"#, Some(503)),
+            (r#"{"error":{"code":503.0}}"#, Some(502)),
+            (r#"{"error":{"code":5e2}}"#, Some(502)),
+            (r#"{"error":{"status_code":true}}"#, Some(502)),
+            (r#"{"error":{"code":true,"status":true}}"#, Some(502)),
+            (
+                r#"{"error":{"code":"503","message":"string code"}}"#,
+                Some(503),
+            ),
+            (r#"{"error":{"code":14,"message":"grpc"}}"#, Some(503)),
+            (r#"{"error":{"code":999,"message":"weird"}}"#, Some(502)),
+        ];
+        for (payload, want) in cases {
+            let chunk: serde_json::Value = serde_json::from_str(payload).unwrap();
+            let got = gemini_in_band_error(&chunk, false).map(|(code, _)| code);
+            assert_eq!(got, *want, "{payload}");
+        }
+    }
+
+    #[test]
+    fn test_in_band_error_candidates_exemption_is_gemini_only() {
+        // Gemini 直连:带非空 candidates 的帧不算错误(CPA geminiInBandError);
+        // Antigravity:CPA extractAntigravityInBandError 不看 candidates,error 即错误
+        let chunk = serde_json::json!({
+            "candidates": [{"content": {"parts": [{"text": "hi"}]}}],
+            "error": {"code": 503, "message": "overload"}
+        });
+        assert_eq!(gemini_in_band_error(&chunk, false), None);
+        assert_eq!(
+            gemini_in_band_error(&chunk, true).map(|(code, _)| code),
+            Some(503)
+        );
+        let wrapped = serde_json::json!({
+            "response": {"candidates": [{"content": {"parts": [{"text": "hi"}]}}], "error": {"code": 429}}
+        });
+        assert_eq!(gemini_in_band_error(&wrapped, false), None);
+        assert_eq!(
+            gemini_in_band_error(&wrapped, true).map(|(code, _)| code),
+            Some(429)
+        );
+    }
+
+    #[test]
+    fn test_unwrap_google_rpc_error_array_selection() {
+        // 对齐 CPA hasGoogleRPCErrorField:proto3 OK(code=0)错误对象不算带错误,取后面真正的错误元素
+        let unwrapped = unwrap_google_rpc_error_array(serde_json::json!([
+            {"error": {"code": 0}},
+            {"error": {"code": 503, "message": "boom"}}
+        ]));
+        assert_eq!(unwrapped["error"]["code"], 503);
+        // error 为对象时只看其字段,不回看 response.error:元素 0 的 response.error 有内容但
+        // error={code:0} 判为无错误,必须跳过它选中元素 1 的真错误
+        let unwrapped = unwrap_google_rpc_error_array(serde_json::json!([
+            {"candidates": [], "error": {"code": 0}, "response": {"error": {"code": 500}}},
+            {"error": {"code": 503, "message": "real"}}
+        ]));
+        assert_eq!(unwrapped["error"]["code"], 503);
+        // 对齐 CPA hasGoogleRPCErrorField:response.error 只认对象,字符串型不算带错误,
+        // 回落首元素(CPA UnwrapGoogleRPCErrorObjectBytes 同样回落,错误不上报)
+        let unwrapped = unwrap_google_rpc_error_array(serde_json::json!([
+            {"candidates": []},
+            {"response": {"error": "upstream overloaded"}}
+        ]));
+        assert_eq!(unwrapped, serde_json::json!({"candidates": []}));
+        assert_eq!(gemini_in_band_error(&unwrapped, true), None);
+        // 首元素非对象且无错误元素 → Null(帧被忽略);非数组原样
+        assert_eq!(
+            unwrap_google_rpc_error_array(serde_json::json!([1, {"candidates": []}])),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            unwrap_google_rpc_error_array(serde_json::json!({"a": 1})),
+            serde_json::json!({"a": 1})
+        );
+    }
+
+    #[tokio::test]
+    async fn test_data_error_frame_keeps_top_level_request_id() {
+        // 网关封装帧的顶层 request_id 与 HTTP 错误路径一样保留(http/error.rs anthropic_error_value)
+        for output in [
+            collect_output(stream::iter(vec![Ok(Bytes::from(
+                "data: {\"error\":{\"code\":503,\"message\":\"overloaded\"},\"request_id\":\"req_gw_1\"}\n\n",
+            ))]))
+            .await,
+            collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
+                "data: [{\"error\":\"upstream overloaded\",\"request_id\":\"req_gw_1\"}]\n\n",
+            ))]))
+            .await,
+        ] {
+            assert!(output.contains("event: error"), "{output}");
+            assert!(output.contains("\"request_id\":\"req_gw_1\""), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_antigravity_continuation_finish_streams_max_tokens() {
+        // CONTINUATION(未实现续写)按 CPA 续写耗尽的合成 MAX_TOKENS 语义收尾为 max_tokens
+        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
+            "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"CONTINUATION\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1}}}\n\n",
+        ))]))
+        .await;
+        assert!(output.contains("partial"), "{output}");
+        assert!(
+            output.contains("\"stop_reason\":\"max_tokens\""),
+            "{output}"
+        );
+        assert!(output.contains("event: message_stop"), "{output}");
+        assert!(!output.contains("event: error"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn test_antigravity_error_frame_with_candidates_is_error_but_gemini_is_not() {
+        let frame = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}],\"error\":{\"code\":503,\"message\":\"overloaded\"}}\n\n";
+        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(frame))])).await;
+        assert!(output.contains("event: error"), "{output}");
+        assert!(output.contains("overloaded"), "{output}");
+        assert!(!output.contains("event: message_stop"), "{output}");
+        let output = collect_output(stream::iter(vec![Ok(Bytes::from(frame))])).await;
+        assert!(!output.contains("event: error"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn test_data_error_frame_wrapped_response_error_and_multiline() {
+        // 对齐 CPA 44c9b4e06:response.error 包装 + 多行 data 帧同样识别,文案保留
+        let output = collect_output(stream::iter(vec![Ok(Bytes::from(
+            "data: {\"response\":{\"error\":{\ndata: \"code\":500,\"message\":\"internal boom\"}}}\n\n",
+        ))]))
+        .await;
+        assert!(output.starts_with("event: error\n"), "{output}");
+        assert!(output.contains("\"type\":\"api_error\""), "{output}");
+        assert!(output.contains("internal boom"), "{output}");
+        assert!(!output.contains("ended before response start"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn test_data_error_frame_rpc_array_and_string_error() {
+        // RPC 数组包装(对齐 CPA UnwrapGoogleRPCErrorObjectBytes)与字符串 error
+        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
+            "data: [{\"error\":{\"code\":8,\"message\":\"quota\",\"status\":\"RESOURCE_EXHAUSTED\"}}]\n\n",
+        ))]))
+        .await;
+        assert!(output.contains("\"type\":\"rate_limit_error\""), "{output}");
+        assert!(output.contains("quota"), "{output}");
+        let output = collect_output(stream::iter(vec![Ok(Bytes::from(
+            "data: {\"error\":\"upstream overloaded\"}\n\n",
+        ))]))
+        .await;
+        assert!(output.contains("\"type\":\"api_error\""), "{output}");
+        assert!(output.contains("upstream overloaded"), "{output}");
     }
 
     #[tokio::test]

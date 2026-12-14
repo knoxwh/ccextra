@@ -629,6 +629,8 @@ pub fn gemini_zero_output_error(finish_reason: &str) -> Value {
 
 /// 对齐 CPA resolveGeminiClaudeStopReason (7f2f17d7:MALFORMED_FUNCTION_CALL 不再映射
 /// refusal;3f5d3a16/24b04548:MALFORMED_RESPONSE 映射 refusal)
+/// CONTINUATION:未实现续写,按 CPA 续写耗尽时 SynthesizeAntigravityMaxTokensPayload
+/// 改写为 MAX_TOKENS 的语义映射 max_tokens(最小映射)
 pub(crate) fn resolve_gemini_claude_stop_reason(
     finish_reason: &str,
     saw_tool_call: bool,
@@ -637,7 +639,7 @@ pub(crate) fn resolve_gemini_claude_stop_reason(
         return "tool_use";
     }
     match finish_reason {
-        "MAX_TOKENS" => "max_tokens",
+        "MAX_TOKENS" | "CONTINUATION" => "max_tokens",
         "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "SPII" | "BLOCKLIST" | "IMAGE_SAFETY"
         | "MALFORMED_RESPONSE" => "refusal",
         "STOP" | "FINISH_REASON_UNSPECIFIED" | "UNKNOWN" | "" => "end_turn",
@@ -1147,6 +1149,28 @@ mod tests {
             let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None, None);
             assert_eq!(anthropic["stop_reason"], "refusal");
         }
+    }
+
+    #[test]
+    fn test_gemini_continuation_maps_max_tokens() {
+        // Antigravity CONTINUATION(未续写):对齐 CPA 续写耗尽合成 MAX_TOKENS → max_tokens
+        assert_eq!(
+            resolve_gemini_claude_stop_reason("CONTINUATION", false),
+            "max_tokens"
+        );
+        // 已见 functionCall 时 tool_use 优先
+        assert_eq!(
+            resolve_gemini_claude_stop_reason("CONTINUATION", true),
+            "tool_use"
+        );
+        let gemini = json!({
+            "candidates": [{
+                "content": {"parts": [{"text": "partial"}], "role": "model"},
+                "finishReason": "CONTINUATION"
+            }]
+        });
+        let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        assert_eq!(anthropic["stop_reason"], "max_tokens");
     }
 
     #[test]

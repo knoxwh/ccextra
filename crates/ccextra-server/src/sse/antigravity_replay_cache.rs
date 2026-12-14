@@ -589,8 +589,11 @@ impl AgStreamReplayExtractor {
     }
 
     fn observe(&mut self, value: &Value) {
-        if value.get("error").is_some() {
+        // 与 relay(sse/gemini.rs)同口径识别流内错误帧;命中即不入账(对齐 CPA:AG in-band
+        // error 在 ObserveSSELine 之前返回),之后的帧 relay 也不再下发
+        if self.saw_error || super::gemini::is_antigravity_in_band_error_frame(value) {
             self.saw_error = true;
+            return;
         }
         self.accumulator.observe_response(value);
     }
@@ -630,7 +633,8 @@ impl AgStreamReplayExtractor {
     }
 
     fn commit(&mut self) {
-        if self.committed {
+        // 见过流内错误帧:客户端收到的是 error,不提交(CPA 错误路径不 commitReplay)
+        if self.committed || self.saw_error {
             return;
         }
         if let Some(items) = self.accumulator.take_commit_items() {
@@ -1646,6 +1650,87 @@ mod tests {
             assert_eq!(
                 items[0]["thoughtSignature"], "old-signature-123456789",
                 "{name}"
+            );
+        }
+    }
+
+    /// 与 relay(sse/gemini.rs)同口径的流内错误帧均不动旧账本(对齐 CPA:AG in-band error 在
+    /// ObserveSSELine 之前返回,不 commitReplay):末帧无尾随空行的 response.error / RPC 数组
+    /// (经 finish_clean_eof flush)、AG 带 candidates+finishReason 的错误帧、先见 finishReason
+    /// 再见错误帧(均走 Drop)
+    #[test]
+    fn stream_extractor_in_band_error_variants_keep_old_ledger() {
+        let cache = AgReplayCache::new(Duration::from_secs(60), 128);
+        let response_error: &[u8] =
+            br#"data: {"response":{"error":{"code":503,"message":"overloaded","status":"UNAVAILABLE"}}}"#;
+        let array_error: &[u8] =
+            br#"data: [{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}]"#;
+        let candidates_error: &[u8] = br#"data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"sig-error-frame-long-enough","functionCall":{"name":"Bash","args":{"command":"ls"},"id":"call_2"}}]},"finishReason":"STOP"}]},"error":{"code":503,"message":"overloaded"}}
+
+"#;
+        let finished: &[u8] = br#"data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"sig-finished-long-enough","functionCall":{"name":"Bash","args":{"command":"ls"},"id":"call_3"}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":3}}}
+
+"#;
+        let late_error: &[u8] = br#"data: {"error":{"code":500,"message":"boom"}}
+
+"#;
+        let cases: [(&str, Vec<&[u8]>, bool); 4] = [
+            (
+                "response-error-no-trailing-blank",
+                vec![CLEAN_EOF_TOOL_FRAME, b"\n", response_error],
+                true,
+            ),
+            (
+                "array-error-no-trailing-blank",
+                vec![CLEAN_EOF_TOOL_FRAME, b"\n", array_error],
+                true,
+            ),
+            ("candidates-plus-error-drop", vec![candidates_error], false),
+            ("finish-then-error-drop", vec![finished, late_error], false),
+        ];
+        for (name, frames, clean_eof) in cases {
+            let key = format!("gemini-flash:sess-in-band-{name}");
+            seed_old_ledger(&cache, &key);
+            {
+                let mut extractor = clean_eof_extractor(&cache, &key);
+                for frame in frames {
+                    extractor.push(frame);
+                }
+                if clean_eof {
+                    extractor.finish_clean_eof();
+                }
+            }
+            let (items, _) = cache.get_items(&key).expect("旧账本仍在");
+            assert_eq!(items.len(), 1, "{name}");
+            assert_eq!(
+                items[0]["thoughtSignature"], "old-signature-123456789",
+                "{name}"
+            );
+        }
+    }
+
+    /// relay 不当错误的 error 字段(null / false / 空白串)不得阻断 clean EOF 提交
+    #[test]
+    fn stream_extractor_non_error_error_field_still_commits_on_clean_eof() {
+        let cache = AgReplayCache::new(Duration::from_secs(60), 128);
+        let frames: [&[u8]; 3] = [
+            br#"data: {"error":null}"#,
+            br#"data: {"error":false}"#,
+            br#"data: {"error":"   "}"#,
+        ];
+        for (index, frame) in frames.into_iter().enumerate() {
+            let key = format!("gemini-flash:sess-non-error-{index}");
+            seed_old_ledger(&cache, &key);
+            let mut extractor = clean_eof_extractor(&cache, &key);
+            extractor.push(CLEAN_EOF_TOOL_FRAME);
+            extractor.push(b"\n");
+            extractor.push(frame);
+            extractor.finish_clean_eof();
+            let (items, _) = cache.get_items(&key).expect("clean EOF committed");
+            assert_eq!(items.len(), 1, "{index}");
+            assert_eq!(
+                items[0]["thoughtSignature"], "sig-clean-eof-long-enough",
+                "{index}"
             );
         }
     }

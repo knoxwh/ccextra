@@ -264,12 +264,9 @@ pub fn convert_to_gemini_with_registry(
                         _ => "high",
                     };
                     // 对齐 CPA 9dfddd61:generativelanguage 大小写敏感,小写 level 触发
-                    // 400 invalid argument;Antigravity 上游保持小写(CPA 该路径不归一化)
-                    let level = if flavor == SchemaFlavor::Gemini {
-                        level.to_uppercase()
-                    } else {
-                        level.to_string()
-                    };
+                    // 400 invalid argument;Antigravity 同样大写(对齐 CPA 07dea1d04:
+                    // normalizeAntigravityV1InternalThinkingLevelDoc 覆盖所有 v1internal 路由)
+                    let level = level.to_uppercase();
                     generation_config.insert(
                         "thinkingConfig".into(),
                         serde_json::json!({"thinkingLevel": level}),
@@ -953,7 +950,7 @@ IMPORTANT: Assist with authorized security testing.
 
     #[test]
     fn test_convert_to_antigravity_gemini_4_thinking_unchanged() {
-        // Antigravity:adaptive 恒走小写 thinkingLevel;enabled 预算原样转发(未抓包,暂不改)
+        // Antigravity:adaptive 走大写 thinkingLevel(对齐 CPA 07dea1d04);enabled 预算原样转发(未抓包,暂不改)
         let adaptive = json!({
             "model": "m", "max_tokens": 1000,
             "thinking": {"type": "adaptive"},
@@ -963,7 +960,7 @@ IMPORTANT: Assist with authorized security testing.
             convert_to_gemini_with(&adaptive, "gemini-4-argon-high", SchemaFlavor::Antigravity);
         assert_eq!(
             gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "high"
+            "HIGH"
         );
         let enabled = json!({
             "model": "m", "max_tokens": 1000,
@@ -979,22 +976,34 @@ IMPORTANT: Assist with authorized security testing.
     }
 
     #[test]
-    fn test_convert_to_antigravity_thinking_level_stays_lowercase() {
-        // Antigravity 上游不做大小写归一化(CPA 9dfddd61 仅改 AI Studio 直连路径)
-        let anthropic = json!({
-            "model": "m", "max_tokens": 1000,
-            "thinking": {"type": "adaptive"},
-            "output_config": {"effort": "high"},
-            "messages": [{"role": "user", "content": "hi"}]
-        });
+    fn test_convert_to_antigravity_thinking_level_uppercase() {
+        // 对齐 CPA 07dea1d04:v1internal 全路由把小写 thinkingLevel 归一为大写
+        let body = |effort: &str| {
+            json!({
+                "model": "m", "max_tokens": 1000,
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": effort},
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+        };
         let (gemini, _) = convert_to_gemini_with(
-            &anthropic,
+            &body("high"),
             "gemini-3.8-flash-high",
             SchemaFlavor::Antigravity,
         );
         assert_eq!(
             gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "high"
+            "HIGH"
+        );
+        // 注册表未收录的模型不钳制,medium 原档位大写
+        let (gemini, _) = convert_to_gemini_with(
+            &body("medium"),
+            "gemini-x-unknown",
+            SchemaFlavor::Antigravity,
+        );
+        assert_eq!(
+            gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "MEDIUM"
         );
     }
 
@@ -1200,7 +1209,7 @@ IMPORTANT: Assist with authorized security testing.
         );
         assert_eq!(
             gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "high"
+            "HIGH"
         );
         assert!(
             gemini["generationConfig"]["thinkingConfig"]
@@ -1224,7 +1233,7 @@ IMPORTANT: Assist with authorized security testing.
         );
         assert_eq!(
             gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "high"
+            "HIGH"
         );
     }
 
@@ -1245,7 +1254,7 @@ IMPORTANT: Assist with authorized security testing.
         );
         assert_eq!(
             gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "low"
+            "LOW"
         );
     }
 
