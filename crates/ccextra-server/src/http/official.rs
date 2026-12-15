@@ -3,17 +3,18 @@
 //! 隔离于通用转换/中转路径,确保红线 R1-R7 可单文件审计:
 //! - 不落盘/缓存/记录任何订阅凭证与请求体
 //! - 不改写请求体字节、不改写 model、不追加 beta、不调用 scrub_*
-//! - 走 Claude 指纹车道(wreq/BoringSSL,HTTP/1.1)独立池,禁重定向,不做 stale/400 重试
+//! - 走 Bun 档位(wreq/BoringSSL,HTTP/1.1),池键 (Bun, 代理, 禁 redirect),不做 stale/400 重试
 //! - 响应状态码、非 hop-by-hop 头、错误体与 SSE 字节流原样回传,不加 180s 空闲超时
 
 use crate::http::{ConfigSnapshot, error::AppError};
+use crate::upstream::{ExecuteError, OutboundRequest, PoolKey};
 use axum::{
     body::Body,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
 };
 use bytes::Bytes;
-use ccextra_core::route::RouteDecision;
+use ccextra_core::route::{RouteDecision, TlsProfile};
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
@@ -304,45 +305,41 @@ pub(crate) async fn relay_official_with_timeout(
                 format!("官方上游代理配置错误: {e}"),
             )
         })?;
-    let client = snapshot
-        .runtime
-        .upstream
-        .official_client_for(&proxy_key)
-        .map_err(|e| {
-            AppError::with_status(
-                StatusCode::BAD_GATEWAY,
-                format!("构建官方上游客户端失败: {e}"),
-            )
-        })?;
-
-    let endpoint = crate::upstream::append_inbound_query(path, query);
-    let url = format!("{}{}", base_url.trim_end_matches('/'), endpoint);
-
-    let mut built = client.post(&url).body(body_bytes).build().map_err(|e| {
+    // Bun 档位、固定禁 redirect;池键 (Bun, 代理, true) 与通用车道键不同
+    let pool_key = PoolKey {
+        profile: TlsProfile::Bun,
+        proxy: proxy_key,
+        no_redirect: true,
+    };
+    let client = snapshot.runtime.upstream.client(&pool_key).map_err(|e| {
         AppError::with_status(
             StatusCode::BAD_GATEWAY,
-            format!("构造官方上游请求失败: {e}"),
+            format!("构建官方上游客户端失败: {e}"),
         )
     })?;
-    *built.headers_mut() = outbound_headers;
+
+    let endpoint = crate::upstream::append_inbound_query(path, query);
+    let outbound = OutboundRequest {
+        url: format!("{}{}", base_url.trim_end_matches('/'), endpoint),
+        headers: outbound_headers,
+        body: body_bytes,
+    };
 
     let started = Instant::now();
-    // 仅对等待响应头设上限;不设 Client::timeout、不做 stale/400 重试、不调用 drop_pooled_client
-    let resp = match tokio::time::timeout(wait, client.execute(built)).await {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => {
-            return Err(AppError::with_status(
-                StatusCode::BAD_GATEWAY,
-                format!("官方上游连接失败: {e}"),
-            ));
+    // 头原样发出(不 scrub);仅对等待响应头设上限,不做 stale/400 重试、不丢池
+    let resp = client.execute(outbound, wait).await.map_err(|e| match e {
+        ExecuteError::Build(e) => AppError::with_status(
+            StatusCode::BAD_GATEWAY,
+            format!("构造官方上游请求失败: {e}"),
+        ),
+        ExecuteError::Transport(e) => {
+            AppError::with_status(StatusCode::BAD_GATEWAY, format!("官方上游连接失败: {e}"))
         }
-        Err(_) => {
-            return Err(AppError::with_status(
-                StatusCode::REQUEST_TIMEOUT,
-                format!("官方上游响应头超时({}s)", wait.as_secs()),
-            ));
-        }
-    };
+        ExecuteError::HeaderTimeout => AppError::with_status(
+            StatusCode::REQUEST_TIMEOUT,
+            format!("官方上游响应头超时({}s)", wait.as_secs()),
+        ),
+    })?;
 
     let status = resp.status();
     let request_id = resp

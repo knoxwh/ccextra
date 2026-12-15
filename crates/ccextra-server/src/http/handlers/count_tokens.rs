@@ -84,8 +84,6 @@ pub async fn handle_count_tokens(
                 route.provider
             ))
         })?;
-        let key = provider.key.clone();
-        let proxy_url = provider.proxy_url.clone();
 
         let endpoint =
             crate::upstream::append_inbound_query("/v1/messages/count_tokens", uri.query());
@@ -94,22 +92,11 @@ pub async fn handle_count_tokens(
         let extra_headers = claude_passthrough_headers(&headers);
         let ua = inbound_user_agent.unwrap_or(user_agents.claude_cli.as_str());
 
-        // protocol: claude 一律走 Bun 指纹车道(wreq);stale 时丢池再建一次
-        let resp = upstream_client
-            .send_fp_json_with_stale_retry(
-                proxy_url.as_deref(),
-                &url,
-                ua,
-                &key,
-                &extra_headers,
-                &body_json,
-            )
+        // 与 messages 同车道(protocol: claude 走 Bun);stale 时丢池再建一次
+        let upstream = upstream_client
+            .send_json_with_stale_retry(provider, &url, ua, &extra_headers, &body_json)
             .await
             .map_err(|e| AppError::new(anyhow::anyhow!("上游请求失败: {e}")))?;
-        let upstream = crate::upstream::UpstreamResponse {
-            status: resp.status(),
-            body: crate::upstream::UpstreamBody::Wreq(resp),
-        };
 
         let status = upstream.status;
         if status.is_success() {

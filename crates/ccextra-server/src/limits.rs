@@ -344,7 +344,7 @@ mod tests {
                 .chain(futures::stream::pending());
             let resp = crate::test_support::response(status, reqwest::Body::wrap_stream(stream));
             let err =
-                read_error_body_or_anthropic(crate::upstream::UpstreamBody::Reqwest(resp), status)
+                read_error_body_or_anthropic(crate::upstream::UpstreamBody::Default(resp), status)
                     .await
                     .unwrap_err();
             assert!(err.err.to_string().contains("停顿"));

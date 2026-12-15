@@ -1,43 +1,139 @@
-//! 上游传输层:双栈响应体、出站头 scrub、等响应头超时、死连接分类。
+//! 上游传输层:两个后端共用的 client / 请求 / 响应类型,出站头 scrub、等响应头超时、死连接分类。
+//! reqwest 与 wreq 都基于 `http` 1.x,头与状态码类型直接互通;crate 差异只留在这里与 `backend/`。
 
 use std::time::Duration;
 
-use axum::http::HeaderMap;
 use axum::http::header::{ACCEPT, CONTENT_TYPE, HeaderValue, USER_AGENT};
+use axum::http::{HeaderMap, StatusCode};
+use bytes::Bytes;
 
-/// 上游请求结果(默认 reqwest 或 Claude Bun 指纹 wreq)。
+/// 已构建的上游 client,变体即 TLS 档位(见 [`ccextra_core::route::TlsProfile`])。
+#[derive(Clone)]
+pub(crate) enum HttpClient {
+    Default(reqwest::Client),
+    Bun(wreq::Client),
+}
+
+/// 一次上游 POST:头按调用方给的原样发出(通用车道先经 [`send`] scrub)。
+pub(crate) struct OutboundRequest {
+    pub url: String,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+/// [`HttpClient::execute`] 的失败分类;`Transport` 保留 crate 原始错误供死连接分类 downcast。
+#[derive(Debug)]
+pub(crate) enum ExecuteError {
+    /// URL 等请求构建失败
+    Build(anyhow::Error),
+    /// 等响应头超过上限
+    HeaderTimeout,
+    /// 建连 / TLS / 代理 / 发送失败
+    Transport(anyhow::Error),
+}
+
+impl HttpClient {
+    /// 发 POST,只对等到响应头设上限 `wait`(不套 Client::timeout,流式 body 不被掐断)。
+    pub(crate) async fn execute(
+        &self,
+        req: OutboundRequest,
+        wait: Duration,
+    ) -> Result<UpstreamBody, ExecuteError> {
+        match self {
+            Self::Default(client) => {
+                let mut built = client
+                    .post(req.url.as_str())
+                    .body(req.body)
+                    .build()
+                    .map_err(|e| ExecuteError::Build(e.into()))?;
+                *built.headers_mut() = req.headers;
+                match tokio::time::timeout(wait, client.execute(built)).await {
+                    Ok(Ok(resp)) => Ok(UpstreamBody::Default(resp)),
+                    Ok(Err(e)) => Err(ExecuteError::Transport(e.into())),
+                    Err(_) => Err(ExecuteError::HeaderTimeout),
+                }
+            }
+            Self::Bun(client) => {
+                let mut built = client
+                    .post(req.url.as_str())
+                    .body(req.body)
+                    .build()
+                    .map_err(|e| ExecuteError::Build(e.into()))?;
+                *built.headers_mut() = req.headers;
+                match tokio::time::timeout(wait, client.execute(built)).await {
+                    Ok(Ok(resp)) => Ok(UpstreamBody::Bun(resp)),
+                    Ok(Err(e)) => Err(ExecuteError::Transport(e.into())),
+                    Err(_) => Err(ExecuteError::HeaderTimeout),
+                }
+            }
+        }
+    }
+}
+
+/// 通用车道发送:scrub 出站头(双 Content-Type / 默认 Accept: */* 等)后 execute。
+/// 等响应头上限 `wait`(流式 60s / 非流 600s,见 [`super::header_wait`]);超时文案
+/// 「上游请求超时」由 `AppError` 映射 408,且不进死连接重试。
+pub(crate) async fn send(
+    client: &HttpClient,
+    mut req: OutboundRequest,
+    wait: Duration,
+) -> anyhow::Result<UpstreamBody> {
+    scrub_outbound_headers(&mut req.headers);
+    client.execute(req, wait).await.map_err(|e| match e {
+        ExecuteError::Build(e) => anyhow::anyhow!("构建上游请求失败: {e}"),
+        ExecuteError::HeaderTimeout => anyhow::anyhow!("上游请求超时 ({}s)", wait.as_secs()),
+        ExecuteError::Transport(e) => e,
+    })
+}
+
+/// 上游请求结果。
 #[derive(Debug)]
 pub struct UpstreamResponse {
-    pub status: reqwest::StatusCode,
+    pub status: StatusCode,
     pub body: UpstreamBody,
 }
 
-/// 双栈响应体:默认车道 reqwest,Claude TLS fingerprint lane (wreq/BoringSSL)。
+impl From<UpstreamBody> for UpstreamResponse {
+    fn from(body: UpstreamBody) -> Self {
+        Self {
+            status: body.status(),
+            body,
+        }
+    }
+}
+
+/// 上游响应体,变体对应发出它的后端。
 #[derive(Debug)]
 pub enum UpstreamBody {
-    Reqwest(reqwest::Response),
-    Wreq(wreq::Response),
+    Default(reqwest::Response),
+    Bun(wreq::Response),
 }
 
 impl UpstreamBody {
-    pub fn headers(&self) -> &axum::http::HeaderMap {
+    pub fn status(&self) -> StatusCode {
         match self {
-            Self::Reqwest(r) => r.headers(),
-            Self::Wreq(r) => r.headers(),
+            Self::Default(r) => r.status(),
+            Self::Bun(r) => r.status(),
+        }
+    }
+
+    pub fn headers(&self) -> &HeaderMap {
+        match self {
+            Self::Default(r) => r.headers(),
+            Self::Bun(r) => r.headers(),
         }
     }
 
     pub fn bytes_stream(
         self,
-    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>>
-    {
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
         use futures::StreamExt;
         match self {
-            Self::Reqwest(r) => Box::pin(
+            Self::Default(r) => Box::pin(
                 r.bytes_stream()
                     .map(|item| item.map_err(std::io::Error::other)),
             ),
-            Self::Wreq(r) => Box::pin(
+            Self::Bun(r) => Box::pin(
                 r.bytes_stream()
                     .map(|item| item.map_err(std::io::Error::other)),
             ),
@@ -72,37 +168,6 @@ fn scrub_outbound_headers(headers: &mut HeaderMap) {
     if headers.get_all(USER_AGENT).iter().count() > 1 {
         let first = headers.get(USER_AGENT).expect("user-agent present").clone();
         headers.insert(USER_AGENT, first);
-    }
-}
-
-pub(crate) async fn send_with_timeout_wreq(
-    request: wreq::RequestBuilder,
-    wait: Duration,
-) -> anyhow::Result<wreq::Response> {
-    let (client, built) = request.build_split();
-    let mut built = built.map_err(|e| anyhow::anyhow!("构建 fingerprint 上游请求失败: {e}"))?;
-    scrub_outbound_headers(built.headers_mut());
-    match tokio::time::timeout(wait, client.execute(built)).await {
-        Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err(anyhow::anyhow!("上游请求超时 ({}s)", wait.as_secs())),
-    }
-}
-
-/// send() 等到响应头,上限 `wait`(流式 60s / 非流 600s,见 [`header_wait`])。
-/// 流式之后读 body 走 chunk idle,不套 Client::timeout。
-/// 发送前 scrub 出站头(双 Content-Type / 默认 Accept: */* 等)。
-pub(crate) async fn send_with_timeout(
-    request: reqwest::RequestBuilder,
-    wait: Duration,
-) -> anyhow::Result<reqwest::Response> {
-    let (client, built) = request.build_split();
-    let mut built = built.map_err(|e| anyhow::anyhow!("构建上游请求失败: {e}"))?;
-    scrub_outbound_headers(built.headers_mut());
-    match tokio::time::timeout(wait, client.execute(built)).await {
-        Ok(Ok(resp)) => Ok(resp),
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err(anyhow::anyhow!("上游请求超时 ({}s)", wait.as_secs())),
     }
 }
 

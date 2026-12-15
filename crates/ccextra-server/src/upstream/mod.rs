@@ -1,23 +1,25 @@
-// 上游请求客户端 (双栈:默认 reqwest + Claude TLS fingerprint lane wreq/BoringSSL)
+// 上游请求客户端:一条请求构建路径,按 TLS 档位选后端(backend/default.rs reqwest + rustls,
+// backend/bun.rs wreq + BoringSSL 复刻 Claude Code),连接池按 (档位, 代理, 是否禁 redirect) 缓存。
 //
 // 支持代理:全局 proxy 兜底 + 每 provider 覆盖。
-// reqwest 按 (proxy, ant, no_redirect, scope) 缓存;指纹车道按 (proxy, no_redirect) 进 fp_clients;
-// 官方透传用同一指纹构建、按代理键进 official_clients。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use ccextra_core::route::Protocol;
-use reqwest::Client;
+use axum::http::HeaderValue;
+use axum::http::header::{
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, USER_AGENT,
+};
+use ccextra_core::route::{Protocol, TlsProfile};
 
 mod backend;
 mod transport;
 
 pub use backend::{build_bun_client, build_default_client};
-
+pub(crate) use transport::{ExecuteError, HttpClient, OutboundRequest};
 pub use transport::{UpstreamBody, UpstreamResponse};
-use transport::{is_stale_connection, send_with_timeout, send_with_timeout_wreq};
+use transport::{is_stale_connection, send};
 
 /// 连接池空闲淘汰(短于常见 NAT/LB 静默掐线窗口;流 chunk idle 180s 不是池寿命)。
 pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -54,8 +56,8 @@ fn stream_headers(protocol: Protocol, is_stream: bool) -> Vec<(&'static str, &'s
         return Vec::new();
     }
     vec![
-        (reqwest::header::ACCEPT.as_str(), "text/event-stream"),
-        (reqwest::header::CACHE_CONTROL.as_str(), "no-cache"),
+        (ACCEPT.as_str(), "text/event-stream"),
+        (CACHE_CONTROL.as_str(), "no-cache"),
     ]
 }
 
@@ -286,12 +288,43 @@ fn user_agent(
     }
 }
 
-/// client 缓存键:(最终代理, 是否禁 redirect)
-/// Claude TLS fingerprint lane 不进此表,见 `FpClientCacheKey` / `fp_clients`。
-type ClientCacheKey = (String, bool);
+/// 连接池键:同一 (TLS 档位, 最终代理, 是否禁 redirect) 共用一个 client。
+///
+/// `no_redirect`:Codex 订阅请求(带 chatgpt-account-id 头)与官方透传禁跟随 redirect。
+/// 跨 host redirect 只剥 Authorization/Cookie 类敏感头,自定义身份头
+/// (chatgpt-account-id / Session-Id / Originator)会原样转发到重定向目标,
+/// 泄漏订阅身份。对齐 codex CLI:带账号路由头的请求 redirect Policy::none()。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct PoolKey {
+    pub profile: TlsProfile,
+    pub proxy: String,
+    pub no_redirect: bool,
+}
 
-/// Claude Bun 指纹车道缓存键:(代理, 是否禁 redirect)
-type FpClientCacheKey = (String, bool);
+/// 通用车道的 TLS 档位:`protocol: claude` 走 Bun,其余默认。
+fn lane_profile(protocol: Protocol) -> TlsProfile {
+    if crate::claude_tls_fp::should_use_fingerprint_lane(matches!(protocol, Protocol::Claude)) {
+        TlsProfile::Bun
+    } else {
+        TlsProfile::Default
+    }
+}
+
+/// 请求头构建收尾:非法头名/头值在这里统一报「构建上游请求失败」。
+fn finish_headers(builder: axum::http::request::Builder) -> anyhow::Result<axum::http::HeaderMap> {
+    builder
+        .body(())
+        .map(|req| req.into_parts().0.headers)
+        .map_err(|e| anyhow::anyhow!("构建上游请求失败: {e}"))
+}
+
+/// `Authorization: Bearer <token>`,标记敏感(不进 Debug 日志,h2 HPACK 不索引)。
+fn bearer_value(token: &str) -> anyhow::Result<HeaderValue> {
+    let mut value = HeaderValue::try_from(format!("Bearer {token}"))
+        .map_err(|e| anyhow::anyhow!("构建上游请求失败: {e}"))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
 
 /// 发起上游请求的参数包:避免按位置传十余个同类型 Option<&str> 错位
 pub(crate) struct UpstreamRequest<'a> {
@@ -341,11 +374,8 @@ impl<'a> UpstreamRequest<'a> {
 #[derive(Clone)]
 pub struct UpstreamClient {
     global_proxy: Option<String>,
-    clients: std::sync::Arc<Mutex<HashMap<ClientCacheKey, Client>>>,
-    /// Claude protocol 指纹车道(wreq/BoringSSL),与 rustls 池隔离
-    fp_clients: std::sync::Arc<Mutex<HashMap<FpClientCacheKey, wreq::Client>>>,
-    /// 官方 Anthropic 透传独立池(Claude 指纹车道 wreq/BoringSSL,禁重定向,与 clients/fp_clients 隔离)
-    official_clients: std::sync::Arc<Mutex<HashMap<String, wreq::Client>>>,
+    /// 全部出站 client(通用车道、count_tokens、官方透传),按 [`PoolKey`] 缓存
+    clients: std::sync::Arc<Mutex<HashMap<PoolKey, HttpClient>>>,
     #[cfg(test)]
     pub(crate) attempts: std::sync::Arc<Mutex<Vec<String>>>,
 }
@@ -355,8 +385,6 @@ impl UpstreamClient {
         Self {
             global_proxy,
             clients: std::sync::Arc::new(Mutex::new(HashMap::new())),
-            fp_clients: std::sync::Arc::new(Mutex::new(HashMap::new())),
-            official_clients: std::sync::Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             attempts: Default::default(),
         }
@@ -382,143 +410,94 @@ impl UpstreamClient {
             .unwrap_or_else(|e| format!("error: {e}"))
     }
 
-    /// 按最终代理取(或构建)client;缓存键为 (代理, 是否禁 redirect)。
-    ///
-    /// `no_redirect`:Codex 订阅请求(带 chatgpt-account-id 头)禁跟随 redirect。
-    /// reqwest 跨 host redirect 只剥 Authorization/Cookie 类敏感头,自定义身份头
-    /// (chatgpt-account-id / Session-Id / Originator)会原样转发到重定向目标,
-    /// 泄漏订阅身份。对齐 codex CLI:带账号路由头的请求 redirect Policy::none()。
-    pub(crate) fn client_for(&self, proxy_key: &str, no_redirect: bool) -> anyhow::Result<Client> {
-        let cache_key: ClientCacheKey = (proxy_key.to_string(), no_redirect);
+    /// 按池键取(或构建)client。
+    pub(crate) fn client(&self, key: &PoolKey) -> anyhow::Result<HttpClient> {
         let mut clients = self
             .clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(c) = clients.get(&cache_key) {
+        if let Some(c) = clients.get(key) {
             return Ok(c.clone());
         }
-        let client = build_default_client(proxy_key, no_redirect)?;
-        clients.insert(cache_key, client.clone());
+        let client = backend::build(key)?;
+        clients.insert(key.clone(), client.clone());
         Ok(client)
     }
 
-    /// Claude Bun 指纹车道 client(wreq + BoringSSL),独立池。
-    pub(crate) fn fp_client_for(
-        &self,
-        proxy_key: &str,
-        no_redirect: bool,
-    ) -> anyhow::Result<wreq::Client> {
-        let cache_key: FpClientCacheKey = (proxy_key.to_string(), no_redirect);
-        let mut clients = self
-            .fp_clients
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(c) = clients.get(&cache_key) {
-            return Ok(c.clone());
-        }
-        let client = build_bun_client(proxy_key, no_redirect)?;
-        clients.insert(cache_key, client.clone());
-        Ok(client)
-    }
-
-    /// 官方 Anthropic 透传独立 client:与 `protocol: claude` 同一指纹构建(Bun ClientHello、
-    /// 仅 HTTP/1.1),固定禁重定向;单独缓存,不碰 clients/fp_clients。
-    pub(crate) fn official_client_for(&self, proxy_key: &str) -> anyhow::Result<wreq::Client> {
-        let mut clients = self
-            .official_clients
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(c) = clients.get(proxy_key) {
-            return Ok(c.clone());
-        }
-        let client = build_bun_client(proxy_key, true)?;
-        clients.insert(proxy_key.to_string(), client.clone());
-        Ok(client)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn fp_client_count(&self) -> usize {
-        self.fp_clients
+    /// stale 重试前丢掉缓存 Client,迫使重建空池,避免毒化连接再被借出。
+    fn drop_pooled_client(&self, key: &PoolKey) {
+        self.clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
+            .remove(key);
     }
 
+    /// 当前已缓存的池键(测试断言池隔离 / 丢池)
     #[cfg(test)]
-    pub(crate) fn official_client_count(&self) -> usize {
-        self.official_clients
+    pub(crate) fn pooled_keys(&self) -> Vec<PoolKey> {
+        self.clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
+            .keys()
+            .cloned()
+            .collect()
     }
 
-    /// Claude 指纹车道 POST JSON;stale 时丢缓存 Client 再建一次。
-    /// count_tokens 等不走通用 `request()` 的 Claude 出口复用同款语义。
-    pub(crate) async fn send_fp_json_with_stale_retry(
+    /// 通用请求的池键:档位按协议选,Codex 订阅(chatgpt-account-id)禁 redirect。
+    fn pool_key(&self, req: &UpstreamRequest<'_>) -> anyhow::Result<PoolKey> {
+        Ok(PoolKey {
+            profile: lane_profile(req.protocol),
+            proxy: self.resolve_proxy(req.provider_proxy)?,
+            no_redirect: req.extra_headers.contains_key("chatgpt-account-id"),
+        })
+    }
+
+    /// 向 `provider` POST JSON(count_tokens 等不走 `request_encoded` 的出口):Bearer 取
+    /// provider key,同款出站头 scrub、`SEND_TIMEOUT` 等响应头上限,stale 时丢缓存 Client
+    /// 至多重试一次。
+    pub(crate) async fn send_json_with_stale_retry(
         &self,
-        provider_proxy: Option<&str>,
+        provider: &ccextra_core::route::ProviderConfig,
         url: &str,
         user_agent: &str,
-        bearer: &str,
         extra_headers: &axum::http::HeaderMap,
         body: &serde_json::Value,
-    ) -> anyhow::Result<wreq::Response> {
-        let proxy_key = self.resolve_proxy(provider_proxy)?;
+    ) -> anyhow::Result<UpstreamResponse> {
+        let key = PoolKey {
+            profile: lane_profile(provider.protocol),
+            proxy: self.resolve_proxy(provider.proxy_url.as_deref())?,
+            no_redirect: false,
+        };
+        let mut headers = axum::http::Request::builder()
+            .header(USER_AGENT, user_agent)
+            .header(AUTHORIZATION, bearer_value(&provider.key)?);
+        for (name, value) in extra_headers {
+            headers = headers.header(name, value);
+        }
+        let headers = finish_headers(headers.header(CONTENT_TYPE, "application/json"))?;
+        let body = bytes::Bytes::from(
+            serde_json::to_vec(body).map_err(|e| anyhow::anyhow!("构建上游请求失败: {e}"))?,
+        );
         let mut stale_retried = false;
         loop {
             #[cfg(test)]
             self.attempts.lock().unwrap().push(url.to_owned());
-            let client = self.fp_client_for(&proxy_key, false)?;
-            let mut req = client
-                .post(url)
-                .header(wreq::header::USER_AGENT, user_agent)
-                .bearer_auth(bearer);
-            for (name, value) in extra_headers {
-                req = req.header(name, value);
-            }
-            match send_with_timeout_wreq(req.json(body), SEND_TIMEOUT).await {
-                Ok(resp) => return Ok(resp),
+            let client = self.client(&key)?;
+            let outbound = OutboundRequest {
+                url: url.to_owned(),
+                headers: headers.clone(),
+                body: body.clone(),
+            };
+            match send(&client, outbound, SEND_TIMEOUT).await {
+                Ok(resp) => return Ok(resp.into()),
                 Err(e) if !stale_retried && is_stale_connection(&e) => {
                     tracing::warn!(error = %e, "上游连接失效,丢缓存 Client 后重试一次");
-                    self.drop_pooled_client(provider_proxy, Protocol::Claude, extra_headers);
+                    self.drop_pooled_client(&key);
                     stale_retried = true;
                 }
                 Err(e) => return Err(e),
             }
         }
-    }
-
-    /// stale 重试前丢掉缓存 Client,迫使重建空池,避免毒化连接再被借出。
-    fn drop_pooled_client(
-        &self,
-        provider_proxy: Option<&str>,
-        protocol: Protocol,
-        extra_headers: &axum::http::HeaderMap,
-    ) {
-        // 官方路径不走 stale 重试与通用连接池丢弃(见 H3/G2)
-        if matches!(protocol, Protocol::AnthropicOfficial) {
-            tracing::error!("AnthropicOfficial 不应调用 drop_pooled_client");
-            return;
-        }
-        // 代理无效时请求本身已失败,无缓存 Client 可丢
-        let Ok(proxy_key) = self.resolve_proxy(provider_proxy) else {
-            return;
-        };
-        if crate::claude_tls_fp::should_use_fingerprint_lane(matches!(protocol, Protocol::Claude)) {
-            // 指纹车道 request_once_fp 固定 no_redirect=false
-            let key: FpClientCacheKey = (proxy_key, false);
-            self.fp_clients
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&key);
-            return;
-        }
-        let no_redirect = extra_headers.contains_key("chatgpt-account-id");
-        let key: ClientCacheKey = (proxy_key, no_redirect);
-        self.clients
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&key);
     }
 
     /// 测试入口:自行编码 body 后委托 [`Self::request_encoded`]
@@ -564,7 +543,10 @@ impl UpstreamClient {
             Ok(resp) => Ok(resp),
             Err(e) if is_stale_connection(&e) => {
                 tracing::warn!(error = %e, "上游连接失效,丢缓存 Client 后重试一次");
-                self.drop_pooled_client(req.provider_proxy, req.protocol, req.extra_headers);
+                // 代理无效时请求本身已失败,无缓存 Client 可丢
+                if let Ok(key) = self.pool_key(&req) {
+                    self.drop_pooled_client(&key);
+                }
                 self.request_once(&req, upstream_model, routing_hint.as_deref())
                     .await
             }
@@ -582,7 +564,7 @@ impl UpstreamClient {
             base_url,
             api_key,
             protocol,
-            provider_proxy,
+            provider_proxy: _,
             ref body_bytes,
             body: _,
             is_stream,
@@ -599,14 +581,10 @@ impl UpstreamClient {
             tracing::error!("AnthropicOfficial 不应进入通用 request_once");
             anyhow::bail!("内部错误: AnthropicOfficial 不应进入通用 request_once");
         }
-        let proxy_key = self.resolve_proxy(provider_proxy)?;
-        // chatgpt-account-id 仅 Codex OAuth 订阅请求携带:禁 redirect + zstd 压缩标记
-        let codex_subscription = extra_headers.contains_key("chatgpt-account-id");
-        if crate::claude_tls_fp::should_use_fingerprint_lane(matches!(protocol, Protocol::Claude,))
-        {
-            return self.request_once_fp(params, &proxy_key).await;
-        }
-        let client = self.client_for(&proxy_key, codex_subscription)?;
+        let key = self.pool_key(params)?;
+        let client = self.client(&key)?;
+        // chatgpt-account-id 仅 Codex OAuth 订阅请求携带:禁 redirect(见 pool_key)+ zstd 压缩标记
+        let codex_subscription = key.no_redirect;
 
         // Gemini 端点需要替换 {model} 占位符
         let endpoint = endpoint_path(protocol, is_stream);
@@ -625,11 +603,11 @@ impl UpstreamClient {
         // 认证头按协议:Gemini 直连用 x-goog-api-key(对齐 CPA gemini_executor,
         // generativelanguage 不收 Bearer);其余 Bearer
         let ua = user_agent(protocol, upstream_model, user_agents, inbound_user_agent);
-        let mut req = client.post(&url).header(reqwest::header::USER_AGENT, &ua);
+        let mut req = axum::http::Request::builder().header(USER_AGENT, &ua);
         if matches!(protocol, Protocol::Gemini) {
             req = req.header("x-goog-api-key", api_key);
         } else {
-            req = req.bearer_auth(api_key);
+            req = req.header(AUTHORIZATION, bearer_value(api_key)?);
         }
         for (name, value) in stream_headers(protocol, is_stream) {
             req = req.header(name, value);
@@ -664,9 +642,9 @@ impl UpstreamClient {
         if !grok_headers.is_empty() {
             // 对齐 grok-build inject_proxy_headers / sub2api ApplyCLIProxyHeaders:
             // Token-Auth、client-mode、authenticateresponse 仅官方 cli-chat-proxy host。
-            if reqwest::Url::parse(&url).is_ok_and(|parsed| {
+            if url.parse::<axum::http::Uri>().is_ok_and(|parsed| {
                 parsed
-                    .host_str()
+                    .host()
                     .is_some_and(|host| host.eq_ignore_ascii_case("cli-chat-proxy.grok.com"))
             }) {
                 req = req.header("X-XAI-Token-Auth", GROK_TOKEN_AUTH);
@@ -691,53 +669,17 @@ impl UpstreamClient {
         // Bytes clone 零拷贝);仅 Responses 顶层路由键前置，字段值不变
         // codex 订阅请求 body 已在 request() 内 zstd 压缩,声明编码
         if codex_subscription {
-            req = req.header(reqwest::header::CONTENT_ENCODING, "zstd");
+            req = req.header(CONTENT_ENCODING, "zstd");
         }
-        let req = req
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(bytes::Bytes::clone(body_bytes));
-        let resp = send_with_timeout(req, header_wait(is_stream)).await?;
-
-        let status = resp.status();
-        Ok(UpstreamResponse {
-            status,
-            body: UpstreamBody::Reqwest(resp),
-        })
-    }
-
-    /// Claude TLS fingerprint lane (wreq/BoringSSL):仅 Protocol::Claude messages 路径。
-    async fn request_once_fp(
-        &self,
-        params: &UpstreamRequest<'_>,
-        proxy_key: &str,
-    ) -> anyhow::Result<UpstreamResponse> {
-        let client = self.fp_client_for(proxy_key, false)?;
-        let endpoint = append_inbound_query("/v1/messages", params.query);
-        let url = format!("{}{}", params.base_url.trim_end_matches('/'), endpoint);
-        let ua = user_agent(
-            Protocol::Claude,
-            "",
-            params.user_agents,
-            params.inbound_user_agent,
-        );
-        let mut req = client
-            .post(&url)
-            .header(wreq::header::USER_AGENT, ua)
-            .bearer_auth(params.api_key);
-        for (name, value) in params.extra_headers {
-            req = req.header(name, value);
-        }
-        let resp = send_with_timeout_wreq(
-            req.header(wreq::header::CONTENT_TYPE, "application/json")
-                .body(bytes::Bytes::clone(&params.body_bytes)),
-            header_wait(params.is_stream),
-        )
-        .await?;
-        let status = resp.status();
-        Ok(UpstreamResponse {
-            status,
-            body: UpstreamBody::Wreq(resp),
-        })
+        let headers = finish_headers(req.header(CONTENT_TYPE, "application/json"))?;
+        let outbound = OutboundRequest {
+            url,
+            headers,
+            body: bytes::Bytes::clone(body_bytes),
+        };
+        Ok(send(&client, outbound, header_wait(is_stream))
+            .await?
+            .into())
     }
 }
 
@@ -1042,12 +984,14 @@ mod tests {
                 server.url.trim_start_matches("http://").parse().unwrap();
             let client = UpstreamClient::new(Some("direct".into()));
             client.clients.lock().unwrap().insert(
-                ("direct".into(), false),
-                Client::builder()
-                    .no_proxy()
-                    .resolve(&host.to_ascii_lowercase(), addr)
-                    .build()
-                    .unwrap(),
+                pool_key(TlsProfile::Default, "direct", false),
+                HttpClient::Default(
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .resolve(&host.to_ascii_lowercase(), addr)
+                        .build()
+                        .unwrap(),
+                ),
             );
             let url = format!("http://{host}:{}", addr.port());
             let body = serde_json::json!({"model": model});
@@ -1248,30 +1192,74 @@ mod tests {
         }
     }
 
-    #[test]
-    fn socks5h_proxy_key_builds_both_lanes() {
-        // socks5 被规范为 socks5h:reqwest 与 wreq 车道都须能用该键建 client
-        let client = UpstreamClient::new(Some("socks5://127.0.0.1:1080".into()));
-        let key = client.resolve_proxy(None).unwrap();
-        assert_eq!(key, "socks5h://127.0.0.1:1080");
-        client.client_for(&key, false).unwrap();
-        client.fp_client_for(&key, false).unwrap();
+    fn pool_key(profile: TlsProfile, proxy: &str, no_redirect: bool) -> PoolKey {
+        PoolKey {
+            profile,
+            proxy: proxy.into(),
+            no_redirect,
+        }
     }
 
     #[test]
-    fn drop_pooled_client_removes_cached_reqwest_and_fp() {
-        let client = UpstreamClient::new(Some("direct".into()));
-        client.client_for("direct", false).unwrap();
-        assert_eq!(client.clients.lock().unwrap().len(), 1);
-        client.drop_pooled_client(None, Protocol::OpenAiChat, &axum::http::HeaderMap::new());
-        assert!(client.clients.lock().unwrap().is_empty());
+    fn socks5h_proxy_key_builds_both_lanes() {
+        // socks5 被规范为 socks5h:两个后端都须能用该键建 client
+        let client = UpstreamClient::new(Some("socks5://127.0.0.1:1080".into()));
+        let key = client.resolve_proxy(None).unwrap();
+        assert_eq!(key, "socks5h://127.0.0.1:1080");
+        for profile in [TlsProfile::Default, TlsProfile::Bun] {
+            for no_redirect in [false, true] {
+                client
+                    .client(&pool_key(profile, &key, no_redirect))
+                    .unwrap();
+            }
+        }
+        assert_eq!(client.pooled_keys().len(), 4);
+    }
 
-        client.fp_client_for("direct", false).unwrap();
-        assert_eq!(client.fp_clients.lock().unwrap().len(), 1);
-        client.drop_pooled_client(None, Protocol::Claude, &axum::http::HeaderMap::new());
-        assert!(
-            client.fp_clients.lock().unwrap().is_empty(),
-            "Claude fingerprint lane must drop fp_clients"
+    #[test]
+    fn drop_pooled_client_removes_only_that_key() {
+        let client = UpstreamClient::new(Some("direct".into()));
+        let default = pool_key(TlsProfile::Default, "direct", false);
+        let bun = pool_key(TlsProfile::Bun, "direct", false);
+        client.client(&default).unwrap();
+        client.client(&bun).unwrap();
+        client.drop_pooled_client(&default);
+        assert_eq!(client.pooled_keys(), vec![bun.clone()]);
+        client.drop_pooled_client(&bun);
+        assert!(client.pooled_keys().is_empty());
+    }
+
+    #[test]
+    fn request_pool_key_follows_protocol_and_codex_identity() {
+        let client = UpstreamClient::new(Some("direct".into()));
+        let body = serde_json::json!({});
+        let uas = mock_user_agents();
+        let plain = axum::http::HeaderMap::new();
+        let mut codex = axum::http::HeaderMap::new();
+        codex.insert("chatgpt-account-id", "acct".parse().unwrap());
+        let key = |protocol, extra| {
+            client
+                .pool_key(&UpstreamRequest::for_test(
+                    "https://example.com",
+                    "k",
+                    protocol,
+                    &body,
+                    extra,
+                    &uas,
+                ))
+                .unwrap()
+        };
+        assert_eq!(
+            key(Protocol::Claude, &plain),
+            pool_key(TlsProfile::Bun, "direct", false)
+        );
+        assert_eq!(
+            key(Protocol::OpenAiChat, &plain),
+            pool_key(TlsProfile::Default, "direct", false)
+        );
+        assert_eq!(
+            key(Protocol::OpenAiResponses, &codex),
+            pool_key(TlsProfile::Default, "direct", true)
         );
     }
 
@@ -1317,12 +1305,14 @@ mod tests {
             };
             let client = UpstreamClient::new(Some("direct".into()));
             client.clients.lock().unwrap().insert(
-                ("direct".into(), false),
-                Client::builder()
-                    .no_proxy()
-                    .timeout(std::time::Duration::from_millis(100))
-                    .build()
-                    .unwrap(),
+                pool_key(TlsProfile::Default, "direct", false),
+                HttpClient::Default(
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(std::time::Duration::from_millis(100))
+                        .build()
+                        .unwrap(),
+                ),
             );
             let err = send_test_request(&client, addr, &mock_user_agents())
                 .await
@@ -1390,14 +1380,22 @@ mod tests {
             });
             let client = UpstreamClient::new(Some("direct".into()));
             let url = format!("http://{addr}/v1/messages/count_tokens");
+            let provider = ccextra_core::route::ProviderConfig::new(
+                "claude".into(),
+                Protocol::Claude,
+                vec![format!("http://{addr}")],
+                "sk-test".into(),
+                None,
+                false,
+                Vec::new(),
+            );
             let body = serde_json::json!({"model": "claude-sonnet-4-5", "messages": []});
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                client.send_fp_json_with_stale_retry(
-                    None,
+                client.send_json_with_stale_retry(
+                    &provider,
                     &url,
                     "claude-cli/test",
-                    "sk-test",
                     &axum::http::HeaderMap::new(),
                     &body,
                 ),
@@ -1528,32 +1526,29 @@ mod tests {
     #[test]
     fn test_client_caching() {
         let client = UpstreamClient::new(Some("direct".into()));
-        let _c1 = client.client_for("direct", false).unwrap();
-        let _c2 = client.client_for("direct", false).unwrap();
-        // 同一 proxy_key 应返回相同 client(Arc clone)
-        // 通过计数验证缓存命中
-        let count_before = client.clients.lock().unwrap().len();
-        let _c3 = client.client_for("direct", false).unwrap();
-        let count_after = client.clients.lock().unwrap().len();
-        assert_eq!(count_before, count_after, "缓存应命中,不应重建 client");
+        let key = pool_key(TlsProfile::Default, "direct", false);
+        client.client(&key).unwrap();
+        client.client(&key).unwrap();
+        assert_eq!(
+            client.pooled_keys(),
+            vec![key],
+            "缓存应命中,不应重建 client"
+        );
     }
 
     #[test]
-    fn test_client_different_proxies() {
+    fn test_pool_keyed_by_profile_proxy_and_redirect() {
         let client = UpstreamClient::new(Some("direct".into()));
-        let _c1 = client.client_for("direct", false).unwrap();
-        let _c2 = client.client_for("http://proxy1:8080", false).unwrap();
-        let _c3 = client.client_for("http://proxy2:9090", false).unwrap();
-        assert_eq!(client.clients.lock().unwrap().len(), 3);
-    }
-
-    #[test]
-    fn test_claude_fp_lane_isolates_client_pool() {
-        let client = UpstreamClient::new(Some("direct".into()));
-        let _default = client.client_for("direct", false).unwrap();
-        let _fp = client.fp_client_for("direct", false).unwrap();
-        assert_eq!(client.clients.lock().unwrap().len(), 1);
-        assert_eq!(client.fp_clients.lock().unwrap().len(), 1);
+        for profile in [TlsProfile::Default, TlsProfile::Bun] {
+            for proxy in ["direct", "http://proxy1:8080", "socks5h://proxy2:1080"] {
+                for no_redirect in [false, true] {
+                    client
+                        .client(&pool_key(profile, proxy, no_redirect))
+                        .unwrap();
+                }
+            }
+        }
+        assert_eq!(client.pooled_keys().len(), 12);
     }
 
     #[tokio::test]

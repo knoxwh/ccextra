@@ -34,6 +34,18 @@ struct Captured {
     body: Bytes,
 }
 
+/// 官方透传只建一个池:(Bun, 代理, 禁 redirect),不碰通用车道。
+fn assert_only_official_pool(upstream: &crate::upstream::UpstreamClient) {
+    assert_eq!(
+        upstream.pooled_keys(),
+        vec![crate::upstream::PoolKey {
+            profile: ccextra_core::route::TlsProfile::Bun,
+            proxy: "direct".into(),
+            no_redirect: true,
+        }]
+    );
+}
+
 async fn spawn_mock(router: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -384,9 +396,9 @@ async fn test_09_redirect_302_not_followed() {
     assert_eq!(cap.lock().unwrap().len(), 1);
 }
 
-/// 测试 10:count_tokens 满足 1-9(透传、不补 beta、原始体、无 UA、剔 key 与 AE 原样、本地 401、响应头/错误体、302 不跟)且不触碰 fp 池
+/// 测试 10:count_tokens 满足 1-9(透传、不补 beta、原始体、无 UA、剔 key 与 AE 原样、本地 401、响应头/错误体、302 不跟)且只建官方池
 #[tokio::test]
-async fn test_10_count_tokens_passthrough_and_zero_fp_clients() {
+async fn test_10_count_tokens_passthrough_and_only_official_pool() {
     let raw_resp: &'static [u8] = br#"{"input_tokens":123,"extra":"keep"}"#;
     let (base, cap) = spawn_capture_mock(
         StatusCode::OK,
@@ -467,9 +479,7 @@ async fn test_10_count_tokens_passthrough_and_zero_fp_clients() {
             CLAUDE_ACCEPT_ENCODING
         );
     }
-    let upstream = &state.config.read().await.runtime.upstream;
-    assert_eq!(upstream.fp_client_count(), 0);
-    assert_eq!(upstream.official_client_count(), 1);
+    assert_only_official_pool(&state.config.read().await.runtime.upstream);
 
     // 302 不跟随
     let (base302, cap302) = spawn_capture_mock(
@@ -1198,7 +1208,7 @@ async fn test_28_no_stale_retry_and_no_pool_eviction() {
                 }
             }
             if total == 1 {
-                // 预热第 1 次,使 official_clients 缓存建立
+                // 预热第 1 次,使官方池 client 缓存建立
                 let _ = sock
                     .write_all(
                         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
@@ -1231,7 +1241,7 @@ async fn test_28_no_stale_retry_and_no_pool_eviction() {
         StatusCode::OK
     );
     let upstream = state.config.read().await.runtime.upstream.clone();
-    assert_eq!(upstream.official_client_count(), 1);
+    assert_only_official_pool(&upstream);
 
     let resp = app(state).oneshot(make_req()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
@@ -1243,7 +1253,7 @@ async fn test_28_no_stale_retry_and_no_pool_eviction() {
     .unwrap();
     assert_eq!(body["error"]["type"], "api_error");
     assert_eq!(fail_hits.load(Ordering::SeqCst), 1, "不得触发 stale 重试");
-    assert_eq!(upstream.official_client_count(), 1, "不得丢池重建");
+    assert_only_official_pool(&upstream); // 不得丢池重建
 }
 
 /// 测试 29:流式停顿超过 SEND_TIMEOUT(3s)不被掐;上游在 message_stop 前直接断流时结束连接且不补任何事件
@@ -1422,7 +1432,7 @@ async fn capture_client_hello_shape(ln: TcpListener) -> (Vec<u8>, Vec<u16>, Vec<
 }
 
 /// 测试 31:官方透传出站 ClientHello 与 Claude 指纹车道构建一致(Bun 套件/扩展顺序,ALPN 仅 http/1.1),
-/// 且只进 official_clients、不碰 fp_clients
+/// 且只建官方池 (Bun, 代理, 禁 redirect)
 #[tokio::test]
 async fn test_31_official_uses_claude_fingerprint_client_hello() {
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1462,7 +1472,5 @@ async fn test_31_official_uses_claude_fingerprint_client_hello() {
         "官方透传 ClientHello 应与 Claude 指纹车道一致"
     );
     assert_eq!(official.2, b"\x00\x09\x08http/1.1", "ALPN 只报 http/1.1");
-    let upstream = state.config.read().await.runtime.upstream.clone();
-    assert_eq!(upstream.official_client_count(), 1);
-    assert_eq!(upstream.fp_client_count(), 0);
+    assert_only_official_pool(&state.config.read().await.runtime.upstream);
 }

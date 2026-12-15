@@ -16,6 +16,16 @@ pub enum Protocol {
     Gemini,
 }
 
+/// 出站 TLS 档位:决定上游连接用哪套 TLS 栈与 ClientHello。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsProfile {
+    /// reqwest + rustls,ALPN 优先 h2、回落 HTTP/1.1
+    Default,
+    /// 复刻 Claude Code (Bun / BoringSSL) ClientHello,仅 HTTP/1.1
+    Bun,
+}
+
 #[derive(Debug, Clone)]
 pub struct RouteDecision {
     /// provider 名(日志 / unfit 登记等);name 允许重复,取配置请用 [`RouteDecision::provider_config`]
