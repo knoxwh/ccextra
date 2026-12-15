@@ -31,15 +31,21 @@ Match Claude Code 2.1.316 ClientHello:
 
 ## Current solution (wreq / BoringSSL)
 
-Fingerprint lane uses **wreq 0.16 + BoringSSL (`btls`)** with a hand-tuned `TlsOptions`
+The Bun TLS profile (`crate::upstream::backend::bun`) uses **wreq 0.16 + BoringSSL (`btls`)** with a hand-tuned `TlsOptions`
 spec from the sampler peet JSON (cipher list, curves, sigalgs, key shares, extension
 order, GREASE off, OCSP + SCT on, ALPN `http/1.1` only).
 
-Non-Claude protocols stay on **reqwest + rustls**. `protocol: anthropic_official` reuses the same
-`build_fingerprint_client` (no-redirect) in its own `official_clients` pool, without the lane's UA/header
-scrub or stale retry. Lane is always on for every
-config `protocol: claude` provider (static API / third-party Claude-compatible;
-no config flag).
+Lane selection (`crate::upstream::policy`): `protocol: anthropic_official` always uses Bun (pool key
+`(Bun, proxy, no_redirect=true)`, no UA/header scrub, no stale retry); `protocol: claude` to
+`https://api.anthropic.com` (port empty/443, case-insensitive host) uses Bun; any provider can opt in or out
+with `tls_profile: bun | default`. Everything else, including third-party Claude relays, uses the Default
+profile (**reqwest + rustls**, ALPN h2 + http/1.1).
+
+Module layout: this directory holds only the sampled profile (`profile.rs` + vendored JSON). The client
+builder lives in `upstream/backend/bun.rs`; a wreq/btls upgrade (e.g. ML-DSA sigalgs) touches only
+`backend/bun.rs`, `profile.rs` and Cargo. Offline baselines: `scripts/check_fingerprints.sh` runs
+`tests/claude_fp_loopback.rs` (Bun) and `tests/default_fp_loopback.rs` (Default: JA4
+`t13d1011h2_61a7ad8aa9b6_0d308c48d2a3`, JA3 pinned with extensions sorted because rustls randomizes order).
 
 ## Acceptance
 
@@ -63,6 +69,6 @@ Claude Code upgrades (see that tool's README / `sample.sh`).
 
 Claude passthrough keeps inbound `Accept-Encoding`, or fills `gzip, deflate, br, zstd`
 (CLI/CPA). `anthropic_official` also forwards inbound `Accept-Encoding` verbatim but fills
-nothing (when absent, wreq's decoder sends `zstd,gzip,deflate,br`). Both the wreq fingerprint lane and default reqwest client enable
+nothing (when absent, wreq's decoder sends `zstd,gzip,deflate,br`). Both the Bun (wreq) and Default (reqwest) profiles enable
 gzip/brotli/deflate/zstd auto-decompress so SSE/JSON stay readable.
 

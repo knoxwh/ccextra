@@ -88,7 +88,10 @@ OpenAI Chat 或 Responses 的 provider 级缓存桶标识。来自 Claude Code �
 ## 运行时术语
 
 **UpstreamClient**
-分池发送器：默认车道按 (proxy, no_redirect) 缓存 `reqwest::Client`；`protocol: claude` 走 Claude TLS fingerprint lane（wreq/BoringSSL），按 (proxy, no_redirect) 缓存进 `fp_clients`；`protocol: anthropic_official` 走独立 `official_clients` 池（同一指纹车道构建 wreq/BoringSSL、按代理键缓存、禁重定向、无总超时）。它选择协议端点、认证、User-Agent、Grok 会话头和流式头。Responses 序列化时先发顶层 `model`、`stream` 和已有 `service_tier`，供网关在大 input 到达前路由；其余键序与值不变。
+上游发送器：一条请求构建路径，一张池表按 `PoolKey (TLS 档位, 代理, no_redirect)` 缓存 `HttpClient`（Default = reqwest/rustls，可 h2；Bun = wreq/BoringSSL 复刻 Claude Code ClientHello，仅 HTTP/1.1）。档位见 **TlsProfile**；官方透传固定 (Bun, 代理, true)、禁重定向、无总超时。它选择协议端点、认证、User-Agent、Grok 会话头和流式头。Responses 序列化时先发顶层 `model`、`stream` 和已有 `service_tier`，供网关在大 input 到达前路由；其余键序与值不变。
+
+**TlsProfile（TLS 档位）**
+provider 可选字段 `tls_profile: bun | default`。缺省：`anthropic_official` 恒 bun；`protocol: claude` 且 base_url 为 `https://api.anthropic.com`（端口空或 443，主机大小写不敏感）走 bun；其余 default。显式值优先，官方透传只能缺省或 bun。
 
 **Grok CLI 身份**
 Grok Chat/Responses 请求使用 `x-grok-client-identifier: grok-pager`、`x-grok-client-mode: interactive` 与 `grok-pager/{version} grok-shell/{version} ({os}; {arch})`。版本默认 `1.0.46`，可由 `user_agents.grok_version` 覆盖；`x-authenticateresponse: authenticate-response` 仅官方 `cli-chat-proxy.grok.com` 添加，不用于普通 API 或其他模型/协议。

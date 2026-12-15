@@ -653,7 +653,7 @@ impl UpstreamClient {
                 session_id = ?session_id,
                 upstream_model = upstream_model,
                 protocol = ?protocol,
-                "upstream.rs grok 头注入"
+                "grok 头注入"
             );
         }
         for (name, value) in grok_headers {
@@ -969,8 +969,12 @@ mod tests {
                 "gpt-5",
                 None,
             ),
-            // Protocol::Claude 走 fingerprint 车道(无 reqwest resolve),不进本表;
-            // 空头已由 test_grok_cli_headers_chat_gpt_empty 覆盖。
+            (
+                "cli-chat-proxy.grok.com",
+                Protocol::Claude,
+                "grok-4.7",
+                None,
+            ),
         ] {
             let (server, captured) = spawn_captured_server(
                 &endpoint_path(protocol, false),
@@ -1034,8 +1038,8 @@ mod tests {
         assert_eq!(
             chat,
             vec![
-                (reqwest::header::ACCEPT.as_str(), "text/event-stream"),
-                (reqwest::header::CACHE_CONTROL.as_str(), "no-cache"),
+                (ACCEPT.as_str(), "text/event-stream"),
+                (CACHE_CONTROL.as_str(), "no-cache"),
             ]
         );
         assert_eq!(stream_headers(Protocol::OpenAiResponses, true), chat);

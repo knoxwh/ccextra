@@ -1394,7 +1394,7 @@ async fn test_30_non_claude_exact_official_model_not_sanitized() {
 }
 
 /// 读第一个 TLS 记录里的 ClientHello,抽出 (cipher suites, 扩展类型序列, ALPN 列表原始字节)。
-/// 指纹车道关闭了 GREASE 与扩展乱序,同一构建两次连接这三项应逐字节相同。
+/// Bun 档位关闭了 GREASE 与扩展乱序,同一构建两次连接这三项应逐字节相同。
 async fn capture_client_hello_shape(ln: TcpListener) -> (Vec<u8>, Vec<u16>, Vec<u8>) {
     let (mut sock, _) = ln.accept().await.unwrap();
     let mut raw = Vec::new();
@@ -1431,7 +1431,7 @@ async fn capture_client_hello_shape(ln: TcpListener) -> (Vec<u8>, Vec<u16>, Vec<
     (ciphers, exts, alpn)
 }
 
-/// 测试 31:官方透传出站 ClientHello 与 Claude 指纹车道构建一致(Bun 套件/扩展顺序,ALPN 仅 http/1.1),
+/// 测试 31:官方透传出站 ClientHello 与 Bun 档位构建一致(Bun 套件/扩展顺序,ALPN 仅 http/1.1),
 /// 且只建官方池 (Bun, 代理, 禁 redirect)
 #[tokio::test]
 async fn test_31_official_uses_claude_fingerprint_client_hello() {
@@ -1464,13 +1464,10 @@ async fn test_31_official_uses_claude_fingerprint_client_hello() {
     .await;
     let lane = tokio::time::timeout(Duration::from_secs(10), cap)
         .await
-        .expect("no ClientHello from fingerprint lane")
+        .expect("no ClientHello from Bun profile client")
         .unwrap();
 
-    assert_eq!(
-        official, lane,
-        "官方透传 ClientHello 应与 Claude 指纹车道一致"
-    );
+    assert_eq!(official, lane, "官方透传 ClientHello 应与 Bun 档位一致");
     assert_eq!(official.2, b"\x00\x09\x08http/1.1", "ALPN 只报 http/1.1");
     assert_only_official_pool(&state.config.read().await.runtime.upstream);
 }

@@ -1,4 +1,4 @@
-//! Live peet.ws probe for the Claude Bun fingerprint lane.
+//! Live peet.ws probe for the Bun TLS profile (`upstream::build_bun_client`).
 //!
 //! ```text
 //! cargo run -p ccextra-server --example peet_fp

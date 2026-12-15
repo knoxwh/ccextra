@@ -8,7 +8,7 @@ mod common;
 use ccextra_server::claude_tls_fp::{TARGET_JA3_HASH, TARGET_JA4, ja3_hash};
 use ccextra_server::upstream::build_bun_client;
 
-/// `no_redirect`:`protocol: claude` 用 false,官方透传 `official_client_for` 用 true;两者 Hello 须一致。
+/// `no_redirect`:普通 Bun 档位请求用 false,官方透传与 Codex 订阅用 true;两者 Hello 须一致。
 async fn assert_client_hello_matches_target(no_redirect: bool) {
     let client = build_bun_client("direct", no_redirect).unwrap();
     let (ja3, ja4, ja4_r) = common::capture_fingerprint(|url| async move {

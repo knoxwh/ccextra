@@ -30,7 +30,7 @@ ccextra sits between Claude Code (or any Anthropic Messages client) and your mod
 | **Request stabilization** | Normalizes tools, schemas and history to reduce incidental drift between turns, which helps upstream prompt caching (the actual hit rate still depends on the upstream). |
 | **Capability adaptation** | Converts messages, tools and images per protocol; `models.json` clamps reasoning effort to what each model supports. |
 | **OAuth providers** | xAI Grok and Codex: credential login, loading and refresh. |
-| **Claude fingerprint lane** | `protocol: claude` and `anthropic_official` go out through wreq/BoringSSL by default (Bun-aligned TLS ClientHello, HTTP/1.1). |
+| **TLS profiles** | `anthropic_official` and `protocol: claude` to `api.anthropic.com` use the Bun profile (wreq/BoringSSL, Claude Code ClientHello, HTTP/1.1). Everything else, including third-party Claude relays, uses the default profile (reqwest/rustls, h2 or HTTP/1.1). Override per provider with `tls_profile`. |
 | **Hot reload** | Saving `config.yaml` / `models.json`, or calling `POST /reload`, publishes a new config atomically. In-flight requests keep the old snapshot. |
 
 ## Architecture
@@ -68,7 +68,7 @@ This lets Claude Code reach Anthropic through ccextra while still using its own 
 - **Config rules** (checked at startup and on reload): `key` must be empty; `base_url` must be exactly `https://api.anthropic.com` (port empty or 443, no path, query, fragment or userinfo); no `metadata`; every model has `alias == name`, so `model` is never rewritten.
 - **`claude-*` wildcard**: allowed only for `anthropic_official`, at most one per provider, must start with `claude-` and end with a single `*`. Exact entries win; other `claude-…` names hit the wildcard and are forwarded as-is; `claude-`, `claude-*` and `claude-**` return 404. `/v1/models` does not list wildcard entries.
 - **Verbatim request**: the body is forwarded as raw bytes (no normalization, payload overrides, effort clamping or system sanitizing). Headers are forwarded as-is, including `Accept-Encoding`, except hop-by-hop headers, `host`, `content-length`, `x-api-key` and `x-ccextra-key`. `Content-Type` defaults to `application/json` only when missing. No beta flags or User-Agent are added.
-- **Outbound TLS**: built like the `protocol: claude` fingerprint lane (wreq/BoringSSL, Bun ClientHello, HTTP/1.1 only) in its own connection pool.
+- **Outbound TLS**: always the Bun profile (wreq/BoringSSL, Claude Code ClientHello, HTTP/1.1 only), pool key `(Bun, proxy, no redirect)`; `tls_profile: default` is rejected.
 - **Verbatim response**: upstream status, headers (minus hop-by-hop and `set-cookie`), error bodies and SSE bytes are returned unchanged: no `: keepalive`, no rebuilt errors, no synthetic `timeout_error` / `message_stop`, no 180s idle timeout.
 - **No retries**: redirects are not followed; no retry, credential refresh or `base_url` rotation. Local errors: connect failure → 502; response-header timeout → 408 (streaming 60s, non-streaming 600s, `count_tokens` 60s); a non-`identity` inbound `Content-Encoding` → 415.
 - `count_tokens` is passed through the same way; `logging.request_body` does not apply to this path.
@@ -185,6 +185,7 @@ All fields are documented in [config.example.yaml](config.example.yaml). The mos
 | `server.proxy_url` / provider `proxy_url` | The provider value overrides the server value; one of them is required. `"direct"` / `"none"` means no proxy; `http`, `https` and `socks5h` are supported (`socks5` is rewritten to `socks5h`). Missing, empty or invalid values fail startup and reload. |
 | `secret_key` | Local entry auth for `/v1/*`. Bcrypt-hashed on load. Clients send it as `x-api-key` or `Authorization: Bearer`. The plaintext must not start with `sk-ant-`. |
 | `payload` | Glob-matched overrides for top-level request parameters, optionally scoped to a `protocol` |
+| `tls_profile` | Optional provider TLS profile: `bun` (Claude Code ClientHello, HTTP/1.1) or `default` (reqwest/rustls, h2 allowed). Unset: `anthropic_official` and `protocol: claude` to `https://api.anthropic.com` (port empty or 443, any case) use `bun`; subdomains and look-alike hosts do not count; everything else uses `default`. `anthropic_official` accepts only unset or `bun` |
 | `prompt_cache_key` | Provider switch for `openai_chat` / `openai_responses`: injects the Claude Code session ID as `prompt_cache_key`; never overwrites a non-empty value |
 | `models_file` | Reasoning-level table, default `models.json` next to the config. Missing file = no clamping. |
 | `official_instance` | `on` / `off` (default `off`). Read only by `service.sh`; has no effect on the running process. Run `./service.sh start` or `restart` after changing it. |
@@ -256,7 +257,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 | Crate | Responsibility |
 | :--- | :--- |
 | `ccextra-cli` | CLI, startup, config loading and file watching |
-| `ccextra-server` | HTTP server, OAuth, SSE, connection pools, TLS fingerprint lane |
+| `ccextra-server` | HTTP server, OAuth, SSE, upstream client and TLS profiles |
 | `ccextra-core` | IO-free logic: routing, normalization, protocol conversion, reasoning table |
 
 Design notes: [docs/design.md](docs/design.md) · Glossary: [docs/glossary.md](docs/glossary.md)

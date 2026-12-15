@@ -14,8 +14,8 @@ ccextra 将 Anthropic Messages 入口接到不同上游协议，同时尽量保�
   - `http/`：请求处理与路由装配（`handlers/`、`auth`、`retry`、`claude_relay`、`official`、`error`、`unfit`、`session_tokens`、`access_log`）。
   - `sse/`：响应流状态机（含 `responses/` 专用子模块：`state_machine`、`function_call`、`thinking`、`compensations`、`web_search`）。
   - `codex/`、`xai/`：两类 OAuth 订阅，各含 `credential`/`store`/`oauth`/`refresh`/`login`/`provider` 等模块；共用的凭证写回、刷新锁、刷新错误分类、阻塞读写与登录辅助在 `oauth_common`。
-  - `claude_tls_fp/`：`protocol: claude` 出站（静态 API / 中转）的 TLS 指纹客户端（对齐 Claude Code / Bun 基线，仅 HTTP/1.1）。
-  - `upstream`：上游 HTTP 客户端（URL 轮转、请求体编码/压缩、协议头）。
+  - `claude_tls_fp/`：Claude Code (Bun) ClientHello 采样档案（常量、JA3/JA4 工具），只含数据，不建 client。
+  - `upstream/`：上游 HTTP 客户端。`mod.rs` 一条请求构建路径（URL 轮转、请求体编码/压缩、协议头、池键与 stale 重试）；`policy.rs` 选 TLS 档位；`transport.rs` 出站头 scrub、带响应头等待的发送、`HttpClient`/`UpstreamBody` 两后端统一类型与 stale 判定；`backend/default.rs` reqwest + rustls（含 OAuth 控制面 client）；`backend/bun.rs` wreq + BoringSSL 复刻 Bun ClientHello。
 - `ccextra-cli`：命令行、YAML 配置加载、日志初始化和进程启动。用户 `models.json` 在此读取。
 
 这种分层使转换规则可用单元测试验证，网络和锁生命周期集中在 server。
@@ -75,9 +75,9 @@ ccextra 将 Anthropic Messages 入口接到不同上游协议，同时尽量保�
 
 **错误映射**：连接、DNS、TLS、代理或客户端构建失败返回 502 `api_error`；等响应头超过上限返回 408 `timeout_error`（messages 按 `header_wait`：流式 `SEND_TIMEOUT` 60s、非流 600s；count_tokens 用 `SEND_TIMEOUT` 60s）。
 
-**独立 client 池**：`UpstreamClient::official_client_for` 按代理键缓存，与 `clients`、`fp_clients` 隔离；复用 Claude TLS 指纹车道的构建 `build_fingerprint_client(proxy, no_redirect=true)`（wreq/BoringSSL，Bun ClientHello，ALPN 仅 `http/1.1`，与真实 Claude Code 直连的 TLS 一致），`redirect(Policy::none())`，建连参数同指纹车道（每 host 空闲 4、池空闲 45s、建连 10s、TCP keepalive 30s、`tcp_nodelay`），没有 `Client::timeout`。只换 TLS 与 HTTP 版本，透传规则不变：不注入 UA、不 scrub 头。代理取 provider `proxy_url`，缺省用全局。
+**client 池**：池键 `(Bun, 代理, no_redirect=true)`，与通用请求共用 `UpstreamClient` 的同一张池表（键不同即不同 Client；同代理下显式 `tls_profile: bun` 的 Codex 订阅请求会复用同一构建参数的 Client，无 cookie store，不共享凭证）。Bun 档位 `build_bun_client(proxy, no_redirect=true)`：wreq/BoringSSL，Bun ClientHello，ALPN 仅 `http/1.1`，与真实 Claude Code 直连的 TLS 一致，`redirect(Policy::none())`，建连参数同默认档位（每 host 空闲 4、池空闲 45s、建连 10s、TCP keepalive 30s、`tcp_nodelay`），没有 `Client::timeout`。只换 TLS 与 HTTP 版本，透传规则不变：不注入 UA、不 scrub 头。代理取 provider `proxy_url`，缺省用全局。
 
-**不重试、不刷新**：不做 `base_url` 轮转（只允许一个 URL）、stale 丢池重发、400/401 重试、首帧重试或凭证刷新，不调用 `drop_pooled_client` / `request_once`（两处对官方变体只有防御分支）。不走指纹车道的 `request_once_fp` / `fp_clients`，只共用其 client 构建。`logging.request_body` 对官方路径不生效，任何日志都不记 `Authorization`。`count_tokens` 同样遵守以上全部规则。
+**不重试、不刷新**：不做 `base_url` 轮转（只允许一个 URL）、stale 丢池重发、400/401 重试、首帧重试或凭证刷新，不调用 `drop_pooled_client` / `request_once`（两处对官方变体只有防御分支）。不经 `request_once` 与出站头 scrub，直接 `HttpClient::execute`。`logging.request_body` 对官方路径不生效，任何日志都不记 `Authorization`。`count_tokens` 同样遵守以上全部规则。
 
 ## 缓存稳定化
 
@@ -124,7 +124,7 @@ Responses 的最终 body 在 payload 覆盖后、zstd 压缩前序列化，对�
 
 Grok 交互身份对齐 sub2api `ad05eda15`：Chat/Responses 的 identifier 为 `grok-pager`，mode 为 `interactive`，UA 为 `grok-pager/{version} grok-shell/{version} ({os}; {arch})`。默认版本 `1.0.46`，已有 `user_agents.grok_version` 覆盖原样保留；不新增版本钳制。`x-authenticateresponse: authenticate-response` 仅解析后 host 等于 `cli-chat-proxy.grok.com` 时添加，不匹配子域或路径字面量；既有模型/协议门控与 session/doom-loop 语义不变。
 
-`UpstreamClient` 分池管理：默认车道按 (proxy, no_redirect) 缓存 `reqwest::Client`；`protocol: claude` 走 Claude TLS fingerprint lane（wreq/BoringSSL），按 (proxy, no_redirect) 进 `fp_clients`；`protocol: anthropic_official` 走独立 `official_clients` 池（同一指纹车道构建 wreq/BoringSSL、按代理键缓存、`redirect(Policy::none())`、无 `Client::timeout`，见上节）。请求使用协议对应 URL、认证和 User-Agent：Gemini 使用 `x-goog-api-key`，其他协议使用 Bearer；Responses 的 GPT 请求带 Codex 会话头，Grok 请求带 CLI 身份头和会话亲和 `x-grok-conv-id`。连接池空闲 45s（TCP keepalive 30s；流 chunk idle 为服务当前设置 180s，不是池寿命）。`send()` 等到响应头：流式与 `count_tokens` 最多 60s，非流式最多 600s（上游生成完才回头，60s 会截断长生成并触发 URL 回退重发；对齐 sub2api `gateway.response_header_timeout` 默认 600s、Anthropic SDK 10 分钟，CPA 不设上限）。流式路径在转换前对上游 `stream.next()` 套 180s chunk idle，超时发 Anthropic `timeout_error`，不套 `Client::timeout` 掐整条 SSE。复用连接死亡（reset/broken pipe/提前关闭）先丢掉缓存 Client 再建池，再立刻重试一次；等响应头 `SEND_TIMEOUT`「上游请求超时」映射为 408 `timeout_error`（对齐 CPA Claude），且不走死连接重试，避免真慢被放大成双倍空等；普通建连失败/建连超时（传输层 `is_timeout`）不属于死连接，交给 URL 回退，避免单 URL 建连超时被内部重试放大。`build()` 失败返回错误，不回落到默认 Client。
+`UpstreamClient` 一张池表按 `PoolKey (TLS 档位, 代理, no_redirect)` 缓存 `HttpClient`（`Default(reqwest::Client)` / `Bun(wreq::Client)`），两档位共用同一请求构建、出站头 scrub、响应头等待、stale 丢池重试与错误映射。TLS 档位（`upstream/policy.rs`）：`anthropic_official` 恒为 Bun（配置校验拒绝 `tls_profile: default`）；其余 provider 显式 `tls_profile: bun | default` 优先；缺省时 `protocol: claude` 且 base_url 为 `https://api.anthropic.com`（主机大小写不敏感，端口空或 443；子域、仿冒后缀、末尾点、空端口、userinfo、非 https 均不算）走 Bun，其余（含第三方 Claude 中转）走 Default（reqwest + rustls，ALPN 优先 h2、回落 HTTP/1.1，h2 keepalive 15s/5s）。Bun 档位仅 HTTP/1.1。`no_redirect` 仅 Codex 订阅（`chatgpt-account-id`）与官方透传为 true。请求使用协议对应 URL、认证和 User-Agent：Gemini 使用 `x-goog-api-key`，其他协议使用 Bearer；Responses 的 GPT 请求带 Codex 会话头，Grok 请求带 CLI 身份头和会话亲和 `x-grok-conv-id`。连接池空闲 45s（TCP keepalive 30s；流 chunk idle 为服务当前设置 180s，不是池寿命）。`send()` 等到响应头：流式与 `count_tokens` 最多 60s，非流式最多 600s（上游生成完才回头，60s 会截断长生成并触发 URL 回退重发；对齐 sub2api `gateway.response_header_timeout` 默认 600s、Anthropic SDK 10 分钟，CPA 不设上限）。流式路径在转换前对上游 `stream.next()` 套 180s chunk idle，超时发 Anthropic `timeout_error`，不套 `Client::timeout` 掐整条 SSE。复用连接死亡（reset/broken pipe/提前关闭）先丢掉缓存 Client 再建池，再立刻重试一次；等响应头 `SEND_TIMEOUT`「上游请求超时」映射为 408 `timeout_error`（对齐 CPA Claude），且不走死连接重试，避免真慢被放大成双倍空等；普通建连失败/建连超时（传输层 `is_timeout`）不属于死连接，交给 URL 回退，避免单 URL 建连超时被内部重试放大。`build()` 失败返回错误，不回落到默认 Client。
 
 非流响应 body 有界读取：成功 body 上限 16 MiB（恰好上限可读，多 1 字节拒绝），错误 body 最多保留 256 KiB（超出停止读取并标记截断，截断前缀不当作完整 JSON 解析）；读取停顿与流 chunk idle 共用 180s，每次非空数据后重置，空 chunk 不续期。成功 body 超限返回 502（`api_error`）、停顿返回 504（`timeout_error`，对齐 CPA Claude）；错误 body 截断或读取失败保留已知上游状态（429/401 不被改写），生成有界 Anthropic error，不再触发上游重试。OAuth 控制面请求同样有界，保留各自 30s 请求总超时。非 Claude 协议非流响应 200 成功但转换层无输出（body 非 JSON、缺 `choices`/`response` 等关键字段、shape 不可识别）时返回 502 `api_error`，不透传上游字节；Claude 直通路径不受此限制。
 
