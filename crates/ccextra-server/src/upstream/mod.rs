@@ -1056,10 +1056,22 @@ mod tests {
     #[tokio::test]
     async fn outbound_headers_single_content_type_and_json_accept() {
         use crate::test_support::spawn_captured_server;
-        // 模拟旧 bug:extra_headers 带 Content-Type,与 upstream 再 append 叠双头
-        for (protocol, path, model, stream, expect_accept) in [
+        // 模拟旧 bug:extra_headers 带 Content-Type,与 upstream 再 append 叠双头;
+        // 覆盖 Default(reqwest) 与 Bun(wreq) 两个后端的真实出站头
+        for (protocol, tls_profile, expected_profile, path, model, stream, expect_accept) in [
             (
                 Protocol::Claude,
+                None,
+                TlsProfile::Default,
+                "/v1/messages",
+                "claude-opus-5",
+                false,
+                "application/json",
+            ),
+            (
+                Protocol::Claude,
+                Some(TlsProfile::Bun),
+                TlsProfile::Bun,
                 "/v1/messages",
                 "claude-opus-5",
                 false,
@@ -1067,6 +1079,8 @@ mod tests {
             ),
             (
                 Protocol::OpenAiChat,
+                None,
+                TlsProfile::Default,
                 "/chat/completions",
                 "gpt-4",
                 false,
@@ -1074,6 +1088,8 @@ mod tests {
             ),
             (
                 Protocol::OpenAiChat,
+                None,
+                TlsProfile::Default,
                 "/chat/completions",
                 "gpt-4",
                 true,
@@ -1081,6 +1097,8 @@ mod tests {
             ),
             (
                 Protocol::Gemini,
+                None,
+                TlsProfile::Default,
                 "/v1beta/models/gemini-2.5-pro:generateContent",
                 "gemini-2.5-pro",
                 false,
@@ -1098,22 +1116,30 @@ mod tests {
             let uas = mock_user_agents();
             let mut req =
                 UpstreamRequest::for_test(&server.url, "sk-test", protocol, &body, &extra, &uas);
+            req.tls_profile = tls_profile;
             req.provider_proxy = Some("direct");
             req.is_stream = stream;
-            let result = UpstreamClient::new(Some("direct".into()))
-                .request(req)
-                .await
-                .unwrap();
-            assert_eq!(result.status, axum::http::StatusCode::OK, "{protocol:?}");
+            let client = UpstreamClient::new(Some("direct".into()));
+            let result = client.request(req).await.unwrap();
+            assert_eq!(
+                result.status,
+                axum::http::StatusCode::OK,
+                "{protocol:?} {tls_profile:?}"
+            );
+            assert_eq!(
+                client.pooled_keys(),
+                vec![pool_key(expected_profile, "direct", false)],
+                "{protocol:?} {tls_profile:?} pool"
+            );
             assert_eq!(
                 captured.header_values("content-type"),
                 vec!["application/json"],
-                "{protocol:?} content-type"
+                "{protocol:?} {tls_profile:?} content-type"
             );
             assert_eq!(
                 captured.header_values("accept"),
                 vec![expect_accept],
-                "{protocol:?} accept"
+                "{protocol:?} {tls_profile:?} accept"
             );
         }
     }

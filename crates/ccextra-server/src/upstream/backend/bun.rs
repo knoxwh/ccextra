@@ -32,12 +32,12 @@ pub fn build_bun_client(proxy_key: &str, no_redirect: bool) -> anyhow::Result<Cl
         builder = builder.no_proxy();
     } else {
         let proxy = wreq::Proxy::all(proxy_key)
-            .map_err(|e| anyhow::anyhow!("解析 fingerprint 代理失败: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("解析 Bun 档位代理失败: {e}"))?;
         builder = builder.proxy(proxy);
     }
     builder
         .build()
-        .map_err(|e| anyhow::anyhow!("构建 Claude fingerprint HTTP client 失败: {e}"))
+        .map_err(|e| anyhow::anyhow!("构建 Bun 档位 HTTP client 失败: {e}"))
 }
 
 fn bun_cipher_list() -> &'static str {
