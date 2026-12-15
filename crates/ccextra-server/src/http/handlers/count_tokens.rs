@@ -92,7 +92,7 @@ pub async fn handle_count_tokens(
         let extra_headers = claude_passthrough_headers(&headers);
         let ua = inbound_user_agent.unwrap_or(user_agents.claude_cli.as_str());
 
-        // 与 messages 同车道(protocol: claude 走 Bun);stale 时丢池再建一次
+        // 与 messages 同一 TLS 档位策略(见 upstream::select_tls_profile);stale 时丢池再建一次
         let upstream = upstream_client
             .send_json_with_stale_retry(provider, &url, ua, &extra_headers, &body_json)
             .await

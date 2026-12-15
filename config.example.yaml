@@ -24,9 +24,13 @@ secret_key: "sk-ccextra-xxx"
 # Codex 凭证目录(可选)。默认配置文件旁 .cache/codex。
 # codex_auth_dir: ".cache/codex"
 
-# 凡 config protocol: claude 出站默认走 Bun TLS 指纹车道(wreq/BoringSSL,
-# 对齐 Claude Code / Bun peet JA3/JA4 + HTTP/1.1);anthropic_official 也在独立池复用同一 TLS 构建。
-# 验收: cargo run -p ccextra-server --example peet_fp
+# 出站 TLS 档位(provider 级 tls_profile,可选):
+#   default — reqwest + rustls,ALPN 优先 h2、回落 HTTP/1.1
+#   bun     — wreq + BoringSSL,复刻 Claude Code (Bun) ClientHello(peet JA3/JA4),仅 HTTP/1.1
+# 缺省自动:anthropic_official 恒为 bun;protocol: claude 且 base_url 主机为 api.anthropic.com
+# (https,端口空或 443,大小写不敏感;子域/仿冒域/末尾点/userinfo 不算)走 bun;其余(含第三方 Claude 中转)走 default。
+# 显式值优先;anthropic_official 只能缺省或写 bun。
+# 验收: cargo run -p ccextra-server --example peet_fp;离线基线 scripts/check_fingerprints.sh
 # 说明: crates/ccextra-server/src/claude_tls_fp/STATUS.md
 
 # reasoning 级别注册表(可选)。相对配置文件解析,默认同目录 models.json。
@@ -49,6 +53,8 @@ providers:
     key: sk-ant-xxx
     # 可选；覆盖全局代理，"direct"/"none" 直连，空字符串视为配置错误
     proxy_url: "direct"
+    # 可选;第三方中转缺省 default(可协商 h2)。需要 Claude Code 指纹时显式写 bun
+    # tls_profile: bun
     models:
       - name: claude-opus-5
         alias: claude-opus-5

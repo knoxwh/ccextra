@@ -7,14 +7,14 @@
 //! - 响应状态码、非 hop-by-hop 头、错误体与 SSE 字节流原样回传,不加 180s 空闲超时
 
 use crate::http::{ConfigSnapshot, error::AppError};
-use crate::upstream::{ExecuteError, OutboundRequest, PoolKey};
+use crate::upstream::{ExecuteError, OutboundRequest, PoolKey, select_tls_profile};
 use axum::{
     body::Body,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
 };
 use bytes::Bytes;
-use ccextra_core::route::{RouteDecision, TlsProfile};
+use ccextra_core::route::RouteDecision;
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
@@ -305,9 +305,9 @@ pub(crate) async fn relay_official_with_timeout(
                 format!("官方上游代理配置错误: {e}"),
             )
         })?;
-    // Bun 档位、固定禁 redirect;池键 (Bun, 代理, true) 与通用车道键不同
+    // 官方协议恒为 Bun 档位、固定禁 redirect
     let pool_key = PoolKey {
-        profile: TlsProfile::Bun,
+        profile: select_tls_profile(provider.protocol, provider.tls_profile, base_url),
         proxy: proxy_key,
         no_redirect: true,
     };

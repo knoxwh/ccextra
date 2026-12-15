@@ -14,10 +14,12 @@ use axum::http::header::{
 use ccextra_core::route::{Protocol, TlsProfile};
 
 mod backend;
+mod policy;
 mod transport;
 
 pub(crate) use backend::build_control_plane_client;
 pub use backend::{build_bun_client, build_default_client};
+pub(crate) use policy::select_tls_profile;
 pub(crate) use transport::{ExecuteError, HttpClient, OutboundRequest};
 pub use transport::{UpstreamBody, UpstreamResponse};
 use transport::{is_stale_connection, send};
@@ -302,15 +304,6 @@ pub(crate) struct PoolKey {
     pub no_redirect: bool,
 }
 
-/// 通用车道的 TLS 档位:`protocol: claude` 走 Bun,其余默认。
-fn lane_profile(protocol: Protocol) -> TlsProfile {
-    if crate::claude_tls_fp::should_use_fingerprint_lane(matches!(protocol, Protocol::Claude)) {
-        TlsProfile::Bun
-    } else {
-        TlsProfile::Default
-    }
-}
-
 /// 请求头构建收尾:非法头名/头值在这里统一报「构建上游请求失败」。
 fn finish_headers(builder: axum::http::request::Builder) -> anyhow::Result<axum::http::HeaderMap> {
     builder
@@ -332,6 +325,8 @@ pub(crate) struct UpstreamRequest<'a> {
     pub base_url: &'a str,
     pub api_key: &'a str,
     pub protocol: Protocol,
+    /// provider 显式 `tls_profile`;None 时按 [`policy::select_tls_profile`] 推断
+    pub tls_profile: Option<TlsProfile>,
     pub provider_proxy: Option<&'a str>,
     pub body_bytes: bytes::Bytes,
     pub body: &'a serde_json::Value,
@@ -358,6 +353,7 @@ impl<'a> UpstreamRequest<'a> {
             base_url,
             api_key,
             protocol,
+            tls_profile: None,
             provider_proxy: None,
             body_bytes: bytes::Bytes::new(),
             body,
@@ -444,10 +440,10 @@ impl UpstreamClient {
             .collect()
     }
 
-    /// 通用请求的池键:档位按协议选,Codex 订阅(chatgpt-account-id)禁 redirect。
+    /// 通用请求的池键:档位见 [`policy::select_tls_profile`],Codex 订阅(chatgpt-account-id)禁 redirect。
     fn pool_key(&self, req: &UpstreamRequest<'_>) -> anyhow::Result<PoolKey> {
         Ok(PoolKey {
-            profile: lane_profile(req.protocol),
+            profile: policy::select_tls_profile(req.protocol, req.tls_profile, req.base_url),
             proxy: self.resolve_proxy(req.provider_proxy)?,
             no_redirect: req.extra_headers.contains_key("chatgpt-account-id"),
         })
@@ -465,7 +461,7 @@ impl UpstreamClient {
         body: &serde_json::Value,
     ) -> anyhow::Result<UpstreamResponse> {
         let key = PoolKey {
-            profile: lane_profile(provider.protocol),
+            profile: policy::select_tls_profile(provider.protocol, provider.tls_profile, url),
             proxy: self.resolve_proxy(provider.proxy_url.as_deref())?,
             no_redirect: false,
         };
@@ -565,6 +561,7 @@ impl UpstreamClient {
             base_url,
             api_key,
             protocol,
+            tls_profile: _,
             provider_proxy: _,
             ref body_bytes,
             body: _,
@@ -1231,37 +1228,85 @@ mod tests {
     }
 
     #[test]
-    fn request_pool_key_follows_protocol_and_codex_identity() {
+    fn request_pool_key_follows_tls_policy_and_codex_identity() {
+        const RELAY: &str = "https://relay.example/claude";
+        const OFFICIAL: &str = "https://api.anthropic.com";
         let client = UpstreamClient::new(Some("direct".into()));
         let body = serde_json::json!({});
         let uas = mock_user_agents();
         let plain = axum::http::HeaderMap::new();
         let mut codex = axum::http::HeaderMap::new();
         codex.insert("chatgpt-account-id", "acct".parse().unwrap());
-        let key = |protocol, extra| {
-            client
-                .pool_key(&UpstreamRequest::for_test(
-                    "https://example.com",
-                    "k",
-                    protocol,
-                    &body,
-                    extra,
-                    &uas,
-                ))
-                .unwrap()
+        let key = |base_url, protocol, tls_profile, extra| {
+            let mut req = UpstreamRequest::for_test(base_url, "k", protocol, &body, extra, &uas);
+            req.tls_profile = tls_profile;
+            client.pool_key(&req).unwrap()
         };
-        assert_eq!(
-            key(Protocol::Claude, &plain),
-            pool_key(TlsProfile::Bun, "direct", false)
-        );
-        assert_eq!(
-            key(Protocol::OpenAiChat, &plain),
-            pool_key(TlsProfile::Default, "direct", false)
-        );
-        assert_eq!(
-            key(Protocol::OpenAiResponses, &codex),
-            pool_key(TlsProfile::Default, "direct", true)
-        );
+        let cases = [
+            (
+                RELAY,
+                Protocol::Claude,
+                None,
+                &plain,
+                TlsProfile::Default,
+                false,
+            ),
+            (
+                OFFICIAL,
+                Protocol::Claude,
+                None,
+                &plain,
+                TlsProfile::Bun,
+                false,
+            ),
+            (
+                RELAY,
+                Protocol::Claude,
+                Some(TlsProfile::Bun),
+                &plain,
+                TlsProfile::Bun,
+                false,
+            ),
+            (
+                OFFICIAL,
+                Protocol::Claude,
+                Some(TlsProfile::Default),
+                &plain,
+                TlsProfile::Default,
+                false,
+            ),
+            (
+                RELAY,
+                Protocol::OpenAiChat,
+                None,
+                &plain,
+                TlsProfile::Default,
+                false,
+            ),
+            (
+                RELAY,
+                Protocol::OpenAiResponses,
+                None,
+                &codex,
+                TlsProfile::Default,
+                true,
+            ),
+            (
+                RELAY,
+                Protocol::OpenAiResponses,
+                Some(TlsProfile::Bun),
+                &codex,
+                TlsProfile::Bun,
+                true,
+            ),
+        ];
+        for (base_url, protocol, tls_profile, extra, profile, no_redirect) in cases {
+            assert_eq!(
+                key(base_url, protocol, tls_profile, extra),
+                pool_key(profile, "direct", no_redirect),
+                "{base_url} {protocol:?} {tls_profile:?}"
+            );
+        }
     }
 
     fn mock_user_agents() -> crate::http::UserAgentSet {
@@ -1361,11 +1406,16 @@ mod tests {
         }
     }
 
-    /// count_tokens 同款指纹出口:stale 丢池后至多重试一次
+    /// count_tokens 出口(两档位):stale 丢池后至多重试一次,池键按 provider `tls_profile`
     #[tokio::test]
-    async fn fp_stale_connection_retries_at_most_once() {
+    async fn send_json_stale_connection_retries_at_most_once() {
         use tokio::io::AsyncReadExt;
-        for recover in [false, true] {
+        for (profile, recover) in [
+            (TlsProfile::Bun, false),
+            (TlsProfile::Bun, true),
+            (TlsProfile::Default, false),
+            (TlsProfile::Default, true),
+        ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
@@ -1381,7 +1431,7 @@ mod tests {
             });
             let client = UpstreamClient::new(Some("direct".into()));
             let url = format!("http://{addr}/v1/messages/count_tokens");
-            let provider = ccextra_core::route::ProviderConfig::new(
+            let mut provider = ccextra_core::route::ProviderConfig::new(
                 "claude".into(),
                 Protocol::Claude,
                 vec![format!("http://{addr}")],
@@ -1390,6 +1440,7 @@ mod tests {
                 false,
                 Vec::new(),
             );
+            provider.tls_profile = Some(profile);
             let body = serde_json::json!({"model": "claude-sonnet-4-5", "messages": []});
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -1403,9 +1454,13 @@ mod tests {
             )
             .await;
             server.abort();
-            let result = result.expect("指纹车道重试必须有界完成");
-            assert_eq!(result.is_ok(), recover);
+            let result = result.expect("stale 重试必须有界完成");
+            assert_eq!(result.is_ok(), recover, "{profile:?}");
             assert_eq!(*client.attempts.lock().unwrap(), vec![url; 2]);
+            assert_eq!(
+                client.pooled_keys(),
+                vec![pool_key(profile, "direct", false)]
+            );
         }
     }
 

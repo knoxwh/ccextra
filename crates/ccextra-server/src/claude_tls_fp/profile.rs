@@ -78,15 +78,6 @@ pub fn ja3_hash(ja3: &str) -> String {
     hex::encode(digest)
 }
 
-/// Whether this outbound hop should use the Claude Bun fingerprint TLS lane.
-///
-/// Always on for config `protocol: claude` (static API and third-party
-/// Claude-compatible hosts). `protocol: anthropic_official` reuses `build_fingerprint_client`
-/// directly in its own pool; other protocols stay on reqwest + rustls.
-pub fn should_use_fingerprint_lane(protocol_is_claude: bool) -> bool {
-    protocol_is_claude
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,11 +114,5 @@ mod tests {
             hash12(format!("{}_{}", parts[2], parts[3]))
         );
         assert_eq!(ja4, TARGET_JA4);
-    }
-
-    #[test]
-    fn lane_gate_all_claude_protocol() {
-        assert!(should_use_fingerprint_lane(true));
-        assert!(!should_use_fingerprint_lane(false));
     }
 }

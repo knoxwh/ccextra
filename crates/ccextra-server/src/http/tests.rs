@@ -2858,10 +2858,16 @@ async fn delayed_header_server(body: &'static str) -> crate::test_support::TestS
 }
 
 /// 注入单 base_url provider 后发 /v1/messages,返回状态码
-async fn post_delayed(protocol: &str, upstream_model: &str, url: &str, stream: bool) -> StatusCode {
+async fn post_delayed(
+    protocol: &str,
+    tls_profile: &str,
+    upstream_model: &str,
+    url: &str,
+    stream: bool,
+) -> StatusCode {
     let state = mock_state();
     let provider: ProviderConfig = yaml_serde::from_str(&format!(
-        "name: delayed\nprotocol: {protocol}\nbase_url: {url}\nkey: sk-test\nproxy_url: direct\nmodels:\n  - name: {upstream_model}\n    alias: delayed\n"
+        "name: delayed\nprotocol: {protocol}\ntls_profile: {tls_profile}\nbase_url: {url}\nkey: sk-test\nproxy_url: direct\nmodels:\n  - name: {upstream_model}\n    alias: delayed\n"
     ))
     .unwrap();
     Arc::make_mut(&mut *state.config.write().await)
@@ -2886,34 +2892,102 @@ async fn post_delayed(protocol: &str, upstream_model: &str, url: &str, stream: b
 }
 
 #[tokio::test]
-async fn non_stream_waits_past_send_timeout_reqwest() {
+async fn non_stream_waits_past_send_timeout_default_lane() {
     let server = delayed_header_server(
         r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
     )
     .await;
     assert_eq!(
-        post_delayed("openai_chat", "gpt-4", &server.url, false).await,
+        post_delayed("openai_chat", "default", "gpt-4", &server.url, false).await,
         StatusCode::OK
     );
 }
 
 #[tokio::test]
-async fn non_stream_waits_past_send_timeout_fingerprint_lane() {
+async fn non_stream_waits_past_send_timeout_bun_lane() {
     let server = delayed_header_server(
         r#"{"id":"m1","type":"message","role":"assistant","model":"claude-x","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
     )
     .await;
     assert_eq!(
-        post_delayed("claude", "claude-x", &server.url, false).await,
+        post_delayed("claude", "bun", "claude-x", &server.url, false).await,
         StatusCode::OK
     );
+}
+
+/// provider `tls_profile` 经 /v1/messages 与 count_tokens 两个出口落到池键:
+/// 第三方 Claude 中转缺省 Default,显式 bun/default 生效
+#[tokio::test]
+async fn claude_relay_pool_key_follows_provider_tls_profile() {
+    use ccextra_core::route::TlsProfile;
+    let server = crate::test_support::TestServer::spawn(
+        axum::Router::new()
+            .route(
+                "/v1/messages",
+                axum::routing::post(|| async {
+                    axum::Json(
+                        json!({"id":"m1","type":"message","role":"assistant","model":"claude-x",
+                        "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+                        "usage":{"input_tokens":1,"output_tokens":1}}),
+                    )
+                }),
+            )
+            .route(
+                "/v1/messages/count_tokens",
+                axum::routing::post(|| async { axum::Json(json!({"input_tokens": 1})) }),
+            ),
+    )
+    .await;
+    for (tls_line, profile) in [
+        ("", TlsProfile::Default),
+        ("tls_profile: bun\n", TlsProfile::Bun),
+        ("tls_profile: default\n", TlsProfile::Default),
+    ] {
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let state = mock_state();
+            let provider: ProviderConfig = yaml_serde::from_str(&format!(
+                "name: relay\nprotocol: claude\n{tls_line}base_url: {}\nkey: sk-test\nproxy_url: direct\nmodels:\n  - name: claude-x\n    alias: relay\n",
+                server.url
+            ))
+            .unwrap();
+            Arc::make_mut(&mut *state.config.write().await)
+                .providers
+                .push(provider);
+            let status = app(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .method("POST")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"model": "relay", "max_tokens": 64,
+                                "messages": [{"role": "user", "content": "hi"}]})
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, StatusCode::OK, "{path} {tls_line:?}");
+            assert_eq!(
+                state.config.read().await.runtime.upstream.pooled_keys(),
+                vec![crate::upstream::PoolKey {
+                    profile,
+                    proxy: "direct".into(),
+                    no_redirect: false,
+                }],
+                "{path} {tls_line:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
 async fn stream_header_wait_times_out_at_send_timeout() {
     let server = delayed_header_server("{}").await;
     assert_eq!(
-        post_delayed("openai_chat", "gpt-4", &server.url, true).await,
+        post_delayed("openai_chat", "default", "gpt-4", &server.url, true).await,
         StatusCode::REQUEST_TIMEOUT
     );
 }

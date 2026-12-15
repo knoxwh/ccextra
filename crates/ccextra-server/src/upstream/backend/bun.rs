@@ -3,8 +3,7 @@
 //!
 //! Matches Claude Code 2.1.316 / Bun 1.4.4 local ClientHello sample (JA3/JA4 + HTTP/1.1);
 //! the 2.1.318 sample is identical; 2.1.319 / 2.1.321 embed the same Bun 1.4.4 (not re-sampled).
-//! Default (non-Claude) protocols keep reqwest+rustls; all `protocol: claude` use this lane,
-//! and `protocol: anthropic_official` reuses this builder (no-redirect) for its own pool.
+//! 何时选用本档位见 `crate::upstream::policy`(官方透传、api.anthropic.com 与显式 `tls_profile: bun`)。
 
 use std::borrow::Cow;
 
