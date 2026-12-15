@@ -59,9 +59,9 @@ struct TokenPollResponse {
     expires_in: i64,
 }
 
-/// 控制面 client:代理规则见 `oauth_common::oauth_http_client`（未配置即报错）
+/// 控制面 client:代理规则见 `upstream::build_control_plane_client`（未配置即报错）
 pub fn http_client(proxy_url: Option<&str>) -> Result<Client> {
-    crate::oauth_common::oauth_http_client(proxy_url, "xai")
+    crate::upstream::build_control_plane_client(proxy_url, "xai")
 }
 
 pub fn validate_oauth_endpoint(raw_url: &str, field: &str) -> Result<String> {

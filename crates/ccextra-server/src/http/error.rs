@@ -111,12 +111,6 @@ impl From<ConvertError> for AppError {
     }
 }
 
-impl From<reqwest::Error> for AppError {
-    fn from(err: reqwest::Error) -> Self {
-        Self::new(err)
-    }
-}
-
 /// 等响应头 SEND_TIMEOUT 文案(见 upstream::transport::send)
 fn is_upstream_send_timeout(err: &anyhow::Error) -> bool {
     err.chain().any(|e| e.to_string().contains("上游请求超时"))

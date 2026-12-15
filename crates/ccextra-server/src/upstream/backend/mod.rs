@@ -6,6 +6,7 @@ mod default;
 use ccextra_core::route::TlsProfile;
 
 pub use bun::build_bun_client;
+pub(crate) use default::build_control_plane_client;
 pub use default::build_default_client;
 
 use super::PoolKey;

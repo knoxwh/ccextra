@@ -16,6 +16,7 @@ use ccextra_core::route::{Protocol, TlsProfile};
 mod backend;
 mod transport;
 
+pub(crate) use backend::build_control_plane_client;
 pub use backend::{build_bun_client, build_default_client};
 pub(crate) use transport::{ExecuteError, HttpClient, OutboundRequest};
 pub use transport::{UpstreamBody, UpstreamResponse};

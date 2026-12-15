@@ -1,5 +1,7 @@
 //! 默认车道后端:reqwest + rustls,ALPN 优先 h2、回落 HTTP/1.1。
+//! 另含 OAuth 控制面(codex / xai 登录、刷新、发现)用的 client 构建。
 
+use anyhow::Context;
 use reqwest::Client;
 
 use crate::upstream::{CONNECT_TIMEOUT, POOL_IDLE_TIMEOUT, TCP_KEEPALIVE};
@@ -38,4 +40,24 @@ pub fn build_default_client(proxy_key: &str, no_redirect: bool) -> anyhow::Resul
     builder
         .build()
         .map_err(|e| anyhow::anyhow!("构建上游 HTTP client 失败: {e}"))
+}
+
+/// OAuth 控制面 client(codex / xai):30s 总超时(对齐 CPA fetch 路径,防端点不可达时
+/// 启动/reload 挂死);代理按 `ccextra_core::proxy::parse_proxy` 解析,未配置即报错,
+/// 不继承环境变量或系统代理。调用方直接用 reqwest API(form / get / send)。
+pub(crate) fn build_control_plane_client(
+    proxy_url: Option<&str>,
+    label: &str,
+) -> anyhow::Result<Client> {
+    let setting = ccextra_core::proxy::parse_proxy(proxy_url)
+        .map_err(|e| anyhow::anyhow!("{label} OAuth 代理配置错误: {e}"))?;
+    let builder = Client::builder().timeout(std::time::Duration::from_secs(30));
+    let builder = match &setting {
+        ccextra_core::proxy::ProxySetting::Direct => builder.no_proxy(),
+        ccextra_core::proxy::ProxySetting::Url(url) => builder
+            .proxy(reqwest::Proxy::all(url).with_context(|| format!("parse proxy URL {url}"))?),
+    };
+    builder
+        .build()
+        .with_context(|| format!("build {label} http client"))
 }
