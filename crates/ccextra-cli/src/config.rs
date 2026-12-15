@@ -443,7 +443,7 @@ server:
   host: "127.0.0.1"
   port: 8222
 providers:
-  - name: ag
+  - name: legacy
     protocol: antigravity
     base_url: https://example.com
     key: k

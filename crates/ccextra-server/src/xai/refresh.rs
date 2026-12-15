@@ -1,4 +1,4 @@
-// xAI Token 刷新与运行时单飞锁 (按 refresh_token singleflight,对齐 Codex/AG)
+// xAI Token 刷新与运行时单飞锁 (按 refresh_token singleflight,对齐 Codex)
 
 use super::constants::{REFRESH_MAX_RETRIES, REFRESH_SKEW_SECS};
 use super::credential::XAICredential;
