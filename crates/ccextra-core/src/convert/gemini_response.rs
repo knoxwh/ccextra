@@ -78,13 +78,6 @@ pub struct GeminiStreamState {
     finish_reason: String,
 }
 
-impl GeminiStreamState {
-    /// 是否观察到非空 finishReason。
-    pub fn has_finish_reason(&self) -> bool {
-        self.has_finish
-    }
-}
-
 /// 转换 Gemini 流式事件为 Anthropic SSE 格式
 ///
 /// 实现状态机处理内容块转换：
@@ -1198,7 +1191,7 @@ mod tests {
         };
         let events = finalize_gemini_stream(&chunk, &mut state);
         assert!(!events.is_empty());
-        assert!(state.has_finish_reason());
+        assert!(state.has_finish);
     }
 
     #[test]

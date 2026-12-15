@@ -6,7 +6,7 @@ use ccextra_server::codex::{
     run_login as run_codex_login,
 };
 use ccextra_server::http::{
-    AppState, ConfigSnapshot, ProviderRefreshConfig, ReloadData, RuntimeConfig, UserAgentSet,
+    AppState, ConfigSnapshot, OAuthProxyConfig, ReloadData, RuntimeConfig, UserAgentSet,
 };
 use ccextra_server::serve;
 use ccextra_server::upstream::UpstreamClient;
@@ -138,9 +138,9 @@ async fn main() -> Result<()> {
     tracing::info!("配置加载成功: {} providers", config.providers.len());
     warn_removed_antigravity_keys(&config);
 
-    let refresh = provider_refresh_config(&cli.config, &config);
+    let oauth_proxy = oauth_proxy_config(&cli.config, &config);
     // OAuth 凭证沿用全局代理:加载前静态校验,缺失/非法即启动失败(与 /reload 一致)
-    refresh.validate_oauth_proxy()?;
+    oauth_proxy.validate_oauth_proxy()?;
 
     // 动态加载 xAI providers
     let xai_auth_dir = pin_auth_dir(
@@ -208,7 +208,7 @@ async fn main() -> Result<()> {
                     if cfg.official_instance { "on" } else { "off" }
                 );
             }
-            let refresh = provider_refresh_config(&config_path, &cfg);
+            let oauth_proxy = oauth_proxy_config(&config_path, &cfg);
 
             // 重载时重新解析凭证目录并加载动态 providers
             let xai_auth_dir = pin_auth_dir(&config_path, cfg.xai_auth_dir.as_deref(), resolve_xai_auth_dir);
@@ -238,7 +238,7 @@ async fn main() -> Result<()> {
                 proxy_url: cfg.server.proxy_url,
                 user_agents,
                 thinking_registry,
-                refresh,
+                oauth_proxy,
             })
         })
     });
@@ -405,8 +405,8 @@ where
 }
 
 /// OAuth 凭证目录与全局代理(代理静态校验用),相对目录始终相对配置文件解析。
-fn provider_refresh_config(config_path: &str, config: &Config) -> ProviderRefreshConfig {
-    ProviderRefreshConfig {
+fn oauth_proxy_config(config_path: &str, config: &Config) -> OAuthProxyConfig {
+    OAuthProxyConfig {
         xai_auth_dir: Some(pin_auth_dir(
             config_path,
             config.xai_auth_dir.as_deref(),
@@ -650,7 +650,7 @@ fn build_user_agents(config: Option<&config::UserAgents>) -> UserAgentSet {
 mod tests {
     use super::{
         Config, ProviderConfig, build_user_agents, load_thinking_registry, merge_all_providers,
-        merge_providers, pin_auth_dir, pin_path, provider_refresh_config, with_pinned_log_dir,
+        merge_providers, oauth_proxy_config, pin_auth_dir, pin_path, with_pinned_log_dir,
     };
     use ccextra_core::route::{ModelConfig, Protocol};
     use ccextra_server::codex::resolve_auth_dir as resolve_codex_auth_dir;
@@ -670,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn refresh_parameters_pin_dirs_next_to_config() {
+    fn oauth_proxy_config_pins_dirs_next_to_config() {
         let config: Config = yaml_serde::from_str(
             r#"
 server:
@@ -690,16 +690,19 @@ codex_auth_dir: new-codex
 "#,
         )
         .unwrap();
-        let refresh = provider_refresh_config("/tmp/project/config.yaml", &config);
+        let oauth_proxy = oauth_proxy_config("/tmp/project/config.yaml", &config);
         assert_eq!(
-            refresh.xai_auth_dir,
+            oauth_proxy.xai_auth_dir,
             Some(PathBuf::from("/tmp/project/new-xai"))
         );
         assert_eq!(
-            refresh.codex_auth_dir,
+            oauth_proxy.codex_auth_dir,
             Some(PathBuf::from("/tmp/project/new-codex"))
         );
-        assert_eq!(refresh.proxy_url.as_deref(), Some("http://new-proxy:8080"));
+        assert_eq!(
+            oauth_proxy.proxy_url.as_deref(),
+            Some("http://new-proxy:8080")
+        );
     }
 
     #[test]

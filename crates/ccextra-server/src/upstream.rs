@@ -1014,10 +1014,10 @@ mod tests {
         assert_eq!(append_inbound_query("/v1/messages", None), "/v1/messages");
         assert_eq!(
             append_inbound_query(
-                "/v1internal:streamGenerateContent?alt=sse",
+                "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
                 Some("beta=true")
             ),
-            "/v1internal:streamGenerateContent?alt=sse&beta=true"
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&beta=true"
         );
         assert_eq!(
             append_inbound_query("/v1/messages", Some("  beta=true  ")),

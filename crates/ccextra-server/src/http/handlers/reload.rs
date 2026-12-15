@@ -41,7 +41,7 @@ pub async fn reload_now(state: &AppState) -> Result<ReloadResult, AppError> {
     let providers_valid = match validate_providers(&data.providers)
         .and_then(|_| validate_provider_proxies(&data.providers, data.proxy_url.as_deref()))
         .map_err(anyhow::Error::from)
-        .and_then(|_| data.refresh.validate_oauth_proxy())
+        .and_then(|_| data.oauth_proxy.validate_oauth_proxy())
     {
         Ok(_) => {
             result.reloaded.push("providers".into());

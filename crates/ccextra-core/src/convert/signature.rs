@@ -313,32 +313,6 @@ fn strip_claude_signature_prefix(raw: &str) -> String {
     }
 }
 
-/// 归一化为双层 R 形(对齐 NormalizeClaudeThinkingSignature)。
-/// strict 为真时额外校验 protobuf 树。
-pub fn normalize_claude_thinking_signature(raw: &str, strict: bool) -> Result<String, String> {
-    let sig = strip_claude_signature_prefix(raw);
-    if sig.is_empty() {
-        return Err("empty signature".to_string());
-    }
-    if sig.len() > MAX_SIGNATURE_LEN {
-        return Err("signature exceeds maximum length".to_string());
-    }
-    match sig.as_bytes()[0] {
-        b'R' => {
-            validate_claude_double_layer(&sig, strict)?;
-            Ok(sig)
-        }
-        b'E' => {
-            validate_claude_single_layer_content(&sig, strict)?;
-            Ok(STANDARD.encode(sig.as_bytes()))
-        }
-        other => Err(format!(
-            "invalid signature: expected 'E' or 'R' prefix, got {:?}",
-            other as char
-        )),
-    }
-}
-
 /// 归一化为 Claude 原生提供方所需的单层 E 形
 /// (对齐 NormalizeClaudeProviderNativeThinkingSignature)
 pub fn normalize_claude_provider_native(raw: &str, strict: bool) -> Result<String, String> {
@@ -371,7 +345,15 @@ pub fn normalize_claude_provider_native(raw: &str, strict: bool) -> Result<Strin
 
 /// Claude 签名有效性(对齐 IsValidClaudeThinkingSignature,strict 走完整校验)
 pub fn is_valid_claude_thinking_signature(raw: &str, strict: bool) -> bool {
-    normalize_claude_thinking_signature(raw, strict).is_ok()
+    let sig = strip_claude_signature_prefix(raw);
+    if sig.is_empty() || sig.len() > MAX_SIGNATURE_LEN {
+        return false;
+    }
+    match sig.as_bytes()[0] {
+        b'R' => validate_claude_double_layer(&sig, strict).is_ok(),
+        b'E' => validate_claude_single_layer_content(&sig, strict).is_ok(),
+        _ => false,
+    }
 }
 
 fn validate_claude_double_layer(sig: &str, strict: bool) -> Result<(), String> {
@@ -1498,42 +1480,35 @@ mod tests {
     }
 
     #[test]
-    fn test_claude_native_signature_reencoded_for_upstream() {
-        // 对齐 CPA CacheModeAcceptsNativeSignature:E 形入站 → R 形出站
+    fn test_claude_native_signature_valid_and_provider_native() {
         let native = claude_native_default();
-        let upstream = claude_upstream_signature(&native);
         assert_eq!(
             detect_signature_provider(&native),
             SignatureProvider::Claude
         );
-        assert_eq!(
-            normalize_claude_thinking_signature(&native, true),
-            Ok(upstream)
-        );
+        assert!(is_valid_claude_thinking_signature(&native, true));
+        assert_eq!(normalize_claude_provider_native(&native, true), Ok(native));
     }
 
     #[test]
-    fn test_claude_double_layer_signature_passthrough() {
-        // R 形已是上游形态,原样回放
+    fn test_claude_double_layer_signature_decoded_to_native() {
         let native = claude_native_default();
         let upstream = claude_upstream_signature(&native);
+        assert!(is_valid_claude_thinking_signature(&upstream, true));
         assert_eq!(
-            normalize_claude_thinking_signature(&upstream, true),
-            Ok(upstream)
+            normalize_claude_provider_native(&upstream, true),
+            Ok(native)
         );
     }
 
     #[test]
-    fn test_strict_normalize_minimal_and_broken_container() {
+    fn test_strict_validate_minimal_and_broken_container() {
         // 极简载荷(只有 channel_id)仍严格有效,对齐 CPA testMinimalAnthropicSignature
         let minimal = claude_native_signature(12, None, "", false);
-        assert_eq!(
-            normalize_claude_thinking_signature(&minimal, true),
-            Ok(claude_upstream_signature(&minimal))
-        );
+        assert!(is_valid_claude_thinking_signature(&minimal, true));
         // E 形但 container 缺 channel block:严格校验拒掉
         let broken = STANDARD.encode([0x12u8, 0x00]);
-        assert!(normalize_claude_thinking_signature(&broken, true).is_err());
+        assert!(!is_valid_claude_thinking_signature(&broken, true));
     }
 
     /// xorshift 填充的高熵字节,标准无填充 base64

@@ -1526,8 +1526,6 @@ fn cleanup_required_fields(schema: &mut Value) {
     });
 }
 
-// --- Phase 4: 占位(Claude VALIDATED) ---
-
 /// 归一化畸形 schema 节点(对齐 CPA normalizeMalformedSchemaObjects):
 /// 1. 包裹缺 type/properties 的 bare property maps
 /// 2. 剥离 property 的 boolean required,提升到父级 required 数组

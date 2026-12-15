@@ -144,7 +144,7 @@ pub(crate) async fn read_error_body(
 }
 
 /// 按状态选上限:成功 16 MiB(截断即 OverLimit),错误 256 KiB(截断保留)。
-/// OAuth/project/model 路径用;调用层保留各自 30s 总超时与错误策略。
+/// OAuth 控制面请求用;调用层保留各自 30s 总超时与错误策略。
 pub(crate) async fn read_body_by_status(
     resp: reqwest::Response,
 ) -> Result<BoundedBody, BodyReadError<reqwest::Error>> {

@@ -1,7 +1,7 @@
 //! Claude tool_use 参数清洗(对齐 CPA CleanClaudeToolArguments / ClaudeToolIsParameterless)。
 //!
-//! 请求侧对空/可选 schema 注入的 `"reason"` / `"_"` 占位,在 Gemini → Claude 响应侧
-//! 按原始 Claude tools 声明回剥。本模块为 original-only 路径(不对齐
+//! 在 Gemini → Claude 响应侧按原始 Claude tools 声明清洗未声明的 `"reason"` / `"_"` 占位,
+//! 并将闭空无参工具的幻觉参数归一为 `{}`。本模块为 original-only 路径(不对齐
 //! CleanClaudeToolArgumentsWithTranslated)。
 
 use serde_json::{Value, json};

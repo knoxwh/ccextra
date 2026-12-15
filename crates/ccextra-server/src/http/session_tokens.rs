@@ -56,8 +56,7 @@ where
                             Protocol::OpenAiChat => value.pointer("/usage/prompt_tokens")
                                 .or_else(|| value.pointer("/choices/0/usage/prompt_tokens")),
                             Protocol::OpenAiResponses => value.pointer("/response/usage/input_tokens"),
-                            Protocol::Gemini => value.pointer("/response/usageMetadata/promptTokenCount")
-                                .or_else(|| value.pointer("/usageMetadata/promptTokenCount")),
+                            Protocol::Gemini => value.pointer("/usageMetadata/promptTokenCount"),
                             Protocol::Claude | Protocol::AnthropicOfficial => None,
                         }.and_then(serde_json::Value::as_u64)
                             .and_then(|tokens| usize::try_from(tokens).ok())

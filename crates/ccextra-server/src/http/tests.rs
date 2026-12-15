@@ -1347,7 +1347,7 @@ fn reload_returning_secret(secret: Option<String>) -> ReloadFn {
         let secret = secret.clone();
         Box::pin(async move {
             Ok(ReloadData {
-                refresh: ProviderRefreshConfig::default(),
+                oauth_proxy: OAuthProxyConfig::default(),
                 providers: vec![],
                 payload_rules: vec![],
                 normalize: NormalizeConfig {
@@ -1416,7 +1416,7 @@ async fn test_reload_applies_normalize_and_proxy() {
     state.reload = Arc::new(|| {
         Box::pin(async {
             Ok(ReloadData {
-                refresh: ProviderRefreshConfig::default(),
+                oauth_proxy: OAuthProxyConfig::default(),
                 providers: vec![],
                 payload_rules: vec![],
                 normalize: NormalizeConfig {
@@ -1467,7 +1467,7 @@ async fn test_reload_rejects_invalid_proxy_keeps_old() {
     state.reload = Arc::new(|| {
         Box::pin(async {
             Ok(ReloadData {
-                refresh: ProviderRefreshConfig::default(),
+                oauth_proxy: OAuthProxyConfig::default(),
                 providers: vec![],
                 payload_rules: vec![],
                 normalize: NormalizeConfig {
@@ -1512,7 +1512,7 @@ async fn test_reload_rejects_invalid_proxy_keeps_old() {
 #[test]
 fn test_validate_oauth_proxy_requires_global_when_credentials_exist() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = |proxy: Option<&str>| ProviderRefreshConfig {
+    let cfg = |proxy: Option<&str>| OAuthProxyConfig {
         xai_auth_dir: Some(dir.path().to_path_buf()),
         proxy_url: proxy.map(Into::into),
         ..Default::default()
@@ -1552,7 +1552,7 @@ async fn test_reload_rejects_oauth_credentials_without_proxy() {
         let auth_dir = auth_dir.clone();
         Box::pin(async move {
             Ok(ReloadData {
-                refresh: ProviderRefreshConfig {
+                oauth_proxy: OAuthProxyConfig {
                     xai_auth_dir: Some(auth_dir),
                     ..Default::default()
                 },

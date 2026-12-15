@@ -65,7 +65,7 @@ pub struct UserAgentSet {
 
 /// 热重载结果:闭包重读配置文件,返回新配置
 pub struct ReloadData {
-    pub refresh: ProviderRefreshConfig,
+    pub oauth_proxy: OAuthProxyConfig,
     pub providers: Vec<ProviderConfig>,
     pub payload_rules: Vec<PayloadRule>,
     pub normalize: NormalizeConfig,
@@ -79,13 +79,13 @@ pub struct ReloadData {
 
 /// OAuth 凭证目录与全局代理(启动 / reload 时静态校验代理);目录在 CLI 中解析为相对配置文件的路径。
 #[derive(Clone, Default)]
-pub struct ProviderRefreshConfig {
+pub struct OAuthProxyConfig {
     pub xai_auth_dir: Option<std::path::PathBuf>,
     pub codex_auth_dir: Option<std::path::PathBuf>,
     pub proxy_url: Option<String>,
 }
 
-impl ProviderRefreshConfig {
+impl OAuthProxyConfig {
     /// OAuth 动态 provider(xAI/Codex)沿用 `server.proxy_url`:
     /// 任一凭证目录有启用中的凭证时全局代理必须有效。启动与 `/reload` 在加载凭证前静态校验,
     /// 否则 token 刷新失败只会逐个 warn 跳过凭证,配置错误被吞掉。

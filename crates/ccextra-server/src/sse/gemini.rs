@@ -67,21 +67,17 @@ fn has_non_empty_rpc_error_fields(error: &serde_json::Map<String, serde_json::Va
     })
 }
 
-/// 数组元素是否带错误(对齐 CPA hasGoogleRPCErrorField:`error` 为对象时只看其字段,
-/// 不再回看 `response.error`)
+/// 数组元素是否带错误(对齐 CPA hasGoogleRPCErrorField)
 fn has_google_rpc_error_field(item: &serde_json::Value) -> bool {
     match item.get("error") {
-        Some(serde_json::Value::Object(error)) => return has_non_empty_rpc_error_fields(error),
-        Some(serde_json::Value::String(text)) if !text.trim().is_empty() => return true,
-        _ => {}
+        Some(serde_json::Value::Object(error)) => has_non_empty_rpc_error_fields(error),
+        Some(serde_json::Value::String(text)) => !text.trim().is_empty(),
+        _ => false,
     }
-    item.pointer("/response/error")
-        .and_then(serde_json::Value::as_object)
-        .is_some_and(has_non_empty_rpc_error_fields)
 }
 
 /// RPC 数组帧(`[{"error":{...}}]` / `[{"candidates":[]},{"error":{...}}]`)解包:取首个带
-/// error/response.error 的对象元素,否则取首元素对象;非数组原样返回
+/// error 的对象元素,否则取首元素对象;非数组原样返回
 /// (对齐 CPA UnwrapGoogleRPCErrorObjectBytes)
 fn unwrap_google_rpc_error_array(value: serde_json::Value) -> serde_json::Value {
     let serde_json::Value::Array(items) = value else {
@@ -152,22 +148,19 @@ fn map_google_rpc_status_to_http(code: i64, status: &str) -> u16 {
 }
 
 /// 流内错误帧识别(对齐 CPA 44c9b4e06 geminiInBandError):带非空 candidates 不算错误。
-/// 取 error / response.error(对象或非空字符串);code 缺失或不在 400..=599 时回退
+/// 取顶层 error(对象或非空字符串);code 缺失或不在 400..=599 时回退
 /// status_code,再经 gRPC code/status 映射。返回 (HTTP 状态, 归一化 `{"error":...}` body)
 fn gemini_in_band_error(chunk: &serde_json::Value) -> Option<(u16, Vec<u8>)> {
-    let has_candidates = |path: &str| {
-        chunk
-            .pointer(path)
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|c| !c.is_empty())
-    };
-    if has_candidates("/candidates") || has_candidates("/response/candidates") {
+    let has_candidates = chunk
+        .get("candidates")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|c| !c.is_empty());
+    if has_candidates {
         return None;
     }
-    let error = [chunk.get("error"), chunk.pointer("/response/error")]
-        .into_iter()
-        .flatten()
-        .find(|e| e.is_object() || e.as_str().is_some_and(|text| !text.trim().is_empty()))?;
+    let error = chunk
+        .get("error")
+        .filter(|e| e.is_object() || e.as_str().is_some_and(|text| !text.trim().is_empty()))?;
     let mut code = parse_in_band_error_int(error.get("code"));
     match code {
         None => code = parse_in_band_error_int(error.get("status_code")),
@@ -182,7 +175,7 @@ fn gemini_in_band_error(chunk: &serde_json::Value) -> Option<(u16, Vec<u8>)> {
     }
     let status = error.get("status").and_then(|s| s.as_str()).unwrap_or("");
     let http_status = map_google_rpc_status_to_http(code.unwrap_or(0), status);
-    // 字符串 error 包成 {"message":...},response.error 提到根,便于提取上游文案;网关封装帧
+    // 字符串 error 包成 {"message":...},便于提取上游文案;网关封装帧
     // 的顶层 request_id 保留(与 HTTP 错误路径 anthropic_error_value 一致)
     let mut normalized = match error {
         serde_json::Value::String(text) => serde_json::json!({"error": {"message": text}}),
@@ -252,21 +245,7 @@ fn process_gemini_events(
             continue;
         }
 
-        // `response` 信封解包;usageMetadata 可能在信封根。
-        let chunk = match chunk.get("response") {
-            Some(inner) => {
-                let mut inner = inner.clone();
-                if inner.get("usageMetadata").is_none()
-                    && let Some(usage) = chunk.get("usageMetadata")
-                {
-                    inner["usageMetadata"] = usage.clone();
-                }
-                inner
-            }
-            None => chunk,
-        };
-
-        // 空信封、空 candidates 不算已开始响应;usage 对象可单独作为有效 payload。
+        // 空对象、空 candidates 不算已开始响应;usage 对象可单独作为有效 payload。
         let has_payload = chunk
             .get("candidates")
             .and_then(|c| c.as_array())
@@ -420,7 +399,7 @@ mod tests {
     #[tokio::test]
     async fn test_empty_gemini_response_is_error() {
         let output = collect_output(stream::iter(vec![Ok(Bytes::from(
-            "data: {\"response\":{}}\n\ndata: [DONE]\n\n",
+            "data: {}\n\ndata: [DONE]\n\n",
         ))]))
         .await;
         assert!(output.contains("event: error"));
@@ -439,19 +418,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_gemini_response_envelope_done_without_finish_synthesizes_terminal() {
-        let output = collect_output(stream::iter(vec![Ok(Bytes::from(
-            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":3}}}\n\ndata: [DONE]\n\n",
-        ))]))
-        .await;
-        assert_eq!(output.matches("event: message_delta").count(), 1);
-        assert_eq!(output.matches("event: message_stop").count(), 1);
-    }
-
-    #[tokio::test]
     async fn test_gemini_done_with_finish_without_usage_force_finalizes() {
         let output = collect_output(stream::iter(vec![Ok(Bytes::from(
-            "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}}\n\ndata: [DONE]\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}\n\ndata: [DONE]\n\n",
         ))]))
         .await;
         assert_eq!(output.matches("event: content_block_stop").count(), 1);
@@ -463,8 +432,8 @@ mod tests {
     async fn test_gemini_tool_continuation_finish_without_usage_closes_json_and_signature() {
         let sig = "sig_tool_continuation_without_usage";
         let output = collect_output(stream::iter(vec![Ok(Bytes::from(format!(
-            "data: {{\"response\":{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"read_file\",\"args\":{{\"path\":\"a.go\"}}}}}}]}}}}]}}}} \n\n\
-             data: {{\"response\":{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"thoughtSignature\":\"{sig}\",\"functionCall\":{{\"args\":{{\"line\":1}}}}}}]}},\"finishReason\":\"STOP\"}}]}}}}\n\n\
+            "data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"read_file\",\"args\":{{\"path\":\"a.go\"}}}}}}]}}}}]}}\n\n\
+             data: {{\"candidates\":[{{\"content\":{{\"parts\":[{{\"thoughtSignature\":\"{sig}\",\"functionCall\":{{\"args\":{{\"line\":1}}}}}}]}},\"finishReason\":\"STOP\"}}]}}\n\n\
              data: [DONE]\n\n"
         )))]))
         .await;
@@ -539,7 +508,7 @@ mod tests {
         let mut ids = Vec::new();
         for rid in ["", ",\"responseId\":\"\"", ",\"responseId\":\"  \""] {
             let frame = format!(
-                "data: {{\"response\":{{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"hi\"}}]}},\"finishReason\":\"STOP\"}}]{rid}}}}}\n\n"
+                "data: {{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"hi\"}}]}},\"finishReason\":\"STOP\"}}]{rid}}}\n\n"
             );
             let output = collect_output(stream::iter(vec![Ok(Bytes::from(frame))])).await;
             let id = start_id(&output);
@@ -634,7 +603,7 @@ mod tests {
     async fn test_unexpected_tool_call_emits_sse_api_error() {
         // 对齐 CPA cf07c78a:零输出 UNEXPECTED_TOOL_CALL 同 MALFORMED 走 api_error
         let output = collect_output(stream::iter(vec![Ok(Bytes::from(
-            "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"UNEXPECTED_TOOL_CALL\"}],\"modelVersion\":\"m\"}}\n\ndata: [DONE]\n\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"UNEXPECTED_TOOL_CALL\"}],\"modelVersion\":\"m\"}\n\ndata: [DONE]\n\n",
         ))]))
         .await;
         assert!(output.contains("event: error"), "{output}");
@@ -713,10 +682,6 @@ mod tests {
                 None,
             ),
             (
-                r#"{"response":{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"error":{"code":503}}}"#,
-                None,
-            ),
-            (
                 r#"{"candidates":[],"error":{"code":503,"message":"overload"}}"#,
                 Some(503),
             ),
@@ -729,10 +694,6 @@ mod tests {
             (
                 r#"{"error":{"code":200,"status_code":503,"message":"proxy 503"}}"#,
                 Some(503),
-            ),
-            (
-                r#"{"response":{"error":{"code":400,"message":"bad request"}}}"#,
-                Some(400),
             ),
             (r#"{"error":{"code":true}}"#, Some(502)),
             (
@@ -767,10 +728,6 @@ mod tests {
             "error": {"code": 503, "message": "overload"}
         });
         assert_eq!(gemini_in_band_error(&chunk), None);
-        let wrapped = serde_json::json!({
-            "response": {"candidates": [{"content": {"parts": [{"text": "hi"}]}}], "error": {"code": 429}}
-        });
-        assert_eq!(gemini_in_band_error(&wrapped), None);
     }
 
     #[test]
@@ -781,21 +738,6 @@ mod tests {
             {"error": {"code": 503, "message": "boom"}}
         ]));
         assert_eq!(unwrapped["error"]["code"], 503);
-        // error 为对象时只看其字段,不回看 response.error:元素 0 的 response.error 有内容但
-        // error={code:0} 判为无错误,必须跳过它选中元素 1 的真错误
-        let unwrapped = unwrap_google_rpc_error_array(serde_json::json!([
-            {"candidates": [], "error": {"code": 0}, "response": {"error": {"code": 500}}},
-            {"error": {"code": 503, "message": "real"}}
-        ]));
-        assert_eq!(unwrapped["error"]["code"], 503);
-        // 对齐 CPA hasGoogleRPCErrorField:response.error 只认对象,字符串型不算带错误,
-        // 回落首元素(CPA UnwrapGoogleRPCErrorObjectBytes 同样回落,错误不上报)
-        let unwrapped = unwrap_google_rpc_error_array(serde_json::json!([
-            {"candidates": []},
-            {"response": {"error": "upstream overloaded"}}
-        ]));
-        assert_eq!(unwrapped, serde_json::json!({"candidates": []}));
-        assert_eq!(gemini_in_band_error(&unwrapped), None);
         // 首元素非对象且无错误元素 → Null(帧被忽略);非数组原样
         assert_eq!(
             unwrap_google_rpc_error_array(serde_json::json!([1, {"candidates": []}])),
@@ -833,10 +775,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_data_error_frame_wrapped_response_error_and_multiline() {
-        // 对齐 CPA 44c9b4e06:response.error 包装 + 多行 data 帧同样识别,文案保留
+    async fn test_data_error_frame_multiline() {
+        // 对齐 CPA 44c9b4e06:多行 data 错误帧同样识别,文案保留
         let output = collect_output(stream::iter(vec![Ok(Bytes::from(
-            "data: {\"response\":{\"error\":{\ndata: \"code\":500,\"message\":\"internal boom\"}}}\n\n",
+            "data: {\"error\":{\ndata: \"code\":500,\"message\":\"internal boom\"}}\n\n",
         ))]))
         .await;
         assert!(output.starts_with("event: error\n"), "{output}");

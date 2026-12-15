@@ -22,7 +22,7 @@ struct ToolHistory {
 ///
 /// original_to_short: 原始工具名 → 上游清洗短名(本轮 tools 声明)
 /// 工具图均嵌进 functionResponse.parts
-/// upstream_model: 目标模型名(用于签名兼容性检查)
+/// upstream_model: 目标模型名(用于 system-reminder 过滤非 Claude 身份声明)
 pub fn convert_messages(
     messages: &[Value],
     original_to_short: &HashMap<String, String>,
