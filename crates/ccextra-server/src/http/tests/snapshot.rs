@@ -162,17 +162,11 @@ async fn count_tokens_retains_snapshot_across_reload() {
 }
 
 #[tokio::test]
-async fn failed_reload_or_refresh_preserves_the_entire_snapshot() {
+async fn failed_reload_preserves_the_entire_snapshot() {
     let mut state = mock_state();
     let old = Arc::clone(&*state.config.read().await);
     let mut conflicting = old.providers.clone();
     conflicting[1].models[0].alias = "test-opus".into();
-    assert!(
-        publish_refreshed_providers(&state.config, old.version, conflicting.clone())
-            .await
-            .is_err()
-    );
-    assert!(Arc::ptr_eq(&old, &*state.config.read().await));
     state.reload = Arc::new(move || {
         let providers = conflicting.clone();
         Box::pin(async move {
@@ -200,42 +194,4 @@ async fn failed_reload_or_refresh_preserves_the_entire_snapshot() {
     .unwrap();
     assert!(ok.published);
     assert_eq!(state.config.read().await.version, 2);
-}
-
-#[tokio::test]
-async fn unchanged_refresh_does_not_publish_a_new_version() {
-    let state = mock_state();
-    let old = Arc::clone(&*state.config.read().await);
-    assert!(
-        !publish_refreshed_providers(&state.config, old.version, old.providers.clone())
-            .await
-            .unwrap()
-    );
-    assert!(Arc::ptr_eq(&old, &*state.config.read().await));
-}
-
-#[tokio::test]
-async fn valid_refresh_changes_only_providers_and_version() {
-    let state = mock_state();
-    let old = Arc::clone(&*state.config.read().await);
-    let mut providers = old.providers.clone();
-    providers[0].models[0].alias = "refreshed-opus".into();
-    assert!(
-        publish_refreshed_providers(&state.config, old.version, providers)
-            .await
-            .unwrap()
-    );
-    let current = state.config.read().await;
-    assert_eq!(current.version, 2);
-    assert_eq!(current.providers[0].models[0].alias, "refreshed-opus");
-    assert_eq!(old.providers[0].models[0].alias, "test-opus");
-    assert!(Arc::ptr_eq(
-        &old.runtime.thinking_registry,
-        &current.runtime.thinking_registry
-    ));
-    assert_eq!(current.runtime.secret, old.runtime.secret);
-    assert_eq!(
-        current.refresh.static_providers,
-        old.refresh.static_providers
-    );
 }

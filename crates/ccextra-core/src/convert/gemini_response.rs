@@ -4,13 +4,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::antigravity_tools::antigravity_upstream_tool_name_to_client;
 use super::claude_tool_args::{ToolArgStreamState, clean_claude_tool_arguments};
-use super::signature::{format_claude_signature_value, model_group};
-use super::tool_id::{
-    claude_tool_id_for, gemini_claude_tool_use_id, is_gemini_claude_tool_use_id,
-    sanitize_claude_tool_id,
-};
+use super::tool_id::claude_tool_id_for;
 
 /// 全局工具使用 ID 计数器
 static TOOL_USE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -18,7 +13,7 @@ static TOOL_USE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// 合成 Claude message id 的进程级计数器(对齐 CPA claudeResponseIDCounter)
 static CLAUDE_MESSAGE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Claude message id(对齐 CPA da4396fd resolveAntigravityClaudeMessageID):
+/// Claude message id(对齐 CPA da4396fd resolveClaudeMessageID):
 /// 上游 `responseId` 去空白后非空则沿用;缺失或空白时合成 `msg_{unix 纳秒十六进制}_{计数}`,
 /// Claude Code 靠 message id 归并对话记录,不能为空。
 pub fn resolve_claude_message_id(response_id: Option<&str>) -> String {
@@ -32,61 +27,12 @@ pub fn resolve_claude_message_id(response_id: Option<&str>) -> String {
     format!("msg_{nanos:x}_{seq}")
 }
 
-/// Claude 侧 tool_use id(对齐 CPA antigravityClaudeToolUseID / 5d2835c3):
-/// - AG Gemini 族(与 reasoning replay 同门禁)且上游给了非空原生 `functionCall.id` 时,
-///   用 (原生 id, name, args) 派生稳定 id,回放时据账本换回原生 id;
-/// - AG 非 Gemini 族(claude 等)上游 id 非空:清洗后与原值相同且不落在稳定 id 保留命名空间
-///   则原样保留(如 `toolu_vrtx_…`),否则以清洗值为前缀加唯一后缀;
-/// - 其余(含 plain Gemini、原生 id 为空)兜底 `{name}-{unix纳秒}_{counter}`,跨重启唯一。
-fn claude_tool_use_id(
-    signature_model: Option<&str>,
-    function_call: &Value,
-    fallback_name: &str,
-) -> String {
-    let raw_id = function_call
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if signature_model.is_some_and(crate::antigravity_uses_reasoning_replay) {
-        let stable = gemini_claude_tool_use_id(
-            raw_id,
-            function_call
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or(""),
-            function_call.get("args"),
-        );
-        if !stable.is_empty() {
-            return stable;
-        }
-    } else if signature_model.is_some() && !raw_id.trim().is_empty() {
-        let sanitized = sanitize_claude_tool_id(raw_id.trim());
-        if !is_gemini_claude_tool_use_id(&sanitized) {
-            if sanitized == raw_id {
-                return sanitized;
-            }
-            return claude_tool_id_for(
-                &sanitized,
-                TOOL_USE_ID_COUNTER.fetch_add(1, Ordering::SeqCst),
-            );
-        }
-    }
+/// Claude 侧 tool_use id:`{name}-{unix纳秒}_{counter}`,跨重启唯一。
+fn claude_tool_use_id(fallback_name: &str) -> String {
     claude_tool_id_for(
         fallback_name,
         TOOL_USE_ID_COUNTER.fetch_add(1, Ordering::SeqCst),
     )
-}
-
-/// 出站 thoughtSignature 归一化。
-///
-/// `signature_model` 为 Some(上游模型名)时走 antigravity 路径,按 CPA
-/// formatClaudeSignatureValue 处理(claude 组解回原生 E 形,其余组原样);
-/// plain gemini 路径 CPA 不做归一化,传 None 原样透传。
-fn outbound_signature(signature_model: Option<&str>, raw: &str) -> String {
-    match signature_model {
-        Some(model) => format_claude_signature_value(model, raw),
-        None => raw.to_string(),
-    }
 }
 
 /// 响应类型状态
@@ -133,7 +79,7 @@ pub struct GeminiStreamState {
 }
 
 impl GeminiStreamState {
-    /// 是否观察到非空 finishReason(供 Antigravity `[DONE]` 收尾判断)。
+    /// 是否观察到非空 finishReason。
     pub fn has_finish_reason(&self) -> bool {
         self.has_finish
     }
@@ -239,7 +185,6 @@ pub fn convert_gemini_stream_chunk(
     chunk: &Value,
     state: &mut GeminiStreamState,
     short_to_original: &HashMap<String, String>,
-    signature_model: Option<&str>,
     original_request: Option<&Value>,
 ) -> Vec<Value> {
     let mut events = Vec::new();
@@ -264,7 +209,7 @@ pub fn convert_gemini_stream_chunk(
                 .and_then(|s| s.as_str())
                 .unwrap_or("");
             let has_thought_signature = !thought_signature.is_empty();
-            let signature_value = outbound_signature(signature_model, thought_signature);
+            let signature_value = thought_signature.to_string();
             let text_str = text_result.and_then(|t| t.as_str());
             let text_empty = text_str.is_none_or(|t| t.is_empty());
             let is_thought = part
@@ -346,12 +291,6 @@ pub fn convert_gemini_stream_chunk(
                     .and_then(|n| n.as_str())
                     .unwrap_or("");
 
-                let restored_upstream_name = if signature_model.is_some() {
-                    antigravity_upstream_tool_name_to_client(upstream_tool_name)
-                } else {
-                    upstream_tool_name.to_string()
-                };
-
                 // 流式分块:名称为空(含纯空白)表示续传
                 if state.response_type == ResponseType::Function
                     && upstream_tool_name.trim().is_empty()
@@ -396,16 +335,15 @@ pub fn convert_gemini_stream_chunk(
                 }
 
                 let client_tool_name = short_to_original
-                    .get(&restored_upstream_name)
+                    .get(upstream_tool_name)
                     .map(|s| s.as_str())
-                    .unwrap_or(&restored_upstream_name);
+                    .unwrap_or(upstream_tool_name);
 
                 state
                     .tool_args
                     .begin_tool(client_tool_name, original_request);
 
-                let tool_use_id =
-                    claude_tool_use_id(signature_model, function_call, &restored_upstream_name);
+                let tool_use_id = claude_tool_use_id(upstream_tool_name);
 
                 events.push(json!({
                     "type": "content_block_start",
@@ -537,8 +475,7 @@ fn cache_chunk_metadata(chunk: &Value, state: &mut GeminiStreamState) {
                 continue;
             };
             state.has_finish = true;
-            // CPA 下游 stop_reason 只消费 candidates[0],但 Antigravity
-            // [DONE] 判定需扫描所有 candidate 是否见过终态。
+            // stop_reason 只消费 candidates[0](对齐 CPA);has_finish 扫描所有 candidate。
             if index == 0 && state.finish_reason.is_empty() {
                 state.finish_reason = reason.to_string();
             }
@@ -629,8 +566,6 @@ pub fn gemini_zero_output_error(finish_reason: &str) -> Value {
 
 /// 对齐 CPA resolveGeminiClaudeStopReason (7f2f17d7:MALFORMED_FUNCTION_CALL 不再映射
 /// refusal;3f5d3a16/24b04548:MALFORMED_RESPONSE 映射 refusal)
-/// CONTINUATION:未实现续写,按 CPA 续写耗尽时 SynthesizeAntigravityMaxTokensPayload
-/// 改写为 MAX_TOKENS 的语义映射 max_tokens(最小映射)
 pub(crate) fn resolve_gemini_claude_stop_reason(
     finish_reason: &str,
     saw_tool_call: bool,
@@ -639,7 +574,7 @@ pub(crate) fn resolve_gemini_claude_stop_reason(
         return "tool_use";
     }
     match finish_reason {
-        "MAX_TOKENS" | "CONTINUATION" => "max_tokens",
+        "MAX_TOKENS" => "max_tokens",
         "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "SPII" | "BLOCKLIST" | "IMAGE_SAFETY"
         | "MALFORMED_RESPONSE" => "refusal",
         "STOP" | "FINISH_REASON_UNSPECIFIED" | "UNKNOWN" | "" => "end_turn",
@@ -747,7 +682,6 @@ pub fn force_finalize_gemini_stream(state: &mut GeminiStreamState) -> Vec<Value>
 pub fn convert_gemini_response(
     response: &Value,
     short_to_original: &HashMap<String, String>,
-    signature_model: Option<&str>,
     original_request: Option<&Value>,
 ) -> Value {
     let mut anthropic = json!({
@@ -801,7 +735,7 @@ pub fn convert_gemini_response(
                             .or_else(|| part.get("thought_signature"))
                             .and_then(|s| s.as_str())
                             .filter(|s| !s.is_empty())
-                            .map_or_default(|s| outbound_signature(signature_model, s));
+                            .map_or_default(str::to_string);
                         block["signature"] = json!(sig);
                         content_blocks.push(block);
                     } else {
@@ -812,7 +746,7 @@ pub fn convert_gemini_response(
                     }
                 }
 
-                // 工具调用:id 见 claude_tool_use_id(仅 AG 非 Gemini 族保留上游 id),name 还原原名
+                // 工具调用:id 见 claude_tool_use_id,name 还原原名
                 // 对齐 CPA cf07c78a:空 functionCall 跳过(非流无 carrier,签名随之丢弃)
                 if let Some(function_call) = part
                     .get("functionCall")
@@ -825,17 +759,10 @@ pub fn convert_gemini_response(
                         .and_then(|n| n.as_str())
                         .unwrap_or("");
 
-                    // 对齐 CPA 6a26e92a:Antigravity 响应侧还原工具名
-                    let restored_name = if signature_model.is_some() {
-                        antigravity_upstream_tool_name_to_client(upstream_name)
-                    } else {
-                        upstream_name.to_string()
-                    };
-
                     let original_name = short_to_original
-                        .get(&restored_name)
+                        .get(upstream_name)
                         .map(|s| s.as_str())
-                        .unwrap_or(&restored_name);
+                        .unwrap_or(upstream_name);
                     // args 仅接受对象,否则兜底 {}(对齐 CPA gjson.Valid && IsObject)
                     let args = match function_call.get("args") {
                         Some(a) if a.is_object() => {
@@ -847,28 +774,14 @@ pub fn convert_gemini_response(
                         }
                         _ => json!({}),
                     };
-                    let tool_id =
-                        claude_tool_use_id(signature_model, function_call, &restored_name);
-                    let mut tool_block = json!({
+                    let tool_id = claude_tool_use_id(upstream_name);
+                    let tool_block = json!({
                         "type": "tool_use",
                         "id": tool_id,
                         "name": original_name,
                         "input": args
                     });
-                    // tool_use 签名只在 antigravity claude 组下发(对齐 CPA isClaudeTarget);
-                    // 非 claude 组 CPA 把该签名挂到前置 thinking 块或独立 carrier 块,
-                    // carrier 机制未移植,故此处不发。
-                    if let Some(model) = signature_model.filter(|m| model_group(m) == "claude") {
-                        let sig = part
-                            .get("thoughtSignature")
-                            .or_else(|| part.get("thought_signature"))
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("");
-                        if !sig.is_empty() {
-                            tool_block["signature"] =
-                                json!(format_claude_signature_value(model, sig));
-                        }
-                    }
+                    // 对齐 CPA:非 claude 目标 tool_use 不带签名
                     content_blocks.push(tool_block);
                 }
             }
@@ -892,11 +805,7 @@ pub fn convert_gemini_response(
     }
 
     // 使用统计:非流 input = prompt - cached(负数钳 0);cached>0 写 cache_read(对齐 CPA 非流)
-    // Antigravity 非流可能暂用 cpaUsageMetadata,先兼容两种字段名。
-    match response
-        .get("usageMetadata")
-        .or_else(|| response.get("cpaUsageMetadata"))
-    {
+    match response.get("usageMetadata") {
         Some(usage) => {
             let cached = i64_field(usage, "cachedContentTokenCount");
             let input = (i64_field(usage, "promptTokenCount") - cached).max(0);
@@ -940,7 +849,7 @@ mod tests {
         });
 
         let tool_map = HashMap::new();
-        let anthropic = convert_gemini_response(&gemini, &tool_map, None, None);
+        let anthropic = convert_gemini_response(&gemini, &tool_map, None);
 
         assert_eq!(anthropic["type"], "message");
         assert_eq!(anthropic["role"], "assistant");
@@ -952,8 +861,8 @@ mod tests {
             json!({"responseId": "", "candidates": []}),
             json!({"responseId": "   ", "candidates": []}),
         ] {
-            let id1 = convert_gemini_response(&gemini, &tool_map, None, None)["id"].clone();
-            let id2 = convert_gemini_response(&gemini, &tool_map, None, None)["id"].clone();
+            let id1 = convert_gemini_response(&gemini, &tool_map, None)["id"].clone();
+            let id2 = convert_gemini_response(&gemini, &tool_map, None)["id"].clone();
             let id1 = id1.as_str().unwrap();
             assert!(id1.starts_with("msg_") && id1.len() > 4, "{id1}");
             assert!(id2.as_str().unwrap().starts_with("msg_"));
@@ -963,7 +872,6 @@ mod tests {
             convert_gemini_response(
                 &json!({"responseId": "  resp_trim  ", "candidates": []}),
                 &tool_map,
-                None,
                 None
             )["id"],
             "resp_trim"
@@ -1005,7 +913,7 @@ mod tests {
         let mut tool_map = HashMap::new();
         tool_map.insert("Rd".to_string(), "Read".to_string());
 
-        let anthropic = convert_gemini_response(&gemini, &tool_map, None, None);
+        let anthropic = convert_gemini_response(&gemini, &tool_map, None);
 
         let content = anthropic["content"].as_array().unwrap();
         assert_eq!(content.len(), 1);
@@ -1058,7 +966,7 @@ mod tests {
                 }],
                 "usageMetadata": usage
             });
-            let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+            let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None);
             assert_eq!(anthropic["usage"]["input_tokens"], input_tokens, "{usage}");
             assert_eq!(
                 anthropic["usage"]["output_tokens"], output_tokens,
@@ -1080,26 +988,10 @@ mod tests {
                 "finishReason": "STOP"
             }]
         });
-        let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None);
         // 对齐 CPA:无 usageMetadata 时删除 usage
         assert!(anthropic.get("usage").is_none());
         assert!(anthropic.get("stop_sequence").is_some());
-    }
-
-    #[test]
-    fn test_convert_gemini_response_accepts_cpa_usage_metadata() {
-        let gemini = json!({
-            "candidates": [{
-                "content": {"parts": [{"text": "hi"}]}
-            }],
-            "cpaUsageMetadata": {
-                "promptTokenCount": 4,
-                "candidatesTokenCount": 2
-            }
-        });
-        let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None, None);
-        assert_eq!(anthropic["usage"]["input_tokens"], 4);
-        assert_eq!(anthropic["usage"]["output_tokens"], 2);
     }
 
     #[test]
@@ -1109,7 +1001,7 @@ mod tests {
                 "content": {"parts": [{"text": "hi"}], "role": "model"}
             }]
         });
-        let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(anthropic["stop_reason"], "end_turn");
     }
     #[test]
@@ -1123,7 +1015,7 @@ mod tests {
                 "finishReason": "STOP"
             }]
         });
-        let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(anthropic["content"][0]["input"], json!({}));
     }
 
@@ -1146,31 +1038,9 @@ mod tests {
                     "finishReason": reason
                 }]
             });
-            let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+            let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None);
             assert_eq!(anthropic["stop_reason"], "refusal");
         }
-    }
-
-    #[test]
-    fn test_gemini_continuation_maps_max_tokens() {
-        // Antigravity CONTINUATION(未续写):对齐 CPA 续写耗尽合成 MAX_TOKENS → max_tokens
-        assert_eq!(
-            resolve_gemini_claude_stop_reason("CONTINUATION", false),
-            "max_tokens"
-        );
-        // 已见 functionCall 时 tool_use 优先
-        assert_eq!(
-            resolve_gemini_claude_stop_reason("CONTINUATION", true),
-            "tool_use"
-        );
-        let gemini = json!({
-            "candidates": [{
-                "content": {"parts": [{"text": "partial"}], "role": "model"},
-                "finishReason": "CONTINUATION"
-            }]
-        });
-        let anthropic = convert_gemini_response(&gemini, &HashMap::new(), None, None);
-        assert_eq!(anthropic["stop_reason"], "max_tokens");
     }
 
     #[test]
@@ -1189,7 +1059,7 @@ mod tests {
             "modelVersion": "m",
             "responseId": "resp-test"
         });
-        let out = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let out = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(out["type"], "error");
         assert_eq!(out["error"]["type"], "api_error");
         assert!(
@@ -1221,7 +1091,7 @@ mod tests {
             "modelVersion": "m",
             "responseId": "resp-tool"
         });
-        let out = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let out = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(out["type"], "message");
         assert_eq!(out["stop_reason"], "tool_use");
         assert_eq!(out["content"][0]["type"], "tool_use");
@@ -1362,7 +1232,7 @@ mod tests {
 
         let mut state = GeminiStreamState::default();
         let tool_map = HashMap::new();
-        let events = convert_gemini_stream_chunk(&chunk, &mut state, &tool_map, None, None);
+        let events = convert_gemini_stream_chunk(&chunk, &mut state, &tool_map, None);
 
         // 新状态机：第一个块会发送 content_block_start + content_block_delta
         assert_eq!(events.len(), 2);
@@ -1460,42 +1330,6 @@ mod tests {
     }
 
     #[test]
-    fn test_antigravity_claude_response_emits_native_signatures() {
-        // 对齐 CPA EmitsNativeSignaturesWithoutProviderPrefixes:
-        // claude 组 thinking / tool_use 签名解回原生 E 形,无前缀
-        use crate::convert::signature::fixtures::{
-            claude_native_signature, claude_upstream_signature,
-        };
-        let native1 = claude_native_signature(12, Some(2), "claude-sonnet-4-6", true);
-        let native2 = claude_native_signature(13, Some(2), "claude-opus-4-6", true);
-        let upstream1 = claude_upstream_signature(&native1);
-        let upstream2 = claude_upstream_signature(&native2);
-        let response = json!({
-            "candidates": [{
-                "content": {"parts": [
-                    {"text": "thought content", "thought": true, "thoughtSignature": upstream1},
-                    {"functionCall": {"name": "run_command", "args": {"command": "true"}},
-                     "thoughtSignature": upstream2}
-                ]},
-                "finishReason": "STOP"
-            }],
-            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1},
-            "modelVersion": "claude-sonnet-4-6-thinking",
-            "responseId": "resp-claude-native-sigs"
-        });
-
-        let anthropic =
-            convert_gemini_response(&response, &HashMap::new(), Some("claude-sonnet-4-6"), None);
-        let content = anthropic["content"].as_array().unwrap();
-        assert_eq!(content.len(), 2);
-        assert_eq!(content[0]["type"], "thinking");
-        assert_eq!(content[0]["signature"], native1);
-        assert_eq!(content[1]["type"], "tool_use");
-        assert_eq!(content[1]["name"], "run_command");
-        assert_eq!(content[1]["signature"], native2);
-    }
-
-    #[test]
     fn test_plain_gemini_response_passes_signature_through() {
         // plain gemini 路径 CPA 不做归一化:thinking 签名原样,tool_use 不发签名
         let sig = "gemini-native-opaque";
@@ -1511,40 +1345,10 @@ mod tests {
             "modelVersion": "gemini-2.5-pro"
         });
 
-        let anthropic = convert_gemini_response(&response, &HashMap::new(), None, None);
+        let anthropic = convert_gemini_response(&response, &HashMap::new(), None);
         let content = anthropic["content"].as_array().unwrap();
         assert_eq!(content[0]["signature"], sig);
         assert!(content[1].get("signature").is_none());
-    }
-
-    #[test]
-    fn test_antigravity_claude_stream_signature_delta_is_native() {
-        // 流式 signature_delta 同样解回 E 形
-        use crate::convert::signature::fixtures::{
-            claude_native_default, claude_upstream_signature,
-        };
-        let native = claude_native_default();
-        let chunk = json!({
-            "candidates": [{
-                "content": {"parts": [
-                    {"text": "thinking", "thought": true,
-                     "thoughtSignature": claude_upstream_signature(&native)}
-                ]}
-            }]
-        });
-        let mut state = GeminiStreamState::default();
-        let events = convert_gemini_stream_chunk(
-            &chunk,
-            &mut state,
-            &HashMap::new(),
-            Some("claude-sonnet-4-6"),
-            None,
-        );
-        let delta = events
-            .iter()
-            .find(|e| e["delta"]["type"] == "signature_delta")
-            .expect("signature_delta 应存在");
-        assert_eq!(delta["delta"]["signature"], native);
     }
 
     #[test]
@@ -1566,13 +1370,13 @@ mod tests {
         });
 
         let mut state = GeminiStreamState::default();
-        let events1 = convert_gemini_stream_chunk(&chunk1, &mut state, &HashMap::new(), None, None);
+        let events1 = convert_gemini_stream_chunk(&chunk1, &mut state, &HashMap::new(), None);
         assert_eq!(state.response_type, ResponseType::Thinking);
         let start = events1.iter().find(|e| e["type"] == "content_block_start");
         assert!(start.is_some());
         assert_eq!(start.unwrap()["content_block"]["type"], "thinking");
 
-        let events2 = convert_gemini_stream_chunk(&chunk2, &mut state, &HashMap::new(), None, None);
+        let events2 = convert_gemini_stream_chunk(&chunk2, &mut state, &HashMap::new(), None);
         // 空 text 不应关闭 thinking 块
         assert!(events2.iter().all(|e| e["type"] != "content_block_stop"));
         assert_eq!(state.response_type, ResponseType::Thinking);
@@ -1589,7 +1393,7 @@ mod tests {
             }]
         });
         let mut state = GeminiStreamState::default();
-        let events = convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), None, None);
+        let events = convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), None);
 
         let carrier_start = events
             .iter()
@@ -1627,7 +1431,7 @@ mod tests {
             }]
         });
         let mut state = GeminiStreamState::default();
-        let events = convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), None, None);
+        let events = convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), None);
         assert!(events.iter().any(
             |e| e["type"] == "content_block_start" && e["content_block"]["type"] == "thinking"
         ));
@@ -1651,7 +1455,7 @@ mod tests {
             }]
         });
         let mut state = GeminiStreamState::default();
-        let events = convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), None, None);
+        let events = convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), None);
         assert!(
             events
                 .iter()
@@ -1677,7 +1481,7 @@ mod tests {
             }]
         });
         let mut state = GeminiStreamState::default();
-        let events = convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), None, None);
+        let events = convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), None);
 
         let carrier_idx = events
             .iter()
@@ -1714,10 +1518,10 @@ mod tests {
         });
 
         let mut state = GeminiStreamState::default();
-        convert_gemini_stream_chunk(&chunk1, &mut state, &HashMap::new(), None, None);
+        convert_gemini_stream_chunk(&chunk1, &mut state, &HashMap::new(), None);
         assert_eq!(state.response_type, ResponseType::Thinking);
 
-        let events2 = convert_gemini_stream_chunk(&chunk2, &mut state, &HashMap::new(), None, None);
+        let events2 = convert_gemini_stream_chunk(&chunk2, &mut state, &HashMap::new(), None);
         // 非空 text 应关闭 thinking 并开始 text 块
         let stop = events2.iter().find(|e| e["type"] == "content_block_stop");
         assert!(stop.is_some());
@@ -1747,8 +1551,7 @@ mod tests {
             }]
         });
         let mut state = GeminiStreamState::default();
-        let events =
-            convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), None, Some(&orig));
+        let events = convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), Some(&orig));
         let partial: String = events
             .iter()
             .filter(|e| e["delta"]["type"] == "input_json_delta")
@@ -1787,7 +1590,7 @@ mod tests {
                 "finishReason": "STOP"
             }]
         });
-        let out = convert_gemini_response(&response, &HashMap::new(), None, Some(&orig));
+        let out = convert_gemini_response(&response, &HashMap::new(), Some(&orig));
         assert_eq!(out["content"][0]["input"], json!({"flag": "x"}));
     }
 
@@ -1821,9 +1624,8 @@ mod tests {
             }]
         });
         let mut state = GeminiStreamState::default();
-        let e1 =
-            convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), None, Some(&orig));
-        let e2 = convert_gemini_stream_chunk(&cont, &mut state, &HashMap::new(), None, Some(&orig));
+        let e1 = convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), Some(&orig));
+        let e2 = convert_gemini_stream_chunk(&cont, &mut state, &HashMap::new(), Some(&orig));
         let starts = e1
             .iter()
             .chain(e2.iter())
@@ -1878,10 +1680,8 @@ mod tests {
                 }]
             });
             let mut state = GeminiStreamState::default();
-            let e1 =
-                convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), None, Some(&orig));
-            let e2 =
-                convert_gemini_stream_chunk(&cont, &mut state, &HashMap::new(), None, Some(&orig));
+            let e1 = convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), Some(&orig));
+            let e2 = convert_gemini_stream_chunk(&cont, &mut state, &HashMap::new(), Some(&orig));
             // 对象参数的 `}` 在关块时补(对齐 CPA 3a353935)
             let e3 = force_finalize_gemini_stream(&mut state);
             let partial: String = e1
@@ -1900,10 +1700,10 @@ mod tests {
         }
     }
 
-    fn stream_tool_use_ids(signature_model: Option<&str>, fc: Value) -> Vec<String> {
+    fn stream_tool_use_ids(fc: Value) -> Vec<String> {
         let mut state = GeminiStreamState::default();
         let chunk = json!({"candidates": [{"content": {"parts": [{"functionCall": fc}]}}]});
-        convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), signature_model, None)
+        convert_gemini_stream_chunk(&chunk, &mut state, &HashMap::new(), None)
             .iter()
             .filter(|e| {
                 e["type"] == "content_block_start" && e["content_block"]["type"] == "tool_use"
@@ -1912,12 +1712,12 @@ mod tests {
             .collect()
     }
 
-    fn nonstream_tool_use_ids(signature_model: Option<&str>, fc: Value) -> Vec<String> {
+    fn nonstream_tool_use_ids(fc: Value) -> Vec<String> {
         let response = json!({"candidates": [{
             "content": {"parts": [{"functionCall": fc}]},
             "finishReason": "STOP"
         }]});
-        convert_gemini_response(&response, &HashMap::new(), signature_model, None)["content"]
+        convert_gemini_response(&response, &HashMap::new(), None)["content"]
             .as_array()
             .unwrap()
             .iter()
@@ -1926,81 +1726,18 @@ mod tests {
             .collect()
     }
 
-    /// AG Gemini 族 + 原生 id → 稳定 id（流式 / 非流式一致）；无原生 id → `{name}-{nanos}_{counter}`。
-    #[test]
-    fn ag_gemini_native_call_id_emits_stable_tool_use_id() {
-        use crate::convert::tool_id::{gemini_claude_tool_use_id, is_gemini_claude_tool_use_id};
-        let fc = json!({"id": "native-1", "name": "Read", "args": {"file_path": "/a"}});
-        let expected = gemini_claude_tool_use_id("native-1", "Read", Some(&fc["args"]));
-        for ids in [
-            stream_tool_use_ids(Some("gemini-3-flash"), fc.clone()),
-            nonstream_tool_use_ids(Some("gemini-3-flash"), fc),
-        ] {
-            assert_eq!(ids, vec![expected.clone()]);
-        }
-
-        let no_id = json!({"name": "Read", "args": {"file_path": "/a"}});
-        let empty_id = json!({"id": "  ", "name": "Read", "args": {"file_path": "/a"}});
-        for ids in [
-            stream_tool_use_ids(Some("gemini-3-flash"), no_id.clone()),
-            nonstream_tool_use_ids(Some("gemini-3-flash"), no_id),
-            stream_tool_use_ids(Some("gemini-3-flash"), empty_id.clone()),
-            nonstream_tool_use_ids(Some("gemini-3-flash"), empty_id),
-        ] {
-            assert_eq!(ids.len(), 1);
-            assert!(ids[0].starts_with("Read-"), "{ids:?}");
-            assert!(!is_gemini_claude_tool_use_id(&ids[0]));
-        }
-    }
-
     /// plain Gemini 即使上游给了 id 也走兜底 `{name}-{nanos}_{counter}`。
     #[test]
     fn plain_gemini_keeps_fallback_tool_use_id() {
         let fc = json!({"id": "native-1", "name": "Read", "args": {"file_path": "/a"}});
         for ids in [
-            stream_tool_use_ids(None, fc.clone()),
-            nonstream_tool_use_ids(None, fc.clone()),
+            stream_tool_use_ids(fc.clone()),
+            nonstream_tool_use_ids(fc.clone()),
         ] {
             assert_eq!(ids.len(), 1);
             assert!(ids[0].starts_with("Read-"), "{ids:?}");
             assert_ne!(ids[0], "native-1");
         }
-    }
-
-    /// 对齐 CPA 5d2835c3:AG claude 族保留合法上游 id;需清洗的加唯一后缀;
-    /// 落在稳定 id 保留命名空间的不透传;无 id 走兜底。
-    #[test]
-    fn ag_claude_preserves_upstream_tool_use_id() {
-        use crate::convert::tool_id::{gemini_claude_tool_use_id, is_gemini_claude_tool_use_id};
-        let model = Some("claude-sonnet-4-6");
-        let fc = |id: &str| json!({"id": id, "name": "Read", "args": {"file_path": "/a"}});
-        for ids in [
-            stream_tool_use_ids(model, fc("toolu_vrtx_01AAA")),
-            nonstream_tool_use_ids(model, fc("toolu_vrtx_01AAA")),
-        ] {
-            assert_eq!(ids, vec!["toolu_vrtx_01AAA".to_string()]);
-        }
-
-        let colon = stream_tool_use_ids(model, fc("call:a"))[0].clone();
-        let slash = nonstream_tool_use_ids(model, fc("call/a"))[0].clone();
-        let valid = stream_tool_use_ids(model, fc("call_a"))[0].clone();
-        assert_eq!(valid, "call_a");
-        assert!(colon.starts_with("call_a-") && slash.starts_with("call_a-"));
-        assert!(colon != valid && slash != valid && colon != slash);
-        assert_eq!(sanitize_claude_tool_id(&colon), colon);
-
-        let reserved =
-            gemini_claude_tool_use_id("native-1", "Read", Some(&json!({"file_path": "/a"})));
-        let got = stream_tool_use_ids(model, fc(&reserved))[0].clone();
-        assert!(
-            !is_gemini_claude_tool_use_id(&got) && got.starts_with("Read-"),
-            "{got}"
-        );
-
-        let no_id = json!({"name": "Read", "args": {"file_path": "/a"}});
-        let a = stream_tool_use_ids(model, no_id.clone())[0].clone();
-        let b = nonstream_tool_use_ids(model, no_id)[0].clone();
-        assert!(a.starts_with("Read-") && b.starts_with("Read-") && a != b);
     }
 
     // ---- 对齐 CPA cf07c78a:MALFORMED 判定改「无可见输出」+ 空 functionCall 跳过 ----
@@ -2013,7 +1750,6 @@ mod tests {
                 chunk,
                 &mut state,
                 &HashMap::new(),
-                None,
                 None,
             ));
             events.extend(finalize_gemini_stream(chunk, &mut state));
@@ -2136,7 +1872,7 @@ mod tests {
                 "finishReason": "malformed_function_call"
             }]
         });
-        let out = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let out = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(out["type"], "error");
         assert_eq!(out["error"]["type"], "api_error");
     }
@@ -2149,7 +1885,7 @@ mod tests {
                 "finishReason": "MALFORMED_FUNCTION_CALL"
             }]
         });
-        let out = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let out = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(out["type"], "message", "{out}");
         assert_eq!(out["stop_reason"], "end_turn");
         assert_eq!(out["content"][0]["text"], "partial answer");
@@ -2163,7 +1899,7 @@ mod tests {
                 "finishReason": "MALFORMED_FUNCTION_CALL"
             }]
         });
-        let out = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let out = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(out["type"], "error", "{out}");
     }
 
@@ -2175,7 +1911,7 @@ mod tests {
                 "finishReason": "MALFORMED_FUNCTION_CALL"
             }]
         });
-        let out = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let out = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(out["type"], "error", "{out}");
         assert_eq!(out["error"]["type"], "api_error");
     }
@@ -2190,7 +1926,7 @@ mod tests {
                 "finishReason": "MALFORMED_FUNCTION_CALL"
             }]
         });
-        let out = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let out = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(out["type"], "error", "{out}");
         assert_eq!(out["error"]["type"], "api_error");
     }
@@ -2235,12 +1971,8 @@ mod tests {
     #[test]
     fn test_convert_gemini_response_zero_output_reasons_return_api_error() {
         for reason in ["UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE"] {
-            let out = convert_gemini_response(
-                &zero_output_terminal_chunk(reason),
-                &HashMap::new(),
-                None,
-                None,
-            );
+            let out =
+                convert_gemini_response(&zero_output_terminal_chunk(reason), &HashMap::new(), None);
             assert_eq!(out["type"], "error", "{out}");
             assert_eq!(out["error"]["type"], "api_error");
             assert_eq!(
@@ -2258,7 +1990,7 @@ mod tests {
                 "finishReason": "UNEXPECTED_TOOL_CALL"
             }]
         });
-        let out = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let out = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(out["type"], "error", "{out}");
     }
 
@@ -2270,7 +2002,7 @@ mod tests {
                 "finishReason": "UNEXPECTED_TOOL_CALL"
             }]
         });
-        let out = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let out = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(out["type"], "message", "{out}");
         assert_eq!(out["stop_reason"], "end_turn");
     }
@@ -2336,7 +2068,7 @@ mod tests {
                 "finishReason": "STOP"
             }]
         });
-        let out = convert_gemini_response(&gemini, &HashMap::new(), None, None);
+        let out = convert_gemini_response(&gemini, &HashMap::new(), None);
         assert_eq!(out["type"], "message", "{out}");
         assert_eq!(out["stop_reason"], "end_turn");
         let content = out["content"].as_array().expect("content");
@@ -2406,20 +2138,17 @@ mod tests {
         assert_eq!(events[stop + 3]["index"], carrier_index);
     }
 
-    /// 对齐 CPA 3a353935 #7908:AG 路径续传(无名 + args + 签名 + STOP)留在原 tool_use 块。
+    /// 对齐 CPA 3a353935 #7908:续传(无名 + args + 签名 + STOP)留在原 tool_use 块。
     #[test]
-    fn test_stream_signed_continuation_keeps_single_valid_tool_use_antigravity() {
-        let model = Some("gemini-3-pro-preview");
+    fn test_stream_signed_continuation_keeps_single_valid_tool_use_gemini_direct() {
         let mut state = GeminiStreamState::default();
         let first = tool_first_chunk();
         let cont = tool_continuation_chunk(true);
-        let mut events =
-            convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), model, None);
+        let mut events = convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), None);
         events.extend(convert_gemini_stream_chunk(
             &cont,
             &mut state,
             &HashMap::new(),
-            model,
             None,
         ));
         events.extend(finalize_gemini_stream(&cont, &mut state));
@@ -2428,39 +2157,17 @@ mod tests {
         assert_eq!(events.last().unwrap()["delta"]["stop_reason"], "tool_use");
     }
 
-    /// 同上,Gemini 直连(signature_model = None)。
-    #[test]
-    fn test_stream_signed_continuation_keeps_single_valid_tool_use_gemini_direct() {
-        let mut state = GeminiStreamState::default();
-        let first = tool_first_chunk();
-        let cont = tool_continuation_chunk(true);
-        let mut events =
-            convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), None, None);
-        events.extend(convert_gemini_stream_chunk(
-            &cont,
-            &mut state,
-            &HashMap::new(),
-            None,
-            None,
-        ));
-        events.extend(finalize_gemini_stream(&cont, &mut state));
-        assert_continuation_shape(&events);
-    }
-
     /// 上游缺 finishReason 断流([DONE]/EOF force 收尾):仍补 `}` 并发出延后的 carrier。
     #[test]
     fn test_stream_continuation_force_finalize_closes_brace_and_emits_carrier() {
-        let model = Some("gemini-3-pro-preview");
         let mut state = GeminiStreamState::default();
         let first = tool_first_chunk();
         let cont = tool_continuation_chunk(false);
-        let mut events =
-            convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), model, None);
+        let mut events = convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), None);
         events.extend(convert_gemini_stream_chunk(
             &cont,
             &mut state,
             &HashMap::new(),
-            model,
             None,
         ));
         assert!(!joined_partial_json(&events).ends_with('}'));
@@ -2477,13 +2184,11 @@ mod tests {
         let next = json!({"candidates": [{"content": {"parts": [
             {"functionCall": {"name": "list_dir", "args": {"dir": "."}}}
         ]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 1}});
-        let mut events =
-            convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), None, None);
+        let mut events = convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), None);
         events.extend(convert_gemini_stream_chunk(
             &cont,
             &mut state,
             &HashMap::new(),
-            None,
             None,
         ));
         let split = events.len();
@@ -2491,7 +2196,6 @@ mod tests {
             &next,
             &mut state,
             &HashMap::new(),
-            None,
             None,
         ));
         events.extend(finalize_gemini_stream(&next, &mut state));
@@ -2527,20 +2231,17 @@ mod tests {
         let second_cont = json!({"candidates": [{"content": {"parts": [
             {"functionCall": {"name": " ", "args": {"line": 2}}}
         ]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 1}});
-        let mut events =
-            convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), None, None);
+        let mut events = convert_gemini_stream_chunk(&first, &mut state, &HashMap::new(), None);
         events.extend(convert_gemini_stream_chunk(
             &null_cont,
             &mut state,
             &HashMap::new(),
-            None,
             None,
         ));
         events.extend(convert_gemini_stream_chunk(
             &second_cont,
             &mut state,
             &HashMap::new(),
-            None,
             None,
         ));
         events.extend(finalize_gemini_stream(&second_cont, &mut state));

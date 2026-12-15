@@ -1,11 +1,9 @@
 // JSON Schema 深度清洗(对齐 CLIProxyAPI internal/util/gemini_schema.go)
 //
-// 两个入口:
-// - clean_json_schema_for_gemini: Gemini 直连(enum 强制 string、去 nullable/title/占位字段)
-// - clean_json_schema_for_antigravity: Antigravity(drop 全部 enum、
-//   空对象 schema 补占位 required 属性,满足 Claude VALIDATED 模式)
+// 入口 clean_json_schema_for_gemini: Gemini 直连 parametersJsonSchema
+// (enum 强制 string、去 nullable/title/占位字段,保留 additionalProperties 与标准约束)
 //
-// 所有清洗路径在剥离 $defs/definitions 前内联本地 $ref(CPA c558d320 / #6732),
+// 清洗在剥离 $defs/definitions 前内联本地 $ref(CPA c558d320 / #6732),
 // 并跳过 literal 关键字(default/example/examples/const/enum)内的伪 schema 键。
 //
 // 只接受单个 schema 值,禁止传整个请求文档(对齐 CPA 注释:
@@ -15,193 +13,45 @@
 
 use serde_json::{Map, Value, json};
 
-/// 清洗选项(对齐 CPA jsonSchemaCleanOptions,仅保留入口用到的字段)
-#[derive(Clone, Copy, Default)]
-struct CleanOptions {
-    /// Claude VALIDATED 模式:空对象 schema 补占位属性
-    add_placeholder: bool,
-    /// 非 VALIDATED Antigravity:仅剥 title(对齐 CPA removeToolTitle=!requirePlaceholder)
-    remove_tool_title: bool,
-    /// 工具 array 缺 items 时补 string items(对齐 CPA addMissingArrayItems / b5cde4ba)
-    add_missing_array_items: bool,
-    /// Antigravity 语义:内联 $ref、drop 全部 enum、not 转 description、nullable 原生保留
-    antigravity_semantics: bool,
-    /// Gemini:去 nullable/title 与占位字段
-    remove_gemini_metadata: bool,
-    /// enum 值转 string 后强制 type=string(仅 Gemini)
-    force_enum_string_type: bool,
-    /// Gemini 直连 parametersJsonSchema 载体:保留 additionalProperties 与
-    /// 标准约束关键字(对齐 CPA CleanJSONSchemaForGeminiJSONSchema / b532db9c)
-    preserve_json_schema_constraints: bool,
-    /// 多分支 anyOf/oneOf 强制展平为最强单分支(对齐 CPA flattenMultiBranchUnions /
-    /// CleanJSONSchemaForAntigravityClaudeTool / 5efe9758);仅 AG Claude 工具参数启用
-    flatten_multi_branch_unions: bool,
-    /// 只丢 type=boolean 节点的 enum,其余 enum 保留(对齐 CPA dropBooleanEnums;
-    /// 仅 AG 响应 schema,工具 schema 在 antigravity 语义下仍丢全部 enum)
-    drop_boolean_enums_only: bool,
-    /// 保留 `additionalProperties: false`(对齐 CPA preserveAdditionalPropertiesFalse;
-    /// Antigravity 对响应 schema 原生执行该约束)
-    preserve_additional_properties_false: bool,
-}
-
 /// 占位 reason 属性的描述文本(对齐 CPA placeholderReasonDescription)
 const PLACEHOLDER_REASON_DESCRIPTION: &str = "Brief explanation of why you are calling this tool";
 
 /// Gemini 工具 schema 清洗(对齐 CleanJSONSchemaForGeminiJSONSchema:
 /// parametersJsonSchema 载体保留 additionalProperties 与标准约束)
 pub fn clean_json_schema_for_gemini(schema: &Value) -> Value {
-    clean_json_schema(
-        schema,
-        CleanOptions {
-            add_missing_array_items: true,
-            remove_gemini_metadata: true,
-            force_enum_string_type: true,
-            preserve_json_schema_constraints: true,
-            ..Default::default()
-        },
-    )
-}
-
-/// Antigravity 工具 schema 清洗(对齐 CleanJSONSchemaForAntigravity = Tool + requirePlaceholder)
-pub fn clean_json_schema_for_antigravity(schema: &Value) -> Value {
-    clean_json_schema_for_antigravity_tool(schema, true)
-}
-
-/// 对齐 CPA CleanJSONSchemaForAntigravityTool(requirePlaceholder)。
-pub fn clean_json_schema_for_antigravity_tool(schema: &Value, require_placeholder: bool) -> Value {
-    clean_json_schema(
-        schema,
-        CleanOptions {
-            add_placeholder: require_placeholder,
-            remove_tool_title: !require_placeholder,
-            add_missing_array_items: true,
-            antigravity_semantics: true,
-            ..Default::default()
-        },
-    )
-}
-
-/// Antigravity 响应 schema 清洗(对齐 CPA CleanJSONSchemaForAntigravityResponse):
-/// 不做工具专用改写(无占位、不补 array items、保留 title),保留非 boolean enum、
-/// `nullable` 与 `additionalProperties: false`,多分支联合保留,本地 $ref 内联。
-pub fn clean_json_schema_for_antigravity_response(schema: &Value) -> Value {
-    clean_json_schema(
-        schema,
-        CleanOptions {
-            antigravity_semantics: true,
-            drop_boolean_enums_only: true,
-            preserve_additional_properties_false: true,
-            ..Default::default()
-        },
-    )
-}
-
-/// 对齐 CPA cleanNestedSchema:套一层 `"schema"` 再清洗再 unwrap。
-/// cleaner 顶层跳过 `_` 占位;套一层后工具 schema 根非顶层,全可选 properties 补 `_`。
-pub fn clean_nested_schema_for_antigravity(schema: &Value) -> Value {
-    clean_nested_schema_for_antigravity_tool(schema, true)
-}
-
-/// 对齐 CPA cleanNestedSchema + CleanJSONSchemaForAntigravityTool(requirePlaceholder)。
-pub fn clean_nested_schema_for_antigravity_tool(
-    schema: &Value,
-    require_placeholder: bool,
-) -> Value {
-    let wrapped = json!({"schema": schema});
-    let mut cleaned = clean_json_schema_for_antigravity_tool(&wrapped, require_placeholder);
-    match cleaned.as_object_mut().and_then(|m| m.remove("schema")) {
-        Some(inner) => inner,
-        None => clean_json_schema_for_antigravity_tool(schema, require_placeholder),
-    }
-}
-
-/// Antigravity Claude 工具 parameters 清洗(对齐 CPA CleanJSONSchemaForAntigravityClaudeTool /
-/// 5efe9758):在 AG Tool 清洗基础上强制展平多分支 anyOf/oneOf。
-pub fn clean_json_schema_for_antigravity_claude_tool(schema: &Value) -> Value {
-    clean_json_schema(
-        schema,
-        CleanOptions {
-            add_placeholder: true,
-            add_missing_array_items: true,
-            antigravity_semantics: true,
-            flatten_multi_branch_unions: true,
-            ..Default::default()
-        },
-    )
-}
-
-/// 对齐 CPA cleanNestedSchema + CleanJSONSchemaForAntigravityClaudeTool。
-pub fn clean_nested_schema_for_antigravity_claude(schema: &Value) -> Value {
-    let wrapped = json!({"schema": schema});
-    let mut cleaned = clean_json_schema_for_antigravity_claude_tool(&wrapped);
-    match cleaned.as_object_mut().and_then(|m| m.remove("schema")) {
-        Some(inner) => inner,
-        None => clean_json_schema_for_antigravity_claude_tool(schema),
-    }
-}
-
-/// 主编排(对齐 cleanJSONSchema 四阶段)
-fn clean_json_schema(schema: &Value, opts: CleanOptions) -> Value {
     let mut s = schema.clone();
 
     // Phase 0: 归一化畸形 schema(对齐 CPA normalizeMalformedSchemaObjects)
-    s = normalize_malformed_schema_objects(s, opts.add_missing_array_items);
+    s = normalize_malformed_schema_objects(s);
 
-    // Phase 1: 转换与提示。所有 cleaner 随后剥离 $defs/definitions,本地 $ref
-    // 必须在此对每条路径展开,否则嵌套字段会丢(对齐 CPA c558d320 / #6732)。
+    // Phase 1: 转换与提示。随后剥离 $defs/definitions,本地 $ref
+    // 必须在此展开,否则嵌套字段会丢(对齐 CPA c558d320 / #6732)。
+    // additionalProperties 与约束原样保留(对齐 CPA b532db9c)
     s = inline_local_refs_for_clean(&s);
-    convert_refs_to_hints(&mut s, opts.antigravity_semantics);
+    convert_refs_to_hints(&mut s);
     convert_const_to_enum(&mut s);
-    let stripped_enum_hints = convert_enum_values_to_strings(
-        &mut s,
-        opts.force_enum_string_type,
-        opts.antigravity_semantics,
-    );
+    let stripped_enum_hints = convert_enum_values_to_strings(&mut s);
     add_enum_hints(&mut s);
-    drop_ignored_enums_to_hints(&mut s, opts);
     apply_stripped_enum_hints(&mut s, &stripped_enum_hints);
-    // 保留模式下 additionalProperties 与约束原样保留(对齐 CPA b532db9c)
-    if !opts.preserve_json_schema_constraints {
-        if !opts.preserve_additional_properties_false {
-            add_additional_properties_hints(&mut s);
-        }
-        move_constraints_to_description(&mut s, opts);
-    }
-    if opts.antigravity_semantics {
-        move_not_to_description(&mut s);
-    }
 
     // Phase 2: 展平复杂结构
     merge_conditionals(&mut s);
     merge_all_of(&mut s);
-    flatten_any_of_one_of(
-        &mut s,
-        opts.preserve_json_schema_constraints,
-        opts.flatten_multi_branch_unions,
-    );
-    flatten_type_arrays(&mut s, opts.antigravity_semantics);
+    flatten_any_of_one_of(&mut s);
+    flatten_type_arrays(&mut s);
 
     // Phase 3: 清理
-    remove_unsupported_keywords(&mut s, opts);
-    if opts.remove_gemini_metadata {
-        remove_keywords(&mut s, &["nullable", "title"]);
-        remove_placeholder_fields(&mut s);
-    } else if opts.remove_tool_title {
-        remove_keywords(&mut s, &["title"]);
-    }
+    remove_unsupported_keywords(&mut s);
+    remove_keywords(&mut s, &["nullable", "title"]);
+    remove_placeholder_fields(&mut s);
     cleanup_required_fields(&mut s);
     // Gemini protobuf 要求声明 properties 的节点 type 为 OBJECT(对齐 CPA e1e3a811 / Issue #6394)。
     // 须先于 sanitize_array_items:节点同时有 properties + type:array + items 时先定 object,
     // 再由 array sanitizer 剥掉残留 items(对齐 CPA c558d320 顺序)。
     sanitize_object_properties(&mut s);
     // Gemini protobuf 要求声明 items 的节点 type 为 ARRAY(对齐 CPA ffe6ad3c / Issue #6011)。
-    // add_missing: 内联后仍缺 items 的 array 补占位(Phase 0 不能在 $ref 节点上预加,否则会盖掉定义里的真 items)。
-    sanitize_array_items(&mut s, opts.add_missing_array_items);
-
-    // Phase 4: 空对象 schema 占位(Claude VALIDATED)
-    if opts.add_placeholder {
-        add_empty_schema_placeholder(&mut s);
-    }
+    // 内联后仍缺 items 的 array 补占位(Phase 0 不能在 $ref 节点上预加,否则会盖掉定义里的真 items)。
+    sanitize_array_items(&mut s);
 
     s
 }
@@ -790,8 +640,8 @@ fn ref_name(ref_: &str) -> String {
 }
 
 /// 对齐 CPA convertRefsToHints:未解析/外部 $ref 转 description
-/// preserve_siblings=false 时整个节点替换为 {"type":"object","description":hint}
-fn convert_refs_to_hints(schema: &mut Value, preserve_siblings: bool) {
+/// 整个节点替换为 {"type":"object","description":hint}
+fn convert_refs_to_hints(schema: &mut Value) {
     let mut path = Vec::new();
     walk_objects(schema, &mut path, &mut |path, map| {
         // 属性名本身叫 "$ref" 时跳过(对齐 CPA isPropertyDefinition / c558d320)
@@ -802,25 +652,20 @@ fn convert_refs_to_hints(schema: &mut Value, preserve_siblings: bool) {
             return;
         };
         let hint = format!("See: {}", ref_name(ref_));
-        if !preserve_siblings {
-            let existing = map
-                .get("description")
-                .and_then(|d| d.as_str())
-                .unwrap_or("")
-                .to_string();
-            let hint = if existing.is_empty() {
-                hint
-            } else {
-                format!("{existing} ({hint})")
-            };
-            *map = Map::from_iter([
-                ("type".to_string(), json!("object")),
-                ("description".to_string(), Value::String(hint)),
-            ]);
-            return;
-        }
-        map.shift_remove("$ref");
-        append_hint(map, &hint);
+        let existing = map
+            .get("description")
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .to_string();
+        let hint = if existing.is_empty() {
+            hint
+        } else {
+            format!("{existing} ({hint})")
+        };
+        *map = Map::from_iter([
+            ("type".to_string(), json!("object")),
+            ("description".to_string(), Value::String(hint)),
+        ]);
     });
 }
 
@@ -860,14 +705,10 @@ fn convert_const_to_enum(schema: &mut Value) {
 const EMPTY_STRING_ENUM_ALLOWED_HINT: &str = "Empty string \"\" allowed";
 const EMPTY_STRING_ENUM_ONLY_HINT: &str = "Allowed: \"\"";
 
-/// enum 值全转 string(Gemini proto 要求);force_string_type 时 type 强制 string。
+/// enum 值全转 string 并强制 type=string(Gemini proto 要求)。
 /// 剥离空串/纯空白/null 成员(Google 报 `enum[N]: cannot be empty`),剥空则删 enum;
 /// 返回待在 enum 提示之后追加的 description 提示(对齐 CPA 54ed2ba2 / #8571)。
-fn convert_enum_values_to_strings(
-    schema: &mut Value,
-    force_string_type: bool,
-    preserve_native_nullable: bool,
-) -> Vec<(Vec<String>, &'static str)> {
+fn convert_enum_values_to_strings(schema: &mut Value) -> Vec<(Vec<String>, &'static str)> {
     let mut hints = Vec::new();
     let mut path = Vec::new();
     walk_objects(schema, &mut path, &mut |path, map| {
@@ -894,26 +735,19 @@ fn convert_enum_values_to_strings(
         if !originally_empty && strings.is_empty() {
             map.shift_remove("enum");
             if saw_empty_string {
-                if force_string_type || !map.contains_key("type") {
-                    map.insert("type".into(), json!("string"));
-                }
+                map.insert("type".into(), json!("string"));
                 hints.push((path.to_vec(), EMPTY_STRING_ENUM_ONLY_HINT));
             } else if saw_null && !map.contains_key("type") {
                 map.insert("type".into(), json!("null"));
             }
         } else {
             map.insert("enum".into(), Value::Array(strings));
-            if force_string_type {
-                map.insert("type".into(), json!("string"));
-            }
+            map.insert("type".into(), json!("string"));
             if saw_empty_string {
                 hints.push((path.to_vec(), EMPTY_STRING_ENUM_ALLOWED_HINT));
             }
         }
         if saw_null {
-            if preserve_native_nullable {
-                map.insert("nullable".into(), Value::Bool(true));
-            }
             hints.push((path.to_vec(), "(nullable)"));
         }
     });
@@ -962,97 +796,6 @@ fn add_enum_hints(schema: &mut Value) {
             })
             .collect();
         append_hint(map, &format!("Allowed: {}", vals.join(", ")));
-    });
-}
-
-/// 对齐 CPA dropIgnoredEnumsToHints:
-/// antigravity(tool 语义)drop 全部 enum;响应 schema 只 drop boolean enum;单成员先补提示
-fn drop_ignored_enums_to_hints(schema: &mut Value, opts: CleanOptions) {
-    if !opts.antigravity_semantics && !opts.drop_boolean_enums_only {
-        return;
-    }
-    let mut path = Vec::new();
-    walk_objects(schema, &mut path, &mut |_, map| {
-        let Some(Value::Array(arr)) = map.get("enum") else {
-            return;
-        };
-        if opts.drop_boolean_enums_only
-            && map.get("type").and_then(Value::as_str) != Some("boolean")
-        {
-            return;
-        }
-        if arr.len() == 1 {
-            let v = arr[0]
-                .as_str()
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| value_display_string(&arr[0]));
-            append_hint(map, &format!("Allowed: {v}"));
-        }
-        map.shift_remove("enum");
-    });
-}
-
-/// additionalProperties:false → "No extra properties allowed" 提示
-fn add_additional_properties_hints(schema: &mut Value) {
-    let mut path = Vec::new();
-    walk_objects(schema, &mut path, &mut |_, map| {
-        if map.get("additionalProperties") == Some(&Value::Bool(false)) {
-            append_hint(map, "No extra properties allowed");
-        }
-    });
-}
-
-/// 对齐 CPA unsupportedConstraints(Claude VALIDATED 拒绝 default/examples)
-const UNSUPPORTED_CONSTRAINTS: &[&str] = &[
-    "minLength",
-    "maxLength",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
-    "pattern",
-    "minItems",
-    "maxItems",
-    // 对齐 CPA 65ba7863 / Issue #7917
-    "minProperties",
-    "maxProperties",
-    "uniqueItems",
-    "contains",
-    "format",
-    "default",
-    "examples",
-];
-
-/// 约束关键字搬入 description(antigravity 额外搬 minimum/maximum/multipleOf)
-fn move_constraints_to_description(schema: &mut Value, opts: CleanOptions) {
-    let mut keywords: Vec<&str> = UNSUPPORTED_CONSTRAINTS.to_vec();
-    if opts.antigravity_semantics {
-        keywords.extend(["minimum", "maximum", "multipleOf"]);
-    }
-    let mut path = Vec::new();
-    walk_objects(schema, &mut path, &mut |path, map| {
-        if is_property_definition(path) {
-            return;
-        }
-        for key in &keywords {
-            let Some(val) = map.get(*key) else {
-                continue;
-            };
-            // object/array 值按原始 JSON 搬入提示(对齐 CPA val.Raw)
-            let hint = format!("{}: {}", key, value_display_string(val));
-            append_hint(map, &hint);
-        }
-    });
-}
-
-/// not 关键字原样 JSON 搬入 description(仅 antigravity)
-fn move_not_to_description(schema: &mut Value) {
-    let mut path = Vec::new();
-    walk_objects(schema, &mut path, &mut |path, map| {
-        if is_property_definition(path) {
-            return;
-        }
-        if let Some(val) = map.get("not") {
-            append_hint(map, &format!("not: {val}"));
-        }
     });
 }
 
@@ -1145,22 +888,12 @@ fn merge_missing_schema(map: &mut Map<String, Value>, field: &str, incoming: &Va
 /// 对齐 CPA flattenAnyOfOneOf(a0fd8448):多分支 anyOf/oneOf 保留;
 /// 单分支 / `[T,null]` 仍投影; native Schema 载体将 oneOf→anyOf;
 /// required-only 分支用父 properties 具化后留在 union 里。
-fn flatten_any_of_one_of(schema: &mut Value, preserve_one_of: bool, flatten_multi_branch: bool) {
-    flatten_any_of_one_of_at(
-        schema,
-        &mut Vec::new(),
-        preserve_one_of,
-        flatten_multi_branch,
-    );
+fn flatten_any_of_one_of(schema: &mut Value) {
+    flatten_any_of_one_of_at(schema, &mut Vec::new());
 }
 
 /// 子节点优先(对齐 CPA sortByDepth 深路径先处理),再处理当前节点的 union。
-fn flatten_any_of_one_of_at(
-    value: &mut Value,
-    path: &mut Vec<String>,
-    preserve_one_of: bool,
-    flatten_multi_branch: bool,
-) {
+fn flatten_any_of_one_of_at(value: &mut Value, path: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
             let keys: Vec<String> = map.keys().cloned().collect();
@@ -1173,19 +906,19 @@ fn flatten_any_of_one_of_at(
                     && matches!(child, Value::Object(_) | Value::Array(_))
                 {
                     path.push(key);
-                    flatten_any_of_one_of_at(child, path, preserve_one_of, flatten_multi_branch);
+                    flatten_any_of_one_of_at(child, path);
                     path.pop();
                 }
             }
             if !is_property_definition(path) {
-                process_union_keywords(map, preserve_one_of, flatten_multi_branch);
+                process_union_keywords(map);
             }
         }
         Value::Array(arr) => {
             for (i, item) in arr.iter_mut().enumerate() {
                 if matches!(item, Value::Object(_) | Value::Array(_)) {
                     path.push(i.to_string());
-                    flatten_any_of_one_of_at(item, path, preserve_one_of, flatten_multi_branch);
+                    flatten_any_of_one_of_at(item, path);
                     path.pop();
                 }
             }
@@ -1315,11 +1048,7 @@ fn merge_parent_description_into(selected: &mut Map<String, Value>, parent_desc:
     selected.insert("description".into(), Value::String(merged));
 }
 
-fn process_union_keywords(
-    map: &mut Map<String, Value>,
-    preserve_one_of: bool,
-    flatten_multi_branch: bool,
-) {
+fn process_union_keywords(map: &mut Map<String, Value>) {
     // oneOf 先于 anyOf(对齐 CPA paths 收集顺序),以便 sibling 时把 oneOf 收成 hint
     for key in ["oneOf", "anyOf"] {
         let Some(Value::Array(arr)) = map.get(key) else {
@@ -1330,18 +1059,6 @@ fn process_union_keywords(
         }
         let arr = arr.clone();
 
-        // native Schema 同时有 anyOf+oneOf:保留 anyOf,oneOf 搬 description hint
-        // flatten_multi_branch 时跳过(对齐 CPA 5efe9758)
-        if key == "oneOf"
-            && !flatten_multi_branch
-            && !preserve_one_of
-            && map.get("anyOf").is_some_and(|v| v.is_array())
-        {
-            append_hint(map, &format!("oneOf: {}", Value::Array(arr)));
-            map.shift_remove(key);
-            continue;
-        }
-
         let parent_props = map.get("properties").and_then(|p| p.as_object());
         let (non_null_items, has_null, has_filtered) = partition_union_branches(&arr, parent_props);
         // 上游已剥 null 并写 nullable:true 时继承(对齐 CPA 5efe9758)
@@ -1351,18 +1068,10 @@ fn process_union_keywords(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-        // 多分支保留; flatten_multi_branch 时落到最强单分支展平(AG Claude)
-        if non_null_items.len() >= 2 && !flatten_multi_branch {
-            let target_key = if key == "oneOf" && !preserve_one_of {
-                "anyOf"
-            } else {
-                key
-            };
-            if target_key != key || has_null || has_filtered {
-                map.insert(target_key.into(), Value::Array(non_null_items));
-                if target_key != key {
-                    map.shift_remove(key);
-                }
+        // 多分支保留(oneOf 不改写为 anyOf)
+        if non_null_items.len() >= 2 {
+            if has_null || has_filtered {
+                map.insert(key.into(), Value::Array(non_null_items));
             }
             if nullable {
                 map.insert("nullable".into(), Value::Bool(true));
@@ -1414,7 +1123,7 @@ fn process_union_keywords(
             continue;
         }
 
-        // 单非空分支,或 flatten_multi_branch 下多分支:投影为最强分支
+        // 单非空分支:投影为该分支
         let parent_desc = map
             .get("description")
             .and_then(|d| d.as_str())
@@ -1422,24 +1131,15 @@ fn process_union_keywords(
             .to_string();
 
         let mut candidate_items = arr;
-        if has_filtered || non_null_items.len() >= 2 {
+        if has_filtered {
             candidate_items.clone_from(&non_null_items);
             if has_null {
                 candidate_items.push(json!({"type": "null"}));
             }
         }
-        let (_, all_types) = select_best(&candidate_items);
+        let all_types = union_branch_types(&candidate_items);
 
-        let selected_value = if non_null_items.len() >= 2 {
-            let (best_idx, _) = select_best(&non_null_items);
-            non_null_items
-                .get(best_idx)
-                .cloned()
-                .unwrap_or_else(|| non_null_items[0].clone())
-        } else {
-            non_null_items[0].clone()
-        };
-        let Value::Object(mut selected) = selected_value else {
+        let Value::Object(mut selected) = non_null_items[0].clone() else {
             continue;
         };
         if nullable {
@@ -1458,44 +1158,32 @@ fn process_union_keywords(
     }
 }
 
-/// 对齐 CPA selectBest:object=3, array=2, 具名非 null=1, 其余 0;同分取先
-fn select_best(items: &[Value]) -> (usize, Vec<String>) {
-    let mut best_score = -1i32;
-    let mut best_idx = 0usize;
+/// 收集 union 分支类型(对齐 CPA selectBest 的 types 收集;无类型分支不计入)
+fn union_branch_types(items: &[Value]) -> Vec<String> {
     let mut types = Vec::new();
-    for (i, item) in items.iter().enumerate() {
+    for item in items {
         let obj = item.as_object();
         let t = obj
             .and_then(|m| m.get("type"))
             .and_then(|t| t.as_str())
             .unwrap_or("");
-        let (score, t) = if t == "object" || obj.is_some_and(|m| m.contains_key("properties")) {
-            (3, if t.is_empty() { "object" } else { t })
+        let t = if t == "object" || obj.is_some_and(|m| m.contains_key("properties")) {
+            if t.is_empty() { "object" } else { t }
         } else if t == "array" || obj.is_some_and(|m| m.contains_key("items")) {
-            (2, if t.is_empty() { "array" } else { t })
-        } else if !t.is_empty() && t != "null" {
-            (1, t)
-        } else if t == "null" {
-            (0, "null")
+            if t.is_empty() { "array" } else { t }
         } else {
-            // 无类型分支不计入 types(对齐 CPA:空类型不再默认 "null")
-            (0, "")
+            t
         };
         if !t.is_empty() {
             types.push(t.to_string());
         }
-        if score > best_score {
-            best_score = score;
-            best_idx = i;
-        }
     }
-    (best_idx, types)
+    types
 }
 
 /// 对齐 CPA flattenTypeArrays:["string","null"] → "string"
-/// 多类型追加 "Accepts:" 提示;含 null 时 antigravity 置 nullable:true,
-/// gemini 路径则把该字段从父 required 移除并加 "(nullable)" 提示
-fn flatten_type_arrays(schema: &mut Value, preserve_native_nullable: bool) {
+/// 多类型追加 "Accepts:" 提示;含 null 时把该字段从父 required 移除并加 "(nullable)" 提示
+fn flatten_type_arrays(schema: &mut Value) {
     // 需要后置处理的 (对象节点, 字段名) 由闭包内直接改:required 移除需操作父节点,
     // walk 只给当前对象,所以先收集再二次处理
     let mut nullable_props: Vec<(Vec<String>, String)> = Vec::new();
@@ -1543,19 +1231,14 @@ fn flatten_type_arrays(schema: &mut Value, preserve_native_nullable: bool) {
         }
 
         if has_null {
-            if preserve_native_nullable {
-                map.insert("nullable".into(), Value::Bool(true));
+            // path 末尾是 type 所在对象;若该对象是 properties.<field> 的属性定义,
+            // 记录 (对象路径, 字段名) 以便从 required 移除
+            let n = path.len();
+            if n >= 2 && path[n - 2] == "properties" {
+                let field = path[n - 1].clone();
+                let object_path: Vec<String> = path[..n - 2].to_vec();
                 append_hint(map, "(nullable)");
-            } else {
-                // path 末尾是 type 所在对象;若该对象是 properties.<field> 的属性定义,
-                // 记录 (对象路径, 字段名) 以便从 required 移除
-                let n = path.len();
-                if n >= 2 && path[n - 2] == "properties" {
-                    let field = path[n - 1].clone();
-                    let object_path: Vec<String> = path[..n - 2].to_vec();
-                    append_hint(map, "(nullable)");
-                    nullable_props.push((object_path, field));
-                }
+                nullable_props.push((object_path, field));
             }
         }
     });
@@ -1587,11 +1270,11 @@ fn flatten_type_arrays(schema: &mut Value, preserve_native_nullable: bool) {
 
 /// 声明 items 的节点必须 type=array(对齐 CPA sanitizeArrayItems,ffe6ad3c / Issue #6011)。
 /// type 缺失推断 array;type 显式非 array 时剥 items。
-/// add_missing: 内联后仍缺 items 的 array 补 `{"type":"string"}`(对齐 CPA c558d320)。
+/// 内联后仍缺 items 的 array 补 `{"type":"string"}`(对齐 CPA c558d320)。
 /// 后序遍历:先处理子节点,父节点剥 items 时子树已处理完。
 /// 属性名本身叫 "items" 时跳过(is_property_definition);literal 值不下钻。
-fn sanitize_array_items(schema: &mut Value, add_missing: bool) {
-    fn visit(value: &mut Value, path: &mut Vec<String>, add_missing: bool) {
+fn sanitize_array_items(schema: &mut Value) {
+    fn visit(value: &mut Value, path: &mut Vec<String>) {
         let keys: Vec<String> = match value {
             Value::Object(map) => map.keys().cloned().collect(),
             Value::Array(arr) => (0..arr.len()).map(|i| i.to_string()).collect(),
@@ -1613,7 +1296,7 @@ fn sanitize_array_items(schema: &mut Value, add_missing: bool) {
                 && matches!(child, Value::Object(_) | Value::Array(_))
             {
                 path.push(key);
-                visit(child, path, add_missing);
+                visit(child, path);
                 path.pop();
             }
         }
@@ -1631,16 +1314,13 @@ fn sanitize_array_items(schema: &mut Value, add_missing: bool) {
             } else if !schema_type_string(map.get("type")).eq_ignore_ascii_case("array") {
                 map.shift_remove("items");
             }
-        } else if add_missing
-            && is_array_declared_type(map.get("type"))
-            && !map.contains_key("$ref")
-        {
+        } else if is_array_declared_type(map.get("type")) && !map.contains_key("$ref") {
             // 内联后仍缺 items 的 array 补占位;仍挂 $ref 的跳过以免盖掉定义
             map.insert("items".into(), json!({"type": "string"}));
         }
     }
 
-    visit(schema, &mut Vec::new(), add_missing);
+    visit(schema, &mut Vec::new());
 }
 
 /// 对齐 CPA sanitizeObjectProperties (e1e3a811 / Issue #6394):
@@ -1694,19 +1374,9 @@ fn sanitize_object_properties(schema: &mut Value) {
 // --- Phase 3: 清理 ---
 
 /// 对齐 CPA removeUnsupportedKeywords:删除不受支持的关键字与 x-* 扩展
-fn remove_unsupported_keywords(schema: &mut Value, opts: CleanOptions) {
-    let mut keywords: Vec<&str> = Vec::new();
-    // 保留模式下约束与 additionalProperties 原样保留(对齐 CPA b532db9c:
-    // preserveStandardConstraints 时 constraintKeywords 为空,additionalProperties 跳过删除)
-    if !opts.preserve_json_schema_constraints {
-        keywords.extend(UNSUPPORTED_CONSTRAINTS);
-        if opts.antigravity_semantics {
-            keywords.extend(["minimum", "maximum", "multipleOf"]);
-        }
-        // 元组约束 prefixItems 不被 Gemini/Antigravity 接受(对齐 CPA 65ba7863:非保留模式删除)
-        keywords.extend(["additionalProperties", "prefixItems"]);
-    }
-    keywords.extend([
+fn remove_unsupported_keywords(schema: &mut Value) {
+    // additionalProperties 与标准约束原样保留(对齐 CPA b532db9c preserveStandardConstraints)
+    const KEYWORDS: &[&str] = &[
         "$schema",
         "$defs",
         "definitions",
@@ -1720,7 +1390,7 @@ fn remove_unsupported_keywords(schema: &mut Value, opts: CleanOptions) {
         "$dynamicAnchor",
         "propertyNames",
         "patternProperties",
-        // 对齐 CPA 9126772d / Issue #6539: Gemini/Antigravity 拒识 dependent* 关键字
+        // 对齐 CPA 9126772d / Issue #6539: Gemini 拒识 dependent* 关键字
         "dependentRequired",
         "dependentSchemas",
         "dependencies",
@@ -1746,24 +1416,14 @@ fn remove_unsupported_keywords(schema: &mut Value, opts: CleanOptions) {
         // 对齐 CPA 154d5144 / Issue #6778: JSON Schema 访问注解(Firestore/MCP 常见)
         "readOnly",
         "writeOnly",
-    ]);
-    if opts.antigravity_semantics {
-        keywords.push("not");
-    }
+    ];
 
     let mut path = Vec::new();
     walk_objects(schema, &mut path, &mut |path, map| {
         if is_property_definition(path) {
             return;
         }
-        for key in &keywords {
-            // 响应 schema 保留 additionalProperties:false(对齐 CPA preserveAdditionalPropertiesFalse)
-            if opts.preserve_additional_properties_false
-                && *key == "additionalProperties"
-                && map.get(*key) == Some(&Value::Bool(false))
-            {
-                continue;
-            }
+        for key in KEYWORDS {
             map.shift_remove(*key);
         }
         // x-* 扩展字段
@@ -1868,102 +1528,11 @@ fn cleanup_required_fields(schema: &mut Value) {
 
 // --- Phase 4: 占位(Claude VALIDATED) ---
 
-/// 对齐 CPA addEmptySchemaPlaceholder:
-/// 无 properties 或空 properties 的对象 schema → 补必填 reason 属性;
-/// 有 properties 但无 required(且非顶层)→ 补必填 "_" 布尔属性
-fn add_empty_schema_placeholder(schema: &mut Value) {
-    fn apply(node: &mut Value, path: &mut Vec<String>, is_top_level: bool) {
-        let Value::Object(map) = node else {
-            return;
-        };
-        // 先递归子节点(自底向上近似 CPA sortByDepth);literal 内不下钻
-        // (对齐 CPA findPaths/WalkSchema / c558d320)
-        let keys: Vec<String> = map.keys().cloned().collect();
-        for key in keys {
-            if is_literal_value_keyword(&key) && !is_property_definition(path) {
-                continue;
-            }
-            if let Some(child) = map.get_mut(&key) {
-                match child {
-                    Value::Object(_) => {
-                        path.push(key.clone());
-                        apply(child, path, false);
-                        path.pop();
-                    }
-                    Value::Array(arr) => {
-                        path.push(key.clone());
-                        for (i, item) in arr.iter_mut().enumerate() {
-                            path.push(i.to_string());
-                            apply(item, path, false);
-                            path.pop();
-                        }
-                        path.pop();
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // 大小写不敏感(对齐 CPA be39c4d5:大写 OBJECT 同样补占位)
-        let is_object = map
-            .get("type")
-            .and_then(|t| t.as_str())
-            .is_some_and(|t| t.eq_ignore_ascii_case("object"));
-        if !is_object {
-            return;
-        }
-        // 对齐 CPA addEmptySchemaPlaceholder:父节点已是 anyOf/oneOf 多分支 union 时
-        // 不注入 reason/_ 占位(分支自身仍可递归补占位)
-        if map.get("anyOf").is_some_and(|v| v.is_array())
-            || map.get("oneOf").is_some_and(|v| v.is_array())
-        {
-            return;
-        }
-        let props = map.get("properties");
-        // 对齐 CPA gjson Exists():仅字段缺失才算缺失;显式 null/非对象
-        // 在 gjson 里 Exists()=true,CPA 同样不加占位,原样放行
-        let props_missing = props.is_none();
-        let props_empty = props
-            .and_then(|p| p.as_object())
-            .is_some_and(|p| p.is_empty());
-        let has_required = map
-            .get("required")
-            .and_then(|r| r.as_array())
-            .is_some_and(|r| !r.is_empty());
-
-        if props_missing || props_empty {
-            map.insert(
-                "properties".into(),
-                json!({
-                    "reason": {
-                        "type": "string",
-                        "description": PLACEHOLDER_REASON_DESCRIPTION
-                    }
-                }),
-            );
-            map.insert("required".into(), json!(["reason"]));
-            return;
-        }
-
-        // 对齐 CPA propsVal.IsObject():properties 非对象(含 null)不加 `_`
-        if !has_required && !is_top_level {
-            let Some(props_map) = map.get_mut("properties").and_then(|p| p.as_object_mut()) else {
-                return;
-            };
-            props_map
-                .entry("_".to_string())
-                .or_insert_with(|| json!({"type": "boolean"}));
-            map.insert("required".into(), json!(["_"]));
-        }
-    }
-    apply(schema, &mut Vec::new(), true);
-}
-
 /// 归一化畸形 schema 节点(对齐 CPA normalizeMalformedSchemaObjects):
 /// 1. 包裹缺 type/properties 的 bare property maps
 /// 2. 剥离 property 的 boolean required,提升到父级 required 数组
 /// 3. 工具 array 缺 items 时补 string items(对齐 CPA addMissingArrayItems)
-fn normalize_malformed_schema_objects(schema: Value, add_missing_array_items: bool) -> Value {
+fn normalize_malformed_schema_objects(schema: Value) -> Value {
     // 根节点布尔 true → 空对象 schema(对齐 CPA c93978c4;false 原样返回)
     if schema == Value::Bool(true) {
         return json!({});
@@ -1980,7 +1549,7 @@ fn normalize_malformed_schema_objects(schema: Value, add_missing_array_items: bo
     // 单键 {"schema": ...} 时解套、修复、再套回
     if root_map.len() == 1 {
         if let Some(Value::Object(inner)) = root_map.get("schema").cloned() {
-            let (repaired, modified) = repair_schema_node(inner, add_missing_array_items);
+            let (repaired, modified) = repair_schema_node(inner);
             if modified {
                 let mut wrapped = Map::new();
                 wrapped.insert("schema".to_string(), Value::Object(repaired));
@@ -1994,7 +1563,7 @@ fn normalize_malformed_schema_objects(schema: Value, add_missing_array_items: bo
         }
     }
 
-    let (repaired, _modified) = repair_schema_node(root_map, add_missing_array_items);
+    let (repaired, _modified) = repair_schema_node(root_map);
     Value::Object(repaired)
 }
 
@@ -2017,10 +1586,7 @@ fn is_api_request_document(m: &Map<String, Value>) -> bool {
 }
 
 /// 递归修复 schema 节点
-fn repair_schema_node(
-    node: Map<String, Value>,
-    add_missing_array_items: bool,
-) -> (Map<String, Value>, bool) {
+fn repair_schema_node(node: Map<String, Value>) -> (Map<String, Value>, bool) {
     let mut clone = node;
     let mut modified = false;
     let mut skip_step2 = false; // Step 1 处理了 bare properties 后跳过 Step 2
@@ -2046,8 +1612,7 @@ fn repair_schema_node(
         }
 
         if !bare_props.is_empty() {
-            let (repaired_props, promoted_reqs, _) =
-                repair_property_map(bare_props, add_missing_array_items);
+            let (repaired_props, promoted_reqs, _) = repair_property_map(bare_props);
             // 合并到 properties
             let mut props = match clone.remove("properties") {
                 Some(Value::Object(existing)) => existing,
@@ -2082,8 +1647,7 @@ fn repair_schema_node(
             clone.insert("type".to_string(), Value::String("object".to_string()));
             modified = true;
         }
-        let (repaired, promoted, props_mod) =
-            repair_property_map(props_val, add_missing_array_items);
+        let (repaired, promoted, props_mod) = repair_property_map(props_val);
         clone.insert("properties".to_string(), Value::Object(repaired));
         if props_mod {
             modified = true;
@@ -2099,11 +1663,11 @@ fn repair_schema_node(
         }
     }
 
-    // Gemini/Antigravity 拒无 items 的工具 array schema,也拒 items 配非 array type
+    // Gemini 拒无 items 的工具 array schema,也拒 items 配非 array type
     // (对齐 CPA b5cde4ba + ffe6ad3c)。显式非 array type 的 items 留给 sanitize_array_items 剥离。
     // 仍挂未解析 $ref 的节点不加占位 items / 不合成 type,否则内联时会变成兄弟键盖掉定义(CPA c558d320)。
     // 对齐 CPA clone["$ref"] == nil:键缺失或值为 JSON null 都视为无 $ref
-    if add_missing_array_items && clone.get("$ref").is_none_or(Value::is_null) {
+    if clone.get("$ref").is_none_or(Value::is_null) {
         if is_array_declared_type(clone.get("type")) && !clone.contains_key("items") {
             clone.insert("items".to_string(), json!({"type": "string"}));
             modified = true;
@@ -2121,13 +1685,13 @@ fn repair_schema_node(
         modified = true;
     }
     if let Some(Value::Object(items)) = clone.remove("items") {
-        let (repaired, items_mod) = repair_schema_node(items, add_missing_array_items);
+        let (repaired, items_mod) = repair_schema_node(items);
         clone.insert("items".to_string(), Value::Object(repaired));
         if items_mod {
             modified = true;
         }
     } else if let Some(Value::Array(items_list)) = clone.remove("items") {
-        let (repaired, list_mod) = repair_schema_list(items_list, add_missing_array_items);
+        let (repaired, list_mod) = repair_schema_list(items_list);
         clone.insert("items".to_string(), Value::Array(repaired));
         if list_mod {
             modified = true;
@@ -2135,7 +1699,7 @@ fn repair_schema_node(
     }
 
     if let Some(Value::Object(add_props)) = clone.get("additionalProperties").cloned() {
-        let (repaired, add_mod) = repair_schema_node(add_props, add_missing_array_items);
+        let (repaired, add_mod) = repair_schema_node(add_props);
         clone.insert("additionalProperties".to_string(), Value::Object(repaired));
         if add_mod {
             modified = true;
@@ -2143,7 +1707,7 @@ fn repair_schema_node(
     }
 
     if let Some(Value::Object(pat_props)) = clone.remove("patternProperties") {
-        let (repaired, _, pat_mod) = repair_property_map(pat_props, add_missing_array_items);
+        let (repaired, _, pat_mod) = repair_property_map(pat_props);
         clone.insert("patternProperties".to_string(), Value::Object(repaired));
         if pat_mod {
             modified = true;
@@ -2169,7 +1733,7 @@ fn repair_schema_node(
             continue;
         }
         if let Some(Value::Object(sub_val)) = clone.remove(*key) {
-            let (repaired, sub_mod) = repair_schema_node(sub_val, add_missing_array_items);
+            let (repaired, sub_mod) = repair_schema_node(sub_val);
             clone.insert(key.to_string(), Value::Object(repaired));
             if sub_mod {
                 modified = true;
@@ -2179,7 +1743,7 @@ fn repair_schema_node(
 
     for key in &["anyOf", "oneOf", "allOf", "prefixItems"] {
         if let Some(Value::Array(list_val)) = clone.remove(*key) {
-            let (repaired, list_mod) = repair_schema_list(list_val, add_missing_array_items);
+            let (repaired, list_mod) = repair_schema_list(list_val);
             clone.insert(key.to_string(), Value::Array(repaired));
             if list_mod {
                 modified = true;
@@ -2194,8 +1758,7 @@ fn repair_schema_node(
             let mut defs_modified = false;
             for (dk, dv) in defs_val {
                 if let Value::Object(def_map) = dv {
-                    let (repaired_def, def_mod) =
-                        repair_schema_node(def_map, add_missing_array_items);
+                    let (repaired_def, def_mod) = repair_schema_node(def_map);
                     repaired_defs.insert(dk, Value::Object(repaired_def));
                     if def_mod {
                         defs_modified = true;
@@ -2221,10 +1784,7 @@ fn repair_schema_node(
 }
 
 /// 修复 property map,提升 boolean required
-fn repair_property_map(
-    props: Map<String, Value>,
-    add_missing_array_items: bool,
-) -> (Map<String, Value>, Vec<String>, bool) {
+fn repair_property_map(props: Map<String, Value>) -> (Map<String, Value>, Vec<String>, bool) {
     let mut out = Map::new();
     let mut promoted_reqs = Vec::new();
     let mut modified = false;
@@ -2250,7 +1810,7 @@ fn repair_property_map(
         }
 
         // 再递归修复子节点(处理嵌套 bare properties)
-        let (repaired_child, child_mod) = repair_schema_node(child_map, add_missing_array_items);
+        let (repaired_child, child_mod) = repair_schema_node(child_map);
         if child_mod {
             modified = true;
         }
@@ -2262,12 +1822,12 @@ fn repair_property_map(
     (out, promoted_reqs, modified)
 }
 
-fn repair_schema_list(list: Vec<Value>, add_missing_array_items: bool) -> (Vec<Value>, bool) {
+fn repair_schema_list(list: Vec<Value>) -> (Vec<Value>, bool) {
     let mut repaired = Vec::new();
     let mut list_modified = false;
     for item in list {
         if let Value::Object(item_map) = item {
-            let (repaired_item, item_mod) = repair_schema_node(item_map, add_missing_array_items);
+            let (repaired_item, item_mod) = repair_schema_node(item_map);
             repaired.push(Value::Object(repaired_item));
             if item_mod {
                 list_modified = true;
@@ -2384,47 +1944,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// 对齐 CPA CleanJSONSchemaForAntigravityResponse:保留结构化输出契约
-    #[test]
-    fn test_antigravity_response_schema_keeps_output_contract() {
-        let schema = json!({
-            "$schema": "http://json-schema.org/draft-07/schema#",
-            "type": "object",
-            "title": "Answer",
-            "properties": {
-                "city": {"type": "string", "enum": ["Tokyo", "Paris"]},
-                "ok": {"type": "boolean", "enum": [true]},
-                "tags": {"type": "array"},
-                "meta": {"type": "object", "additionalProperties": {"type": "string"}},
-                "ref": {"$ref": "#/$defs/R"}
-            },
-            "required": ["city"],
-            "additionalProperties": false,
-            "$defs": {"R": {"type": "object", "properties": {"n": {"type": "integer"}}}}
-        });
-        let out = clean_json_schema_for_antigravity_response(&schema);
-        assert!(out.get("$schema").is_none());
-        assert!(out.get("$defs").is_none());
-        assert_eq!(out["title"], "Answer");
-        assert_eq!(out["additionalProperties"], json!(false));
-        assert_eq!(out["properties"]["city"]["enum"], json!(["Tokyo", "Paris"]));
-        assert!(out["properties"]["ok"].get("enum").is_none());
-        // 工具专用改写不做:不补 array items、不补占位
-        assert!(out["properties"]["tags"].get("items").is_none());
-        assert!(out["properties"].get("_").is_none());
-        // 非 false 的 additionalProperties 仍删除
-        assert!(
-            out["properties"]["meta"]
-                .get("additionalProperties")
-                .is_none()
-        );
-        assert_eq!(
-            out["properties"]["ref"]["properties"]["n"]["type"],
-            "integer"
-        );
-        assert_eq!(out["required"], json!(["city"]));
-    }
-
     #[test]
     fn test_gemini_enum_values_to_strings_and_type_forced() {
         let schema = json!({"type": "integer", "enum": [1, 2, 3]});
@@ -2493,29 +2012,25 @@ mod tests {
             },
             "required": ["kind"]
         });
-        for out in [
-            clean_json_schema_for_gemini(&schema),
-            clean_json_schema_for_antigravity(&schema),
-        ] {
-            // 根节点标识关键字剥离
-            assert!(out.get("id").is_none(), "root id kept: {out}");
-            assert!(out.get("$anchor").is_none(), "root $anchor kept: {out}");
-            assert!(
-                out.get("$vocabulary").is_none(),
-                "root $vocabulary kept: {out}"
-            );
-            // 属性 schema 内的标识关键字剥离
-            assert!(out["properties"]["kind"].get("id").is_none());
-            assert!(out["properties"]["kind"].get("$anchor").is_none());
-            assert!(out["properties"]["kind"].get("$dynamicAnchor").is_none());
-            assert!(out["properties"]["kind"].get("$dynamicRef").is_none());
-            // 属性名 "id" 本身保留
-            assert!(
-                out["properties"].get("id").is_some(),
-                "property id dropped: {out}"
-            );
-            assert_eq!(out["properties"]["id"]["type"], "string");
-        }
+        let out = clean_json_schema_for_gemini(&schema);
+        // 根节点标识关键字剥离
+        assert!(out.get("id").is_none(), "root id kept: {out}");
+        assert!(out.get("$anchor").is_none(), "root $anchor kept: {out}");
+        assert!(
+            out.get("$vocabulary").is_none(),
+            "root $vocabulary kept: {out}"
+        );
+        // 属性 schema 内的标识关键字剥离
+        assert!(out["properties"]["kind"].get("id").is_none());
+        assert!(out["properties"]["kind"].get("$anchor").is_none());
+        assert!(out["properties"]["kind"].get("$dynamicAnchor").is_none());
+        assert!(out["properties"]["kind"].get("$dynamicRef").is_none());
+        // 属性名 "id" 本身保留
+        assert!(
+            out["properties"].get("id").is_some(),
+            "property id dropped: {out}"
+        );
+        assert_eq!(out["properties"]["id"]["type"], "string");
     }
 
     #[test]
@@ -2537,20 +2052,6 @@ mod tests {
     }
 
     #[test]
-    fn test_antigravity_string_const_keeps_string_type() {
-        let schema = json!({"const": "read"});
-        let out = clean_json_schema_for_antigravity(&schema);
-        assert_eq!(out["type"], "string");
-        assert!(out.get("enum").is_none());
-        assert!(
-            out["description"]
-                .as_str()
-                .unwrap()
-                .contains("Allowed: read")
-        );
-    }
-
-    #[test]
     fn test_gemini_string_const_intersects_existing_enum() {
         let schema = json!({"const": "read", "enum": ["read", "write"]});
         let out = clean_json_schema_for_gemini(&schema);
@@ -2568,109 +2069,6 @@ mod tests {
         assert!(out["properties"].get("enum").is_none());
         assert_eq!(out["properties"]["const"]["enum"], json!(["browser"]));
         assert_eq!(out["properties"]["const"]["type"], "string");
-    }
-
-    #[test]
-    fn test_antigravity_inlines_local_ref() {
-        let schema = json!({
-            "type": "object",
-            "properties": {"node": {"$ref": "#/$defs/Node"}},
-            "$defs": {"Node": {"type": "object", "properties": {"v": {"type": "string"}}}}
-        });
-        let out = clean_json_schema_for_antigravity(&schema);
-        assert_eq!(out["properties"]["node"]["type"], "object");
-        assert_eq!(
-            out["properties"]["node"]["properties"]["v"]["type"],
-            "string"
-        );
-        assert!(out.get("$defs").is_none());
-    }
-
-    #[test]
-    fn test_antigravity_adds_placeholder_for_empty_object() {
-        let schema = json!({"type": "object", "properties": {}});
-        let out = clean_json_schema_for_antigravity(&schema);
-        assert_eq!(out["required"], json!(["reason"]));
-        assert_eq!(out["properties"]["reason"]["type"], "string");
-    }
-
-    #[test]
-    fn test_antigravity_tool_skips_placeholder_when_disabled() {
-        // 对齐 CPA requirePlaceholder=false(非 claude / 非 gemini-3-pro 族)
-        let schema = json!({"type": "object", "properties": {}, "title": "T"});
-        let out = clean_json_schema_for_antigravity_tool(&schema, false);
-        assert!(out.get("required").is_none(), "{out}");
-        assert!(
-            out.get("properties")
-                .and_then(|p| p.get("reason"))
-                .is_none()
-        );
-        assert!(out.get("title").is_none(), "{out}");
-        let nested = clean_nested_schema_for_antigravity_tool(
-            &json!({"type": "object", "properties": {"flag": {"type": "string"}}}),
-            false,
-        );
-        assert!(nested.get("required").is_none(), "{nested}");
-        assert!(nested["properties"].get("_").is_none());
-    }
-
-    #[test]
-    fn test_antigravity_drops_enums_with_hint() {
-        let schema = json!({"type": "string", "enum": ["a", "b"]});
-        let out = clean_json_schema_for_antigravity(&schema);
-        assert!(out.get("enum").is_none());
-        assert!(
-            out["description"]
-                .as_str()
-                .unwrap()
-                .contains("Allowed: a, b")
-        );
-        // antigravity 不强制 type=string 重写(类型本就 string)
-        assert_eq!(out["type"], "string");
-    }
-
-    #[test]
-    fn test_antigravity_passes_null_properties_through() {
-        // 对齐 CPA gjson Exists():显式 null 视为存在,不加占位,原样放行
-        let schema = json!({"type": "object", "properties": null});
-        let phase0 = normalize_malformed_schema_objects(schema.clone(), true);
-        eprintln!(
-            "phase0 = {}",
-            serde_json::to_string_pretty(&phase0).unwrap()
-        );
-        let out = clean_json_schema_for_antigravity(&schema);
-        eprintln!("out = {}", serde_json::to_string_pretty(&out).unwrap());
-        assert!(out["properties"].is_null());
-        assert!(out.get("required").is_none());
-    }
-
-    #[test]
-    fn test_antigravity_placeholder_removed_by_gemini_cleaner() {
-        // 带占位 reason 的 schema 走 gemini 清洗应被剥掉
-        let schema = json!({
-            "type": "object",
-            "properties": {"reason": {"type": "string", "description": PLACEHOLDER_REASON_DESCRIPTION}},
-            "required": ["reason"]
-        });
-        let out = clean_json_schema_for_gemini(&schema);
-        assert!(out["properties"].get("reason").is_none());
-        assert!(out.get("required").is_none());
-    }
-
-    #[test]
-    fn test_antigravity_nested_tool_schema_adds_underscore() {
-        // 顶层清洗跳过 `_`;套一层后工具 schema 根补占位(对齐 cleanNestedSchema)
-        let schema = json!({
-            "type": "object",
-            "properties": {"flag": {"type": "string"}}
-        });
-        let top = clean_json_schema_for_antigravity(&schema);
-        assert!(top.get("required").is_none());
-        assert!(top["properties"].get("_").is_none());
-        let nested = clean_nested_schema_for_antigravity(&schema);
-        assert_eq!(nested["required"], json!(["_"]));
-        assert_eq!(nested["properties"]["_"]["type"], "boolean");
-        assert_eq!(nested["properties"]["flag"]["type"], "string");
     }
 
     #[test]
@@ -2798,7 +2196,7 @@ mod tests {
             },
             "additionalProperties": false
         });
-        let out = clean_json_schema_for_antigravity(&input);
+        let out = clean_json_schema_for_gemini(&input);
         assert_eq!(out["type"], "object");
         assert!(out["properties"]["left"].is_object());
         assert!(out["properties"]["right"].is_object());
@@ -2813,7 +2211,6 @@ mod tests {
 
     #[test]
     fn test_contains_keyword_stripped_with_hint() {
-        // 对齐 CPA issue 5219 #3:contains 剥离并搬入 description 提示
         let input = json!({
             "type": "object",
             "properties": {
@@ -2826,12 +2223,6 @@ mod tests {
             "required": ["tags"],
             "additionalProperties": false
         });
-        // Antigravity 语义不变:contains 剥离搬提示
-        let out = clean_json_schema_for_antigravity(&input);
-        let tags = &out["properties"]["tags"];
-        assert!(tags.get("contains").is_none());
-        let desc = tags["description"].as_str().unwrap_or("");
-        assert!(desc.contains("contains"), "desc: {desc}");
         // Gemini 直连保留标准约束(对齐 CPA b532db9c)
         let out = clean_json_schema_for_gemini(&input);
         let tags = &out["properties"]["tags"];
@@ -2916,133 +2307,11 @@ mod tests {
             },
             "required": ["item"]
         });
-        let ag = clean_json_schema_for_antigravity(&input);
-        let branches = ag["properties"]["item"]["anyOf"].as_array().unwrap();
-        assert_eq!(branches.len(), 3);
-        assert!(branches[2]["properties"].get("audio").is_some());
-
         let gem = clean_json_schema_for_gemini(&input);
         assert_eq!(
             gem["properties"]["item"]["anyOf"].as_array().unwrap().len(),
             3
         );
-    }
-
-    #[test]
-    fn test_antigravity_claude_flattens_multibranch_anyof() {
-        // 对齐 CPA 5efe9758:AG Claude 工具清洗展平多分支 → 最强 object 分支
-        let input = json!({
-            "type": "object",
-            "properties": {
-                "item": {
-                    "anyOf": [
-                        {"type": "string"},
-                        {
-                            "type": "object",
-                            "properties": {"image": {"type": "string"}},
-                            "required": ["image"]
-                        },
-                        {
-                            "type": "object",
-                            "properties": {"audio": {"type": "string"}},
-                            "required": ["audio"]
-                        }
-                    ]
-                }
-            },
-            "required": ["item"]
-        });
-        let claude = clean_json_schema_for_antigravity_claude_tool(&input);
-        let item = &claude["properties"]["item"];
-        assert!(item.get("anyOf").is_none(), "{item}");
-        assert!(item.get("oneOf").is_none(), "{item}");
-        assert_eq!(item["type"], "object");
-        assert!(
-            item["properties"].get("image").is_some() || item["properties"].get("audio").is_some(),
-            "{item}"
-        );
-        let desc = item
-            .get("description")
-            .and_then(|d| d.as_str())
-            .unwrap_or("");
-        assert!(desc.contains("Accepts:"), "{desc}");
-        let again = clean_json_schema_for_antigravity_claude_tool(&claude);
-        assert!(again["properties"]["item"].get("anyOf").is_none());
-    }
-
-    #[test]
-    fn test_antigravity_claude_flattens_oneof_and_inherits_nullable() {
-        // 对齐 CPA 5efe9758:oneOf 多分支展平;已有 nullable 继承
-        let input = json!({
-            "type": "object",
-            "properties": {
-                "value": {
-                    "oneOf": [
-                        {"type": "string"},
-                        {"type": "integer"}
-                    ],
-                    "nullable": true
-                }
-            }
-        });
-        let out = clean_json_schema_for_antigravity_claude_tool(&input);
-        let value = &out["properties"]["value"];
-        assert!(
-            value.get("oneOf").is_none() && value.get("anyOf").is_none(),
-            "{value}"
-        );
-        assert_eq!(value["type"], "string");
-        assert_eq!(value["nullable"], true);
-        let desc = value
-            .get("description")
-            .and_then(|d| d.as_str())
-            .unwrap_or("");
-        assert!(desc.contains("Accepts:"), "{desc}");
-
-        let ag = clean_json_schema_for_antigravity(&input);
-        assert_eq!(
-            ag["properties"]["value"]["anyOf"].as_array().unwrap().len(),
-            2
-        );
-    }
-
-    #[test]
-    fn test_oneof_normalized_to_anyof_on_antigravity_preserved_on_gemini() {
-        // AG/native:!preserve → oneOf→anyOf; Gemini JSON Schema:保留 oneOf
-        let input = json!({
-            "type": "object",
-            "properties": {
-                "item": {
-                    "oneOf": [
-                        {"type": "string"},
-                        {
-                            "type": "object",
-                            "properties": {"image": {"type": "string"}},
-                            "required": ["image"]
-                        },
-                        {
-                            "type": "object",
-                            "properties": {"audio": {"type": "string"}},
-                            "required": ["audio"]
-                        }
-                    ]
-                }
-            },
-            "required": ["item"]
-        });
-        let ag = clean_json_schema_for_antigravity(&input);
-        assert!(ag["properties"]["item"].get("oneOf").is_none());
-        assert_eq!(
-            ag["properties"]["item"]["anyOf"].as_array().unwrap().len(),
-            3
-        );
-
-        let gem = clean_json_schema_for_gemini(&input);
-        assert_eq!(
-            gem["properties"]["item"]["oneOf"].as_array().unwrap().len(),
-            3
-        );
-        assert!(gem["properties"]["item"].get("anyOf").is_none());
     }
 
     #[test]
@@ -3068,12 +2337,6 @@ mod tests {
                 }
             }
         });
-        let ag = clean_json_schema_for_antigravity(&input);
-        let item = &ag["properties"]["item"];
-        assert_eq!(item["anyOf"].as_array().unwrap().len(), 3);
-        assert_eq!(item["nullable"], true);
-        assert!(item["description"].as_str().unwrap().contains("(nullable)"));
-
         let gem = clean_json_schema_for_gemini(&input);
         let item = &gem["properties"]["item"];
         assert_eq!(item["anyOf"].as_array().unwrap().len(), 3);
@@ -3082,41 +2345,18 @@ mod tests {
     }
 
     #[test]
-    fn test_sibling_oneof_hinted_away_on_antigravity() {
-        let input = json!({
-            "type": "object",
-            "properties": {
-                "value": {
-                    "anyOf": [{"type": "string"}, {"type": "integer"}],
-                    "oneOf": [{"type": "string"}, {"type": "boolean"}]
-                }
-            }
-        });
-        let ag = clean_json_schema_for_antigravity(&input);
-        let value = &ag["properties"]["value"];
-        assert!(value.get("oneOf").is_none());
-        assert_eq!(value["anyOf"].as_array().unwrap().len(), 2);
-        assert!(value["description"].as_str().unwrap().contains("oneOf:"));
-
-        let gem = clean_json_schema_for_gemini(&input);
-        let value = &gem["properties"]["value"];
-        assert_eq!(value["anyOf"].as_array().unwrap().len(), 2);
-        assert_eq!(value["oneOf"].as_array().unwrap().len(), 2);
-    }
-
-    #[test]
     fn test_false_union_branch_stripped() {
         let single =
             json!({"type":"object","properties":{"value":{"anyOf":[false,{"type":"string"}]}}});
-        let out = clean_json_schema_for_antigravity(&single);
+        let out = clean_json_schema_for_gemini(&single);
         assert!(out["properties"]["value"].get("anyOf").is_none());
         assert_eq!(out["properties"]["value"]["type"], "string");
 
         let multi = json!({"type":"object","properties":{"value":{"oneOf":[false,{"type":"string"},{"type":"integer"}]}}});
-        let out = clean_json_schema_for_antigravity(&multi);
-        assert!(out["properties"]["value"].get("oneOf").is_none());
+        let out = clean_json_schema_for_gemini(&multi);
+        assert!(out["properties"]["value"].get("anyOf").is_none());
         assert_eq!(
-            out["properties"]["value"]["anyOf"]
+            out["properties"]["value"]["oneOf"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -3130,12 +2370,12 @@ mod tests {
             json!({"type":"object","properties":{"item":{"anyOf":[{"type":"null"},{"anyOf":[{"type":"string"},{"type":"integer"}]}]}}}),
             json!({"type":"object","properties":{"item":{"anyOf":[{"anyOf":[{"type":"string"},{"type":"integer"}]},{"type":"null"}]}}}),
         ] {
-            let once = clean_json_schema_for_antigravity(&nested);
+            let once = clean_json_schema_for_gemini(&nested);
             let item = &once["properties"]["item"];
             assert_eq!(item["anyOf"].as_array().unwrap().len(), 2);
-            assert_eq!(item["nullable"], true);
+            assert!(item.get("nullable").is_none());
             assert!(item["description"].as_str().unwrap().contains("(nullable)"));
-            let twice = clean_json_schema_for_antigravity(&once);
+            let twice = clean_json_schema_for_gemini(&once);
             assert_eq!(once, twice);
         }
     }
@@ -3158,13 +2398,9 @@ mod tests {
                 }
             ]
         });
-        for out in [
-            clean_json_schema_for_antigravity(&input),
-            clean_json_schema_for_gemini(&input),
-        ] {
-            assert_eq!(out["anyOf"].as_array().unwrap().len(), 2);
-            assert!(out["anyOf"][1]["properties"].get("audio").is_some());
-        }
+        let out = clean_json_schema_for_gemini(&input);
+        assert_eq!(out["anyOf"].as_array().unwrap().len(), 2);
+        assert!(out["anyOf"][1]["properties"].get("audio").is_some());
     }
 
     #[test]
@@ -3181,23 +2417,19 @@ mod tests {
             "$defs": {"free": true, "shaped": {"type": "number"}},
             "dependencies": {"dep": true}
         });
-        for out in [
-            clean_json_schema_for_gemini(&input),
-            clean_json_schema_for_antigravity(&input),
-        ] {
-            assert_eq!(out["properties"]["open"], json!({}));
-            assert_eq!(out["properties"]["closed"]["type"], "string");
-            assert_eq!(out["properties"]["list"]["items"], json!({}));
-            // 对齐 CPA a0fd8448:true→{} 后与 string 构成多分支,anyOf 保留
-            let branchy = &out["properties"]["branchy"];
-            let branches = branchy["anyOf"].as_array().expect("anyOf preserved");
-            assert_eq!(branches.len(), 2);
-            assert_eq!(branches[0], json!({}));
-            assert_eq!(branches[1]["type"], "string");
-            // $defs / dependencies 归一化发生在剥离前,最终输出均剥离
-            assert!(out.get("$defs").is_none());
-            assert!(out.get("dependencies").is_none());
-        }
+        let out = clean_json_schema_for_gemini(&input);
+        assert_eq!(out["properties"]["open"], json!({}));
+        assert_eq!(out["properties"]["closed"]["type"], "string");
+        assert_eq!(out["properties"]["list"]["items"], json!({}));
+        // 对齐 CPA a0fd8448:true→{} 后与 string 构成多分支,anyOf 保留
+        let branchy = &out["properties"]["branchy"];
+        let branches = branchy["anyOf"].as_array().expect("anyOf preserved");
+        assert_eq!(branches.len(), 2);
+        assert_eq!(branches[0], json!({}));
+        assert_eq!(branches[1]["type"], "string");
+        // $defs / dependencies 归一化发生在剥离前,最终输出均剥离
+        assert!(out.get("$defs").is_none());
+        assert!(out.get("dependencies").is_none());
     }
 
     #[test]
@@ -3227,16 +2459,12 @@ mod tests {
                 }
             }
         });
-        for out in [
-            clean_json_schema_for_gemini(&input),
-            clean_json_schema_for_antigravity(&input),
-        ] {
-            let p = &out["properties"]["p"];
-            assert!(p.get("additionalItems").is_none());
-            assert!(p.get("unevaluatedProperties").is_none());
-            assert!(p.get("unevaluatedItems").is_none());
-            assert!(p.get("contentSchema").is_none());
-        }
+        let out = clean_json_schema_for_gemini(&input);
+        let p = &out["properties"]["p"];
+        assert!(p.get("additionalItems").is_none());
+        assert!(p.get("unevaluatedProperties").is_none());
+        assert!(p.get("unevaluatedItems").is_none());
+        assert!(p.get("contentSchema").is_none());
     }
 
     #[test]
@@ -3300,36 +2528,32 @@ mod tests {
             }
         });
 
-        for out in [
-            clean_json_schema_for_gemini(&input),
-            clean_json_schema_for_antigravity(&input),
-        ] {
-            for kw in ["dependentRequired", "dependentSchemas", "dependencies"] {
-                assert!(out.get(kw).is_none(), "root {kw} was not removed: {out}");
-                assert!(
-                    out["properties"]["options"].get(kw).is_none(),
-                    "nested properties.options.{kw} was not removed: {out}"
-                );
-            }
+        let out = clean_json_schema_for_gemini(&input);
+        for kw in ["dependentRequired", "dependentSchemas", "dependencies"] {
+            assert!(out.get(kw).is_none(), "root {kw} was not removed: {out}");
             assert!(
-                out["properties"]["dependentSchemas"]
-                    .get("dependentRequired")
-                    .is_none(),
-                "properties.dependentSchemas.dependentRequired was not removed: {out}"
+                out["properties"]["options"].get(kw).is_none(),
+                "nested properties.options.{kw} was not removed: {out}"
             );
-            for prop in ["dependentRequired", "dependentSchemas", "dependencies"] {
-                assert!(
-                    out["properties"].get(prop).is_some(),
-                    "legitimate property {prop} was removed: {out}"
-                );
-            }
+        }
+        assert!(
+            out["properties"]["dependentSchemas"]
+                .get("dependentRequired")
+                .is_none(),
+            "properties.dependentSchemas.dependentRequired was not removed: {out}"
+        );
+        for prop in ["dependentRequired", "dependentSchemas", "dependencies"] {
+            assert!(
+                out["properties"].get(prop).is_some(),
+                "legitimate property {prop} was removed: {out}"
+            );
         }
     }
 
     #[test]
     fn test_tool_arrays_missing_items_get_string_schema() {
         // 对齐 CPA b5cde4ba / TestCleanJSONSchema_ToolArraysMissingItems:
-        // Gemini 与 Antigravity 工具 schema 缺 items 的 array 补 string items。
+        // Gemini 工具 schema 缺 items 的 array 补 string items。
         let input = json!({
             "type": "object",
             "properties": {
@@ -3338,20 +2562,12 @@ mod tests {
                 "existing": {"type": "array", "items": {"type": "number"}}
             }
         });
-        for out in [
-            clean_json_schema_for_antigravity(&input),
-            clean_json_schema_for_gemini(&input),
-        ] {
-            assert_eq!(out["properties"]["params"]["items"]["type"], "string");
-            assert_eq!(out["properties"]["values"]["items"]["type"], "string");
-            assert_eq!(out["properties"]["existing"]["items"]["type"], "number");
-        }
-        for out in [
-            clean_json_schema_for_antigravity(&json!({"type": "array"})),
-            clean_json_schema_for_gemini(&json!({"type": "array"})),
-        ] {
-            assert_eq!(out["items"]["type"], "string");
-        }
+        let out = clean_json_schema_for_gemini(&input);
+        assert_eq!(out["properties"]["params"]["items"]["type"], "string");
+        assert_eq!(out["properties"]["values"]["items"]["type"], "string");
+        assert_eq!(out["properties"]["existing"]["items"]["type"], "number");
+        let out = clean_json_schema_for_gemini(&json!({"type": "array"}));
+        assert_eq!(out["items"]["type"], "string");
     }
 
     #[test]
@@ -3408,53 +2624,48 @@ mod tests {
         });
         let root_missing = json!({"items": {"type": "string"}});
 
-        for clean in [
-            clean_json_schema_for_gemini,
-            clean_json_schema_for_antigravity,
+        let out = clean_json_schema_for_gemini(&missing_type);
+        let target =
+            &out["properties"]["revision_reasons"]["items"]["properties"]["evidence_reference"];
+        assert_eq!(target["type"], "array");
+        assert_eq!(target["items"]["type"], "string");
+
+        let out = clean_json_schema_for_gemini(&union_type);
+        assert_eq!(
+            out["properties"]["revision_reasons"]["items"]["properties"]["evidence_reference"]["type"],
+            "array"
+        );
+
+        let out = clean_json_schema_for_gemini(&non_array);
+        assert!(out["properties"]["label"].get("items").is_none());
+        assert_eq!(out["properties"]["label"]["type"], "string");
+        assert!(out["properties"]["config"].get("items").is_none());
+
+        let out = clean_json_schema_for_gemini(&named_items);
+        assert_eq!(out["properties"]["items"]["type"], "string");
+        assert!(out["properties"]["items"].get("items").is_none());
+
+        let out = clean_json_schema_for_gemini(&root_missing);
+        assert_eq!(out["type"], "array");
+        assert_eq!(out["items"]["type"], "string");
+
+        let again = clean_json_schema_for_gemini(&out);
+        assert_eq!(again, out);
+
+        // gjson String() 对 null 与 "" 都返回空串,CPA 补 array 而非剥 items
+        for input in [
+            json!({"type": null, "items": {"type": "string"}}),
+            json!({"type": "", "items": {"type": "string"}}),
         ] {
-            let out = clean(&missing_type);
-            let target =
-                &out["properties"]["revision_reasons"]["items"]["properties"]["evidence_reference"];
-            assert_eq!(target["type"], "array");
-            assert_eq!(target["items"]["type"], "string");
-
-            let out = clean(&union_type);
-            assert_eq!(
-                out["properties"]["revision_reasons"]["items"]["properties"]["evidence_reference"]
-                    ["type"],
-                "array"
-            );
-
-            let out = clean(&non_array);
-            assert!(out["properties"]["label"].get("items").is_none());
-            assert_eq!(out["properties"]["label"]["type"], "string");
-            assert!(out["properties"]["config"].get("items").is_none());
-
-            let out = clean(&named_items);
-            assert_eq!(out["properties"]["items"]["type"], "string");
-            assert!(out["properties"]["items"].get("items").is_none());
-
-            let out = clean(&root_missing);
+            let out = clean_json_schema_for_gemini(&input);
             assert_eq!(out["type"], "array");
             assert_eq!(out["items"]["type"], "string");
-
-            let again = clean(&out);
-            assert_eq!(again, out);
-
-            // gjson String() 对 null 与 "" 都返回空串,CPA 补 array 而非剥 items
-            for input in [
-                json!({"type": null, "items": {"type": "string"}}),
-                json!({"type": "", "items": {"type": "string"}}),
-            ] {
-                let out = clean(&input);
-                assert_eq!(out["type"], "array");
-                assert_eq!(out["items"]["type"], "string");
-            }
-            // type: [] 的 gjson String() 是 "[]",非空,剥 items,type 保持空数组
-            let empty_list = clean(&json!({"type": [], "items": {"type": "string"}}));
-            assert!(empty_list.get("items").is_none());
-            assert_eq!(empty_list["type"], json!([]));
         }
+        // type: [] 的 gjson String() 是 "[]",非空,剥 items,type 保持空数组
+        let empty_list =
+            clean_json_schema_for_gemini(&json!({"type": [], "items": {"type": "string"}}));
+        assert!(empty_list.get("items").is_none());
+        assert_eq!(empty_list["type"], json!([]));
     }
 
     #[test]
@@ -3483,21 +2694,16 @@ mod tests {
                 }
             }
         });
-        for clean in [
-            clean_json_schema_for_gemini,
-            clean_json_schema_for_antigravity,
-        ] {
-            let out = clean(&input);
-            assert!(
-                out["properties"]["brands"]["items"].is_object(),
-                "brands.items stripped: {out}"
-            );
-            assert_eq!(out["properties"]["brands"]["type"], "ARRAY");
-            assert!(
-                out["properties"]["catalog"]["properties"]["items"]["items"].is_object(),
-                "nested items stripped: {out}"
-            );
-        }
+        let out = clean_json_schema_for_gemini(&input);
+        assert!(
+            out["properties"]["brands"]["items"].is_object(),
+            "brands.items stripped: {out}"
+        );
+        assert_eq!(out["properties"]["brands"]["type"], "ARRAY");
+        assert!(
+            out["properties"]["catalog"]["properties"]["items"]["items"].is_object(),
+            "nested items stripped: {out}"
+        );
     }
 
     #[test]
@@ -3509,7 +2715,7 @@ mod tests {
                 "name": {"type": "string"}
             }
         });
-        flatten_type_arrays(&mut schema, false);
+        flatten_type_arrays(&mut schema);
         assert_eq!(schema["type"], "object");
         assert!(schema["properties"].is_object());
 
@@ -3517,7 +2723,7 @@ mod tests {
         let mut schema2 = json!({
             "type": ["string", "object"]
         });
-        flatten_type_arrays(&mut schema2, false);
+        flatten_type_arrays(&mut schema2);
         assert_eq!(schema2["type"], "string");
     }
 
@@ -3569,37 +2775,30 @@ mod tests {
             }
         });
 
-        for clean in [
-            clean_json_schema_for_gemini,
-            clean_json_schema_for_antigravity,
-        ] {
-            let out1 = clean(&input_union);
-            assert_eq!(
-                out1["properties"]["requestBody"]["properties"]["delivery"]["properties"]["endpoint"]
-                    ["type"],
-                "object"
-            );
-            assert!(
-                out1["properties"]["requestBody"]["properties"]["delivery"]["properties"]
-                    ["endpoint"]["properties"]["traces"]
-                    .is_object()
-            );
+        let out1 = clean_json_schema_for_gemini(&input_union);
+        assert_eq!(
+            out1["properties"]["requestBody"]["properties"]["delivery"]["properties"]["endpoint"]["type"],
+            "object"
+        );
+        assert!(
+            out1["properties"]["requestBody"]["properties"]["delivery"]["properties"]
+                ["endpoint"]["properties"]["traces"]
+                .is_object()
+        );
 
-            let out2 = clean(&input_primitive);
-            assert_eq!(out2["properties"]["endpoint"]["type"], "object");
-            assert!(out2["properties"]["endpoint"]["properties"]["traces"].is_object());
+        let out2 = clean_json_schema_for_gemini(&input_primitive);
+        assert_eq!(out2["properties"]["endpoint"]["type"], "object");
+        assert!(out2["properties"]["endpoint"]["properties"]["traces"].is_object());
 
-            let out3 = clean(&input_missing_type);
-            assert_eq!(out3["properties"]["endpoint"]["type"], "object");
-            assert!(out3["properties"]["endpoint"]["properties"]["traces"].is_object());
-        }
+        let out3 = clean_json_schema_for_gemini(&input_missing_type);
+        assert_eq!(out3["properties"]["endpoint"]["type"], "object");
+        assert!(out3["properties"]["endpoint"]["properties"]["traces"].is_object());
     }
 
     #[test]
     fn test_removes_discriminator_keyword_issue_6639() {
         // 对齐 CPA e9ba5c50 / Issue #6639: schema 关键字 discriminator 剥离,
-        // properties.discriminator 合法属性名保留;多分支 anyOf/oneOf 在非
-        // AG-Claude flatten 路径上仍保留。
+        // properties.discriminator 合法属性名保留;多分支 anyOf/oneOf 仍保留。
         let schema = json!({
             "type": "object",
             "properties": {
@@ -3654,76 +2853,60 @@ mod tests {
             "discriminator": {"propertyName": "target"}
         });
 
-        for name in [
-            "Gemini",
-            "Antigravity",
-            "AntigravityTool",
-            "AntigravityClaudeTool",
-        ] {
-            let out = match name {
-                "Gemini" => clean_json_schema_for_gemini(&schema),
-                "Antigravity" => clean_json_schema_for_antigravity(&schema),
-                "AntigravityTool" => clean_json_schema_for_antigravity_tool(&schema, false),
-                "AntigravityClaudeTool" => clean_json_schema_for_antigravity_claude_tool(&schema),
-                _ => unreachable!(),
-            };
-            assert!(
-                out.get("discriminator").is_none(),
-                "[{name}] root discriminator kept: {out}"
-            );
-            assert!(
-                out["properties"]["target"].get("discriminator").is_none(),
-                "[{name}] target.discriminator kept: {out}"
-            );
-            assert!(
-                out["properties"]["deliverables"]["items"]
-                    .get("discriminator")
-                    .is_none(),
-                "[{name}] deliverables.items.discriminator kept: {out}"
-            );
-            assert!(
-                out["properties"]["polymorphicObject"]
-                    .get("discriminator")
-                    .is_none(),
-                "[{name}] polymorphicObject.discriminator kept: {out}"
-            );
-            assert!(
-                out["properties"]["nestedDiscriminatorProp"]["properties"]["discriminator"]
-                    .get("discriminator")
-                    .is_none(),
-                "[{name}] nested keyword discriminator kept: {out}"
-            );
+        let out = clean_json_schema_for_gemini(&schema);
+        assert!(
+            out.get("discriminator").is_none(),
+            "root discriminator kept: {out}"
+        );
+        assert!(
+            out["properties"]["target"].get("discriminator").is_none(),
+            "target.discriminator kept: {out}"
+        );
+        assert!(
+            out["properties"]["deliverables"]["items"]
+                .get("discriminator")
+                .is_none(),
+            "deliverables.items.discriminator kept: {out}"
+        );
+        assert!(
+            out["properties"]["polymorphicObject"]
+                .get("discriminator")
+                .is_none(),
+            "polymorphicObject.discriminator kept: {out}"
+        );
+        assert!(
+            out["properties"]["nestedDiscriminatorProp"]["properties"]["discriminator"]
+                .get("discriminator")
+                .is_none(),
+            "nested keyword discriminator kept: {out}"
+        );
 
-            // AG Claude 工具路径强制展平多分支,不要求 anyOf 仍为 2
-            if name != "AntigravityClaudeTool" {
-                assert_eq!(
-                    out["properties"]["target"]["anyOf"]
-                        .as_array()
-                        .map(|a| a.len()),
-                    Some(2),
-                    "[{name}] target.anyOf branches: {out}"
-                );
-                assert_eq!(
-                    out["properties"]["deliverables"]["items"]["anyOf"]
-                        .as_array()
-                        .map(|a| a.len()),
-                    Some(2),
-                    "[{name}] deliverables.items.anyOf branches: {out}"
-                );
-            }
+        assert_eq!(
+            out["properties"]["target"]["anyOf"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(2),
+            "target.anyOf branches: {out}"
+        );
+        assert_eq!(
+            out["properties"]["deliverables"]["items"]["anyOf"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(2),
+            "deliverables.items.anyOf branches: {out}"
+        );
 
-            assert!(
-                out["properties"].get("discriminator").is_some(),
-                "[{name}] property discriminator dropped: {out}"
-            );
-            assert!(
-                out["properties"]["nestedDiscriminatorProp"]["properties"]["discriminator"]
-                    ["properties"]
-                    .get("kind")
-                    .is_some(),
-                "[{name}] nested property discriminator dropped: {out}"
-            );
-        }
+        assert!(
+            out["properties"].get("discriminator").is_some(),
+            "property discriminator dropped: {out}"
+        );
+        assert!(
+            out["properties"]["nestedDiscriminatorProp"]["properties"]["discriminator"]
+                ["properties"]
+                .get("kind")
+                .is_some(),
+            "nested property discriminator dropped: {out}"
+        );
     }
 
     #[test]
@@ -3763,87 +2946,72 @@ mod tests {
             }
         });
 
-        for name in [
-            "Gemini",
-            "Antigravity",
-            "AntigravityTool",
-            "AntigravityClaudeTool",
-        ] {
-            let out = match name {
-                "Gemini" => clean_json_schema_for_gemini(&schema),
-                "Antigravity" => clean_json_schema_for_antigravity(&schema),
-                "AntigravityTool" => clean_json_schema_for_antigravity_tool(&schema, false),
-                "AntigravityClaudeTool" => clean_json_schema_for_antigravity_claude_tool(&schema),
-                _ => unreachable!(),
-            };
-            assert!(
-                out.get("contentMediaType").is_none(),
-                "[{name}] root contentMediaType kept: {out}"
-            );
-            assert!(
-                out.get("contentEncoding").is_none(),
-                "[{name}] root contentEncoding kept: {out}"
-            );
-            assert!(
-                out["properties"]["value"]["anyOf"][1]
-                    .get("contentMediaType")
-                    .is_none(),
-                "[{name}] anyOf[1].contentMediaType kept: {out}"
-            );
-            assert!(
-                out["properties"]["value"]["anyOf"][1]
-                    .get("contentEncoding")
-                    .is_none(),
-                "[{name}] anyOf[1].contentEncoding kept: {out}"
-            );
-            assert!(
-                out["properties"]["directPayload"]
-                    .get("contentMediaType")
-                    .is_none(),
-                "[{name}] directPayload.contentMediaType kept: {out}"
-            );
-            assert!(
-                out["properties"]["directPayload"]
-                    .get("contentEncoding")
-                    .is_none(),
-                "[{name}] directPayload.contentEncoding kept: {out}"
-            );
-            assert!(
-                out["properties"]["contentMediaType"]
-                    .get("contentMediaType")
-                    .is_none(),
-                "[{name}] nested keyword contentMediaType kept: {out}"
-            );
-            assert!(
-                out["properties"]["contentEncoding"]
-                    .get("contentEncoding")
-                    .is_none(),
-                "[{name}] nested keyword contentEncoding kept: {out}"
-            );
+        let out = clean_json_schema_for_gemini(&schema);
+        assert!(
+            out.get("contentMediaType").is_none(),
+            "root contentMediaType kept: {out}"
+        );
+        assert!(
+            out.get("contentEncoding").is_none(),
+            "root contentEncoding kept: {out}"
+        );
+        assert!(
+            out["properties"]["value"]["anyOf"][1]
+                .get("contentMediaType")
+                .is_none(),
+            "anyOf[1].contentMediaType kept: {out}"
+        );
+        assert!(
+            out["properties"]["value"]["anyOf"][1]
+                .get("contentEncoding")
+                .is_none(),
+            "anyOf[1].contentEncoding kept: {out}"
+        );
+        assert!(
+            out["properties"]["directPayload"]
+                .get("contentMediaType")
+                .is_none(),
+            "directPayload.contentMediaType kept: {out}"
+        );
+        assert!(
+            out["properties"]["directPayload"]
+                .get("contentEncoding")
+                .is_none(),
+            "directPayload.contentEncoding kept: {out}"
+        );
+        assert!(
+            out["properties"]["contentMediaType"]
+                .get("contentMediaType")
+                .is_none(),
+            "nested keyword contentMediaType kept: {out}"
+        );
+        assert!(
+            out["properties"]["contentEncoding"]
+                .get("contentEncoding")
+                .is_none(),
+            "nested keyword contentEncoding kept: {out}"
+        );
 
-            if name != "AntigravityClaudeTool" {
-                assert_eq!(
-                    out["properties"]["value"]["anyOf"]
-                        .as_array()
-                        .map(|a| a.len()),
-                    Some(2),
-                    "[{name}] value.anyOf branches: {out}"
-                );
-                assert_eq!(
-                    out["properties"]["value"]["anyOf"][1]["type"], "string",
-                    "[{name}] value.anyOf[1].type: {out}"
-                );
-            }
+        assert_eq!(
+            out["properties"]["value"]["anyOf"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(2),
+            "value.anyOf branches: {out}"
+        );
+        assert_eq!(
+            out["properties"]["value"]["anyOf"][1]["type"], "string",
+            "value.anyOf[1].type: {out}"
+        );
 
-            assert!(
-                out["properties"].get("contentMediaType").is_some(),
-                "[{name}] property contentMediaType dropped: {out}"
-            );
-            assert!(
-                out["properties"].get("contentEncoding").is_some(),
-                "[{name}] property contentEncoding dropped: {out}"
-            );
-        }
+        assert!(
+            out["properties"].get("contentMediaType").is_some(),
+            "property contentMediaType dropped: {out}"
+        );
+        assert!(
+            out["properties"].get("contentEncoding").is_some(),
+            "property contentEncoding dropped: {out}"
+        );
     }
     #[test]
     fn test_removes_readonly_writeonly_keyword_issue_6778() {
@@ -3898,113 +3066,93 @@ mod tests {
             "required": ["parent"]
         });
 
-        for name in [
-            "Gemini",
-            "Antigravity",
-            "AntigravityTool",
-            "AntigravityClaudeTool",
-        ] {
-            let out = match name {
-                "Gemini" => clean_json_schema_for_gemini(&schema),
-                "Antigravity" => clean_json_schema_for_antigravity(&schema),
-                "AntigravityTool" => clean_json_schema_for_antigravity_tool(&schema, false),
-                "AntigravityClaudeTool" => clean_json_schema_for_antigravity_claude_tool(&schema),
-                _ => unreachable!(),
-            };
-            assert!(
-                out.get("readOnly").is_none(),
-                "[{name}] root readOnly kept: {out}"
-            );
-            assert!(
-                out.get("writeOnly").is_none(),
-                "[{name}] root writeOnly kept: {out}"
-            );
-            assert!(
-                out["properties"]["database"]["properties"]["name"]
-                    .get("readOnly")
-                    .is_none(),
-                "[{name}] database.name.readOnly kept: {out}"
-            );
-            assert!(
-                out["properties"]["database"]["properties"]["uid"]
-                    .get("readOnly")
-                    .is_none(),
-                "[{name}] database.uid.readOnly kept: {out}"
-            );
-            assert!(
-                out["properties"]["database"]["properties"]["etag"]
-                    .get("writeOnly")
-                    .is_none(),
-                "[{name}] database.etag.writeOnly kept: {out}"
-            );
-            assert!(
-                out["properties"]["itemsList"]["items"]
-                    .get("readOnly")
-                    .is_none(),
-                "[{name}] itemsList.items.readOnly kept: {out}"
-            );
-            assert!(
-                out["properties"]["itemsList"]["items"]
-                    .get("writeOnly")
-                    .is_none(),
-                "[{name}] itemsList.items.writeOnly kept: {out}"
-            );
-            assert!(
-                out["properties"]["unionField"]["anyOf"][0]
-                    .get("readOnly")
-                    .is_none(),
-                "[{name}] unionField.anyOf[0].readOnly kept: {out}"
-            );
-            assert!(
-                out["properties"]["unionField"]["anyOf"][1]
-                    .get("writeOnly")
-                    .is_none(),
-                "[{name}] unionField.anyOf[1].writeOnly kept: {out}"
-            );
-            assert!(
-                out["properties"]["readOnly"].get("readOnly").is_none(),
-                "[{name}] nested keyword readOnly kept: {out}"
-            );
-            assert!(
-                out["properties"]["writeOnly"].get("writeOnly").is_none(),
-                "[{name}] nested keyword writeOnly kept: {out}"
-            );
+        let out = clean_json_schema_for_gemini(&schema);
+        assert!(out.get("readOnly").is_none(), "root readOnly kept: {out}");
+        assert!(out.get("writeOnly").is_none(), "root writeOnly kept: {out}");
+        assert!(
+            out["properties"]["database"]["properties"]["name"]
+                .get("readOnly")
+                .is_none(),
+            "database.name.readOnly kept: {out}"
+        );
+        assert!(
+            out["properties"]["database"]["properties"]["uid"]
+                .get("readOnly")
+                .is_none(),
+            "database.uid.readOnly kept: {out}"
+        );
+        assert!(
+            out["properties"]["database"]["properties"]["etag"]
+                .get("writeOnly")
+                .is_none(),
+            "database.etag.writeOnly kept: {out}"
+        );
+        assert!(
+            out["properties"]["itemsList"]["items"]
+                .get("readOnly")
+                .is_none(),
+            "itemsList.items.readOnly kept: {out}"
+        );
+        assert!(
+            out["properties"]["itemsList"]["items"]
+                .get("writeOnly")
+                .is_none(),
+            "itemsList.items.writeOnly kept: {out}"
+        );
+        assert!(
+            out["properties"]["unionField"]["anyOf"][0]
+                .get("readOnly")
+                .is_none(),
+            "unionField.anyOf[0].readOnly kept: {out}"
+        );
+        assert!(
+            out["properties"]["unionField"]["anyOf"][1]
+                .get("writeOnly")
+                .is_none(),
+            "unionField.anyOf[1].writeOnly kept: {out}"
+        );
+        assert!(
+            out["properties"]["readOnly"].get("readOnly").is_none(),
+            "nested keyword readOnly kept: {out}"
+        );
+        assert!(
+            out["properties"]["writeOnly"].get("writeOnly").is_none(),
+            "nested keyword writeOnly kept: {out}"
+        );
 
-            assert_eq!(
-                out["properties"]["database"]["properties"]["name"]["type"], "string",
-                "[{name}] database.name.type lost: {out}"
-            );
-            assert_eq!(
-                out["properties"]["database"]["properties"]["name"]["description"],
-                "Database resource name",
-                "[{name}] database.name.description lost: {out}"
-            );
-            assert!(
-                out["properties"].get("readOnly").is_some(),
-                "[{name}] property readOnly dropped: {out}"
-            );
-            assert_eq!(
-                out["properties"]["readOnly"]["type"], "boolean",
-                "[{name}] property readOnly type lost: {out}"
-            );
-            assert_eq!(
-                out["properties"]["readOnly"]["description"], "Legitimate property named readOnly",
-                "[{name}] property readOnly description lost: {out}"
-            );
-            assert!(
-                out["properties"].get("writeOnly").is_some(),
-                "[{name}] property writeOnly dropped: {out}"
-            );
-            assert_eq!(
-                out["properties"]["writeOnly"]["type"], "boolean",
-                "[{name}] property writeOnly type lost: {out}"
-            );
-            assert_eq!(
-                out["properties"]["writeOnly"]["description"],
-                "Legitimate property named writeOnly",
-                "[{name}] property writeOnly description lost: {out}"
-            );
-        }
+        assert_eq!(
+            out["properties"]["database"]["properties"]["name"]["type"], "string",
+            "database.name.type lost: {out}"
+        );
+        assert_eq!(
+            out["properties"]["database"]["properties"]["name"]["description"],
+            "Database resource name",
+            "database.name.description lost: {out}"
+        );
+        assert!(
+            out["properties"].get("readOnly").is_some(),
+            "property readOnly dropped: {out}"
+        );
+        assert_eq!(
+            out["properties"]["readOnly"]["type"], "boolean",
+            "property readOnly type lost: {out}"
+        );
+        assert_eq!(
+            out["properties"]["readOnly"]["description"], "Legitimate property named readOnly",
+            "property readOnly description lost: {out}"
+        );
+        assert!(
+            out["properties"].get("writeOnly").is_some(),
+            "property writeOnly dropped: {out}"
+        );
+        assert_eq!(
+            out["properties"]["writeOnly"]["type"], "boolean",
+            "property writeOnly type lost: {out}"
+        );
+        assert_eq!(
+            out["properties"]["writeOnly"]["description"], "Legitimate property named writeOnly",
+            "property writeOnly description lost: {out}"
+        );
     }
 
     // --- CPA c558d320 / Issue #6732: 全路径内联、$ref 预算、literal 原样 ---
@@ -4083,7 +3231,7 @@ mod tests {
             }
         });
         let wrapped = json!({"schema": inner});
-        let out = clean_json_schema_for_antigravity_tool(&wrapped, false);
+        let out = clean_json_schema_for_gemini(&wrapped);
         assert_eq!(
             out["schema"]["properties"]["person"]["properties"]["name"]["type"], "string",
             "{out}"
@@ -4306,12 +3454,12 @@ mod tests {
             },
             "$defs": {"Common": {"description": "Rows"}}
         });
-        let first = clean_json_schema_for_antigravity_tool(&input, false);
+        let first = clean_json_schema_for_gemini(&input);
         assert_eq!(
             first["properties"]["rows"]["items"]["type"], "string",
             "{first}"
         );
-        let second = clean_json_schema_for_antigravity_tool(&first, false);
+        let second = clean_json_schema_for_gemini(&first);
         assert_eq!(first, second, "not idempotent:\n{first}\n{second}");
     }
 
@@ -4543,101 +3691,6 @@ mod tests {
         assert_eq!(weird["properties"]["name"]["type"], "string", "{out}");
     }
 
-    /// AG 路径保留 singular example;占位器不得递归进 example 塞 `_` / required。
-    #[test]
-    fn test_c558d320_ag_placeholder_skips_example_literal() {
-        let input = json!({
-            "type": "object",
-            "properties": {
-                "payload": {
-                    "type": "object",
-                    "properties": {"id": {"type": "string"}},
-                    "required": ["id"],
-                    "example": {
-                        "type": "object",
-                        "properties": {"demo": {"type": "string"}}
-                    }
-                }
-            },
-            "required": ["payload"]
-        });
-        let out = clean_json_schema_for_antigravity(&input);
-        let example = &out["properties"]["payload"]["example"];
-        assert!(
-            example.get("_").is_none()
-                && example
-                    .get("required")
-                    .and_then(|r| r.as_array())
-                    .is_none_or(|a| !a.iter().any(|v| v == "_")),
-            "placeholder injected into example literal: {out}"
-        );
-        // example 对象本身若被当 schema 清洗,还会被塞 properties.reason;二者都不应出现
-        assert!(
-            example.pointer("/properties/_").is_none(),
-            "underscore inside example.properties: {out}"
-        );
-        assert_eq!(
-            example["properties"]["demo"]["type"], "string",
-            "example body should stay intact: {out}"
-        );
-    }
-
-    /// AG 占位:带 anyOf 的 object union 节点不得再注入 `_`/`reason`(对齐 CPA c558d320)。
-    #[test]
-    fn test_c558d320_ag_placeholder_skips_anyof_union_node() {
-        let input = json!({
-            "type": "object",
-            "properties": {
-                "choice": {
-                    "type": "object",
-                    "anyOf": [
-                        {
-                            "type": "object",
-                            "properties": {"a": {"type": "string"}},
-                            "required": ["a"]
-                        },
-                        {
-                            "type": "object",
-                            "properties": {"b": {"type": "integer"}},
-                            "required": ["b"]
-                        }
-                    ],
-                    "properties": {
-                        "reason": {"type": "string"}
-                    }
-                }
-            },
-            "required": ["choice"]
-        });
-        let out = clean_json_schema_for_antigravity(&input);
-        let choice = &out["properties"]["choice"];
-        assert!(
-            choice.get("anyOf").is_some(),
-            "AG Tool 应保留多分支 anyOf: {out}"
-        );
-        assert!(
-            choice.pointer("/properties/_").is_none(),
-            "union 节点不应注入 properties._: {out}"
-        );
-        assert!(
-            choice
-                .get("required")
-                .and_then(|r| r.as_array())
-                .is_none_or(|a| !a.iter().any(|v| v == "_")),
-            "union 节点不应注入 required:[_]: {out}"
-        );
-        // 原有 reason 属性保留;不得被占位 reason-only properties 整表替换
-        assert_eq!(
-            choice["properties"]["reason"]["type"], "string",
-            "原有 reason 属性应保留: {out}"
-        );
-        assert_ne!(
-            choice.get("required"),
-            Some(&json!(["reason"])),
-            "不应把 union 节点改成占位 required:[reason]: {out}"
-        );
-    }
-
     /// Gemini 保留约束:default 内 anyOf 不得被 flatten。
     #[test]
     fn test_c558d320_gemini_flatten_skips_default_literal_anyof() {
@@ -4828,49 +3881,6 @@ mod cpa_7917_7925_tests {
     use super::*;
     use serde_json::json;
 
-    /// 对齐 CPA 65ba7863:AG 各 cleaner 删 minProperties/maxProperties/prefixItems,前两者留 description 提示
-    #[test]
-    fn antigravity_cleaners_strip_object_size_and_prefix_items() {
-        let input = json!({
-            "type": "object",
-            "minProperties": 1,
-            "maxProperties": 5,
-            "properties": {
-                "tags": {"type": "array", "prefixItems": [{"type": "string"}]},
-                "minProperties": {"type": "string"}
-            }
-        });
-        type Cleaner = fn(&Value) -> Value;
-        let cleaners: [(&str, Cleaner); 4] = [
-            ("antigravity", clean_json_schema_for_antigravity),
-            ("antigravity_tool", |s| {
-                clean_json_schema_for_antigravity_tool(s, false)
-            }),
-            (
-                "antigravity_claude_tool",
-                clean_json_schema_for_antigravity_claude_tool,
-            ),
-            ("antigravity_nested", clean_nested_schema_for_antigravity),
-        ];
-        for (name, clean) in cleaners {
-            let out = clean(&input);
-            assert!(out.get("minProperties").is_none(), "{name}: {out}");
-            assert!(out.get("maxProperties").is_none(), "{name}: {out}");
-            assert!(
-                out.pointer("/properties/tags/prefixItems").is_none(),
-                "{name}: {out}"
-            );
-            // 同名属性定义是数据,不删
-            assert!(
-                out.pointer("/properties/minProperties").is_some(),
-                "{name}: {out}"
-            );
-            let desc = out["description"].as_str().unwrap_or("");
-            assert!(desc.contains("minProperties: 1"), "{name}: {out}");
-            assert!(desc.contains("maxProperties: 5"), "{name}: {out}");
-        }
-    }
-
     /// Gemini 直连 parametersJsonSchema 保留标准约束(不受 65ba7863 影响)
     #[test]
     fn gemini_direct_preserves_object_size_and_prefix_items() {
@@ -4886,19 +3896,6 @@ mod cpa_7917_7925_tests {
             "{out}"
         );
     }
-
-    /// 对齐 CPA be39c4d5:大写 OBJECT 空 schema 同样补必填 reason 占位
-    #[test]
-    fn uppercase_object_gets_reason_placeholder() {
-        for input in [
-            json!({"type": "OBJECT"}),
-            json!({"type": "OBJECT", "properties": {}}),
-        ] {
-            let out = clean_json_schema_for_antigravity(&input);
-            assert_eq!(out["properties"]["reason"]["type"], "string", "{out}");
-            assert_eq!(out["required"], json!(["reason"]), "{out}");
-        }
-    }
 }
 
 /// 对齐 CPA TestIssue8571_EmptyEnumValuesStripped(54ed2ba2)
@@ -4907,32 +3904,10 @@ mod cpa_8571_tests {
     use super::*;
     use serde_json::json;
 
-    type Cleaner = fn(&Value) -> Value;
-
     fn enum_strings(v: &Value) -> Vec<String> {
         v.as_array()
             .map(|a| a.iter().map(|x| x.as_str().unwrap().to_string()).collect())
             .unwrap_or_default()
-    }
-
-    fn keeps_enum_cleaners() -> Vec<(&'static str, Cleaner)> {
-        vec![
-            ("gemini", clean_json_schema_for_gemini as Cleaner),
-            ("ag_response", clean_json_schema_for_antigravity_response),
-        ]
-    }
-
-    fn all_cleaners() -> Vec<(&'static str, Cleaner)> {
-        let mut v = keeps_enum_cleaners();
-        v.push(("ag", clean_json_schema_for_antigravity));
-        v.push(("ag_tool", |s| {
-            clean_json_schema_for_antigravity_tool(s, false)
-        }));
-        v.push((
-            "ag_claude_tool",
-            clean_json_schema_for_antigravity_claude_tool,
-        ));
-        v
     }
 
     #[test]
@@ -4946,60 +3921,37 @@ mod cpa_8571_tests {
             },
             "required": ["target"]
         });
-        let keeps: Vec<&str> = keeps_enum_cleaners().iter().map(|(n, _)| *n).collect();
-        for (name, clean) in all_cleaners() {
-            let got = clean(&input);
-            for field in ["style", "described"] {
-                let prop = &got["properties"][field];
-                let desc = prop["description"].as_str().unwrap_or("");
-                assert!(!desc.contains("Allowed: ,"), "{name}/{field}: {desc}");
-                assert!(
-                    desc.contains("Allowed: llm, dossier"),
-                    "{name}/{field}: {desc}"
-                );
-                assert_eq!(
-                    desc.matches(EMPTY_STRING_ENUM_ALLOWED_HINT).count(),
-                    1,
-                    "{name}/{field}: {desc}"
-                );
-                if keeps.contains(&name) {
-                    assert_eq!(
-                        enum_strings(&prop["enum"]),
-                        ["llm", "dossier"],
-                        "{name}: {got}"
-                    );
-                } else {
-                    assert!(prop.get("enum").is_none(), "{name}: {got}");
-                }
-            }
-            assert_eq!(clean(&got), got, "{name} not idempotent");
+        let got = clean_json_schema_for_gemini(&input);
+        for field in ["style", "described"] {
+            let prop = &got["properties"][field];
+            let desc = prop["description"].as_str().unwrap_or("");
+            assert!(!desc.contains("Allowed: ,"), "{field}: {desc}");
+            assert!(desc.contains("Allowed: llm, dossier"), "{field}: {desc}");
+            assert_eq!(
+                desc.matches(EMPTY_STRING_ENUM_ALLOWED_HINT).count(),
+                1,
+                "{field}: {desc}"
+            );
+            assert_eq!(enum_strings(&prop["enum"]), ["llm", "dossier"], "{got}");
         }
+        assert_eq!(clean_json_schema_for_gemini(&got), got, "not idempotent");
     }
 
     #[test]
     fn issue8571_whitespace_member_stripped_leaving_single_value() {
         let input =
             json!({"type":"object","properties":{"mode":{"type":"string","enum":["   ","a"]}}});
-        for (name, clean) in keeps_enum_cleaners() {
-            let got = clean(&input);
-            assert_eq!(
-                enum_strings(&got["properties"]["mode"]["enum"]),
-                ["a"],
-                "{name}: {got}"
-            );
-            assert_eq!(
-                got["properties"]["mode"]["description"], EMPTY_STRING_ENUM_ALLOWED_HINT,
-                "{name}"
-            );
-            assert_eq!(clean(&got), got, "{name} not idempotent");
-        }
-        let ag = clean_json_schema_for_antigravity_tool(&input, false);
-        assert!(ag["properties"]["mode"].get("enum").is_none(), "{ag}");
-        let desc = ag["properties"]["mode"]["description"].as_str().unwrap();
-        assert!(
-            desc.contains("Allowed: a") && desc.contains(EMPTY_STRING_ENUM_ALLOWED_HINT),
-            "{desc}"
+        let got = clean_json_schema_for_gemini(&input);
+        assert_eq!(
+            enum_strings(&got["properties"]["mode"]["enum"]),
+            ["a"],
+            "{got}"
         );
+        assert_eq!(
+            got["properties"]["mode"]["description"],
+            EMPTY_STRING_ENUM_ALLOWED_HINT
+        );
+        assert_eq!(clean_json_schema_for_gemini(&got), got, "not idempotent");
     }
 
     #[test]
@@ -5012,20 +3964,15 @@ mod cpa_8571_tests {
             json!({"type":"object","properties":{"v":{"const":"   "}}}),
         ];
         for input in &cases {
-            for (name, clean) in all_cleaners() {
-                let got = clean(input);
-                let prop = &got["properties"]["v"];
-                assert!(
-                    prop.get("enum").is_none() && prop.get("const").is_none(),
-                    "{name}: {got}"
-                );
-                assert_eq!(prop["type"], "string", "{name}: {got}");
-                assert_eq!(
-                    prop["description"], EMPTY_STRING_ENUM_ONLY_HINT,
-                    "{name}: {got}"
-                );
-                assert_eq!(clean(&got), got, "{name} not idempotent");
-            }
+            let got = clean_json_schema_for_gemini(input);
+            let prop = &got["properties"]["v"];
+            assert!(
+                prop.get("enum").is_none() && prop.get("const").is_none(),
+                "{got}"
+            );
+            assert_eq!(prop["type"], "string", "{got}");
+            assert_eq!(prop["description"], EMPTY_STRING_ENUM_ONLY_HINT, "{got}");
+            assert_eq!(clean_json_schema_for_gemini(&got), got, "not idempotent");
         }
     }
 
@@ -5035,69 +3982,47 @@ mod cpa_8571_tests {
             json!({"type":"object","properties":{"status":{"type":["string","null"],"enum":["open","closed",null]}}}),
             json!({"type":"object","properties":{"status":{"type":"string","enum":["open","closed",null]}}}),
         ] {
-            for (name, clean) in keeps_enum_cleaners() {
-                let got = clean(&input);
-                let prop = &got["properties"]["status"];
-                assert_eq!(
-                    enum_strings(&prop["enum"]),
-                    ["open", "closed"],
-                    "{name}: {got}"
-                );
-                let desc = prop["description"].as_str().unwrap();
-                assert!(
-                    !desc.contains(EMPTY_STRING_ENUM_ALLOWED_HINT),
-                    "{name}: {desc}"
-                );
-                assert!(desc.contains("(nullable)"), "{name}: {desc}");
-                if name == "ag_response" {
-                    assert_eq!(prop["nullable"], true, "{name}: {got}");
-                } else {
-                    assert!(prop.get("nullable").is_none(), "{name}: {got}");
-                }
-                assert_eq!(clean(&got), got, "{name} not idempotent");
-            }
+            let got = clean_json_schema_for_gemini(&input);
+            let prop = &got["properties"]["status"];
+            assert_eq!(enum_strings(&prop["enum"]), ["open", "closed"], "{got}");
+            let desc = prop["description"].as_str().unwrap();
+            assert!(!desc.contains(EMPTY_STRING_ENUM_ALLOWED_HINT), "{desc}");
+            assert!(desc.contains("(nullable)"), "{desc}");
+            assert!(prop.get("nullable").is_none(), "{got}");
+            assert_eq!(clean_json_schema_for_gemini(&got), got, "not idempotent");
         }
         let input = json!({"type":"object","properties":{"nothing":{"const":null}}});
-        for (name, clean) in keeps_enum_cleaners() {
-            let got = clean(&input);
-            let prop = &got["properties"]["nothing"];
-            assert!(prop.get("enum").is_none(), "{name}: {got}");
-            assert_eq!(prop["type"], "null", "{name}: {got}");
-            let desc = prop["description"].as_str().unwrap();
-            assert!(
-                desc.contains("(nullable)") && !desc.contains(EMPTY_STRING_ENUM_ONLY_HINT),
-                "{name}: {desc}"
-            );
-            if name == "ag_response" {
-                assert_eq!(prop["nullable"], true, "{name}: {got}");
-            }
-            assert_eq!(clean(&got), got, "{name} not idempotent");
-        }
+        let got = clean_json_schema_for_gemini(&input);
+        let prop = &got["properties"]["nothing"];
+        assert!(prop.get("enum").is_none(), "{got}");
+        assert_eq!(prop["type"], "null", "{got}");
+        let desc = prop["description"].as_str().unwrap();
+        assert!(
+            desc.contains("(nullable)") && !desc.contains(EMPTY_STRING_ENUM_ONLY_HINT),
+            "{desc}"
+        );
+        assert_eq!(clean_json_schema_for_gemini(&got), got, "not idempotent");
     }
 
     #[test]
     fn issue8571_initially_empty_enum_stays_empty_array() {
         let input = json!({"type":"object","properties":{"tag":{"type":"string","enum":[]}}});
-        for (name, clean) in keeps_enum_cleaners() {
-            let got = clean(&input);
-            assert_eq!(got["properties"]["tag"]["enum"], json!([]), "{name}: {got}");
-            assert_eq!(clean(&got), got, "{name} not idempotent");
-        }
+        let got = clean_json_schema_for_gemini(&input);
+        assert_eq!(got["properties"]["tag"]["enum"], json!([]), "{got}");
+        assert_eq!(clean_json_schema_for_gemini(&got), got, "not idempotent");
     }
 
     #[test]
     fn issue8571_large_enum_keeps_empty_string_hint() {
         let input = json!({"type":"object","properties":{"code":{"type":"string","enum":["","v1","v2","v3","v4","v5","v6","v7","v8","v9","v10","v11"]}}});
-        for (name, clean) in keeps_enum_cleaners() {
-            let got = clean(&input);
-            let vals = enum_strings(&got["properties"]["code"]["enum"]);
-            assert_eq!((vals.len(), vals[0].as_str()), (11, "v1"), "{name}: {got}");
-            assert_eq!(
-                got["properties"]["code"]["description"], EMPTY_STRING_ENUM_ALLOWED_HINT,
-                "{name}"
-            );
-            assert_eq!(clean(&got), got, "{name} not idempotent");
-        }
+        let got = clean_json_schema_for_gemini(&input);
+        let vals = enum_strings(&got["properties"]["code"]["enum"]);
+        assert_eq!((vals.len(), vals[0].as_str()), (11, "v1"), "{got}");
+        assert_eq!(
+            got["properties"]["code"]["description"],
+            EMPTY_STRING_ENUM_ALLOWED_HINT
+        );
+        assert_eq!(clean_json_schema_for_gemini(&got), got, "not idempotent");
     }
 
     #[test]
@@ -5121,16 +4046,14 @@ mod cpa_8571_tests {
     #[test]
     fn issue8571_property_named_enum_untouched() {
         let input = json!({"type":"object","properties":{"enum":{"type":"string","description":"Enum identifier","enum":["","alpha","beta"]}},"required":["enum"]});
-        for (name, clean) in keeps_enum_cleaners() {
-            let got = clean(&input);
-            assert_eq!(got["properties"]["enum"]["type"], "string", "{name}: {got}");
-            assert_eq!(
-                enum_strings(&got["properties"]["enum"]["enum"]),
-                ["alpha", "beta"],
-                "{name}: {got}"
-            );
-            assert!(got.get("enum").is_none(), "{name}: {got}");
-            assert_eq!(clean(&got), got, "{name} not idempotent");
-        }
+        let got = clean_json_schema_for_gemini(&input);
+        assert_eq!(got["properties"]["enum"]["type"], "string", "{got}");
+        assert_eq!(
+            enum_strings(&got["properties"]["enum"]["enum"]),
+            ["alpha", "beta"],
+            "{got}"
+        );
+        assert!(got.get("enum").is_none(), "{got}");
+        assert_eq!(clean_json_schema_for_gemini(&got), got, "not idempotent");
     }
 }

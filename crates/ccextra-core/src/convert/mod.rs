@@ -2,15 +2,11 @@
 //
 // - passthrough / to_openai_chat / to_openai_responses
 // - gemini / gemini_response / gemini_schema / claude_tool_args
-// - antigravity / antigravity_tools / antigravity_reasoning_replay
 // - message_convert / reasoning_replay / kimi_thinking_replay
 // - fix_json / shorten / signature / tool_id / tool_sanitize
 
 use thiserror::Error;
 
-pub mod antigravity;
-pub mod antigravity_reasoning_replay;
-pub mod antigravity_tools;
 pub mod claude_tool_args;
 pub mod fix_json;
 pub mod gemini;
@@ -27,18 +23,6 @@ pub mod to_openai_responses;
 pub mod tool_id;
 pub mod tool_sanitize;
 
-pub use antigravity::{
-    convert_to_antigravity, convert_to_antigravity_with, serialize_antigravity_body,
-};
-pub use antigravity_reasoning_replay::{
-    AgReplayAccumulator, AgReplayPrepareReport, AgReplayToolContext, MAX_BYTES_PER_ENTRY,
-    MAX_ITEMS_PER_ENTRY, claude_replay_system_lane, collect_ag_replay_from_response,
-    is_antigravity_thought_signature_invalid, normalize_ag_replay_items,
-    prepare_ag_replay_request_with_tools,
-};
-pub use antigravity_tools::{
-    antigravity_tool_name_to_upstream, antigravity_upstream_tool_name_to_client,
-};
 pub use claude_tool_args::{
     ToolArgStreamState, claude_tool_is_parameterless, clean_claude_tool_arguments,
     clean_claude_tool_arguments_raw,
@@ -49,11 +33,7 @@ pub use gemini_response::{
     GeminiStreamState, convert_gemini_response, convert_gemini_stream_chunk,
     finalize_gemini_stream, force_finalize_gemini_stream, resolve_claude_message_id,
 };
-pub use gemini_schema::{
-    clean_json_schema_for_antigravity, clean_json_schema_for_antigravity_claude_tool,
-    clean_json_schema_for_gemini, clean_nested_schema_for_antigravity,
-    clean_nested_schema_for_antigravity_claude,
-};
+pub use gemini_schema::clean_json_schema_for_gemini;
 pub use kimi_thinking_replay::{
     KimiThinkingReplayStreamAccumulator, content_from_message_response, content_is_replayable,
     is_kimi_thinking_replay_model, kimi_thinking_replay_model_family, normalize_cached_content,
@@ -67,9 +47,9 @@ pub use reasoning_replay::{
 pub use shorten::build_reverse_map;
 pub use shorten::build_short_name_map;
 pub use signature::{
-    CODEX_COMMENTARY_SIGNATURE_MARKER, format_claude_signature_value,
-    is_codex_commentary_signature_marker, is_valid_gpt_reasoning_signature,
-    is_valid_grok_encrypted_content, model_group, restore_codex_commentary_markers,
+    CODEX_COMMENTARY_SIGNATURE_MARKER, is_codex_commentary_signature_marker,
+    is_valid_gpt_reasoning_signature, is_valid_grok_encrypted_content,
+    restore_codex_commentary_markers,
 };
 pub use to_openai_chat::{
     convert_to_openai_chat, convert_to_openai_chat_with, sanitize_openai_chat_after_payload,
@@ -83,7 +63,7 @@ pub use to_openai_responses::{
 /// 内容只在 first-party 签名路径(带 `cch=` / `cc_prev_req` / `cc_prompt_id`)逐请求变化;
 /// 经自定义 base URL 走代理时会话内稳定(FFF 取自首条 user 消息,随版本升级 / compact 变)。
 /// 转换到非 Anthropic 上游仍剥离(对齐 CPA d606faa9):它不是给模型的指令,且一旦带签名字段
-/// 会让上游缓存前缀逐请求 miss。AG replay 账本分道同样剥离(见 claude_replay_system_lane)。
+/// 会让上游缓存前缀逐请求 miss。
 const CLAUDE_CODE_ATTRIBUTION_PREFIX: &str = "x-anthropic-billing-header:";
 
 /// Claude Code subagent / CLI 注入的固定身份声明。非 Claude 上游剥离防拦截/人设冲突。

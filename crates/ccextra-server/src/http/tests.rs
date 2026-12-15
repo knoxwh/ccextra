@@ -17,14 +17,12 @@ mod snapshot;
 const TEST_CLAUDE_CLI: &str = "claude-cli/2.1.258";
 const TEST_CODEX_TUI: &str = "codex_cli_rs/0.153.3 (Mac OS 26.6.2; arm64)";
 const TEST_GROK_VERSION: &str = "1.0.46";
-const TEST_ANTIGRAVITY: &str = "antigravity/hub/2.10.0 darwin/arm64";
 
 fn test_user_agents() -> UserAgentSet {
     UserAgentSet {
         claude_cli: Arc::new(TEST_CLAUDE_CLI.to_string()),
         codex_tui: Arc::new(TEST_CODEX_TUI.to_string()),
         grok_version: Arc::new(TEST_GROK_VERSION.to_string()),
-        antigravity: Arc::new(TEST_ANTIGRAVITY.to_string()),
     }
 }
 
@@ -126,7 +124,7 @@ fn test_openai_outbound_model_invalid_payload_falls_back_in_body() {
 
 #[test]
 fn test_non_openai_invalid_payload_model_keeps_body() {
-    for protocol in [Protocol::Claude, Protocol::Gemini, Protocol::Antigravity] {
+    for protocol in [Protocol::Claude, Protocol::Gemini] {
         let mut body = json!({"model": null});
         assert_eq!(
             resolve_outbound_model(&mut body, "claude-opus-5", protocol),
@@ -186,7 +184,6 @@ fn mock_state() -> AppState {
         providers,
         payload_rules: vec![],
         runtime,
-        refresh: ProviderRefreshConfig::default(),
     });
     AppState {
         config: Arc::new(RwLock::new(config_snapshot)),
@@ -194,10 +191,6 @@ fn mock_state() -> AppState {
         reload: reload_returning_secret(None),
         drift: DriftState::new(1000),
         replay_cache: crate::sse::replay_cache::ReplayCache::new(
-            std::time::Duration::from_secs(3600),
-            1024,
-        ),
-        ag_replay_cache: crate::sse::antigravity_replay_cache::AgReplayCache::new(
             std::time::Duration::from_secs(3600),
             1024,
         ),
@@ -507,7 +500,6 @@ async fn test_claude_passthrough_clamps_effort_before_upstream() {
         id: "glm-5.3".into(),
         reasoning_levels: vec!["low".into(), "high".into(), "max".into()],
         force_effort: None,
-        max_completion_tokens: None,
     }]);
     let app = app(state);
 
@@ -1357,7 +1349,6 @@ fn reload_returning_secret(secret: Option<String>) -> ReloadFn {
             Ok(ReloadData {
                 refresh: ProviderRefreshConfig::default(),
                 providers: vec![],
-                antigravity_load_failed: false,
                 payload_rules: vec![],
                 normalize: NormalizeConfig {
                     enabled: false,
@@ -1371,7 +1362,6 @@ fn reload_returning_secret(secret: Option<String>) -> ReloadFn {
                 },
                 secret,
                 proxy_url: None,
-                antigravity: None,
                 user_agents: test_user_agents(),
                 thinking_registry: Arc::new(vec![]),
             })
@@ -1428,7 +1418,6 @@ async fn test_reload_applies_normalize_and_proxy() {
             Ok(ReloadData {
                 refresh: ProviderRefreshConfig::default(),
                 providers: vec![],
-                antigravity_load_failed: false,
                 payload_rules: vec![],
                 normalize: NormalizeConfig {
                     enabled: true,
@@ -1442,7 +1431,6 @@ async fn test_reload_applies_normalize_and_proxy() {
                 },
                 secret: None,
                 proxy_url: Some("socks5://127.0.0.1:1080".into()),
-                antigravity: None,
                 user_agents: test_user_agents(),
                 thinking_registry: Arc::new(vec![]),
             })
@@ -1481,7 +1469,6 @@ async fn test_reload_rejects_invalid_proxy_keeps_old() {
             Ok(ReloadData {
                 refresh: ProviderRefreshConfig::default(),
                 providers: vec![],
-                antigravity_load_failed: false,
                 payload_rules: vec![],
                 normalize: NormalizeConfig {
                     enabled: false,
@@ -1495,7 +1482,6 @@ async fn test_reload_rejects_invalid_proxy_keeps_old() {
                 },
                 secret: None,
                 proxy_url: Some("ftp://127.0.0.1:21".into()),
-                antigravity: None,
                 user_agents: test_user_agents(),
                 thinking_registry: Arc::new(vec![]),
             })
@@ -1527,16 +1513,20 @@ async fn test_reload_rejects_invalid_proxy_keeps_old() {
 fn test_validate_oauth_proxy_requires_global_when_credentials_exist() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = |proxy: Option<&str>| ProviderRefreshConfig {
-        auth_dir: Some(dir.path().to_path_buf()),
+        xai_auth_dir: Some(dir.path().to_path_buf()),
         proxy_url: proxy.map(Into::into),
         ..Default::default()
     };
     // 空目录:不需要全局代理
     cfg(None).validate_oauth_proxy().unwrap();
-    let cred = dir.path().join("antigravity-a.json");
-    std::fs::write(&cred, r#"{"refresh_token":"r","disabled":true}"#).unwrap();
+    let cred = dir.path().join("xai-a.json");
+    std::fs::write(
+        &cred,
+        r#"{"access_token":"a","refresh_token":"r","disabled":true}"#,
+    )
+    .unwrap();
     cfg(None).validate_oauth_proxy().unwrap();
-    std::fs::write(&cred, r#"{"refresh_token":"r"}"#).unwrap();
+    std::fs::write(&cred, r#"{"access_token":"a","refresh_token":"r"}"#).unwrap();
     let err = cfg(None).validate_oauth_proxy().unwrap_err().to_string();
     assert!(err.contains("未配置代理"), "{err}");
     assert!(cfg(Some("")).validate_oauth_proxy().is_err());
@@ -1547,13 +1537,13 @@ fn test_validate_oauth_proxy_requires_global_when_credentials_exist() {
         .unwrap();
 }
 
-/// /reload:目录有 Antigravity 凭证而全局代理缺失 → 不发布,保留旧快照。
+/// /reload:目录有 OAuth 凭证而全局代理缺失 → 不发布,保留旧快照。
 #[tokio::test]
 async fn test_reload_rejects_oauth_credentials_without_proxy() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
-        dir.path().join("antigravity-a.json"),
-        r#"{"refresh_token":"r"}"#,
+        dir.path().join("xai-a.json"),
+        r#"{"access_token":"a","refresh_token":"r"}"#,
     )
     .unwrap();
     let auth_dir = dir.path().to_path_buf();
@@ -1563,11 +1553,10 @@ async fn test_reload_rejects_oauth_credentials_without_proxy() {
         Box::pin(async move {
             Ok(ReloadData {
                 refresh: ProviderRefreshConfig {
-                    auth_dir: Some(auth_dir),
+                    xai_auth_dir: Some(auth_dir),
                     ..Default::default()
                 },
                 providers: vec![],
-                antigravity_load_failed: false,
                 payload_rules: vec![],
                 normalize: NormalizeConfig {
                     enabled: true,
@@ -1581,7 +1570,6 @@ async fn test_reload_rejects_oauth_credentials_without_proxy() {
                 },
                 secret: None,
                 proxy_url: None,
-                antigravity: None,
                 user_agents: test_user_agents(),
                 thinking_registry: Arc::new(vec![]),
             })
@@ -1602,115 +1590,6 @@ async fn test_reload_rejects_oauth_credentials_without_proxy() {
     assert_eq!(json["published"], false, "{json}");
     assert!(json["failed"].to_string().contains("未配置代理"), "{json}");
     assert_eq!(config.read().await.version, version, "旧快照保留");
-}
-
-/// reload 闭包:新 providers 为空(AG 未产出),`antigravity_load_failed` 区分拉取失败与没凭证。
-fn reload_with_ag_load_failed(failed: bool) -> ReloadFn {
-    Arc::new(move || {
-        Box::pin(async move {
-            Ok(ReloadData {
-                refresh: ProviderRefreshConfig::default(),
-                providers: vec![],
-                antigravity_load_failed: failed,
-                payload_rules: vec![],
-                normalize: NormalizeConfig {
-                    enabled: false,
-                    drift_detector: false,
-                    drift_tools_description: false,
-                },
-                logging: LoggingConfig {
-                    level: "info".into(),
-                    request_body: false,
-                    log_dir: None,
-                },
-                secret: None,
-                proxy_url: Some("direct".into()),
-                antigravity: None,
-                user_agents: test_user_agents(),
-                thinking_registry: Arc::new(vec![]),
-            })
-        })
-    })
-}
-
-/// 当前快照追加一个 AG provider(模拟后台注入已就绪)
-async fn state_with_ag_provider() -> AppState {
-    let state = mock_state();
-    let ag: Vec<ProviderConfig> = yaml_serde::from_str(
-        r#"
-- name: antigravity-test
-  protocol: antigravity
-  base_url: "https://ag.example.com"
-  key: ya29.test
-  proxy_url: "http://old-proxy.invalid:8080"
-  metadata:
-    credential_path: /tmp/antigravity-test.json
-  models:
-    - name: gemini-4-pro
-      alias: gemini-4-pro
-"#,
-    )
-    .unwrap();
-    {
-        let mut guard = state.config.write().await;
-        let mut providers = guard.providers.clone();
-        providers.extend(ag);
-        *guard = Arc::new(ConfigSnapshot {
-            version: guard.version,
-            providers,
-            payload_rules: vec![],
-            runtime: guard.runtime.clone(),
-            refresh: ProviderRefreshConfig::default(),
-        });
-    }
-    state
-}
-
-/// AG 有凭证但拉取全失败:reload 沿用当前快照的 AG providers,不置空 AG 路由
-#[tokio::test]
-async fn test_reload_keeps_ag_providers_when_ag_load_failed() {
-    let mut state = state_with_ag_provider().await;
-    state.reload = reload_with_ag_load_failed(true);
-    let result = crate::http::handlers::reload::reload_now(&state)
-        .await
-        .unwrap_or_else(|e| panic!("{}", e.err));
-    assert!(result.published);
-    let snapshot = state.config.read().await;
-    let ag: Vec<_> = snapshot
-        .providers
-        .iter()
-        .filter(|p| p.protocol == Protocol::Antigravity)
-        .collect();
-    assert_eq!(ag.len(), 1, "拉取失败应保留旧 AG provider");
-    assert_eq!(ag[0].models[0].alias, "gemini-4-pro");
-    assert_eq!(
-        ag[0].proxy_url.as_deref(),
-        Some("direct"),
-        "沿用时换成新全局代理"
-    );
-    assert!(
-        snapshot.providers.iter().all(|p| p.name != "test-claude"),
-        "非 AG providers 仍按新配置替换"
-    );
-}
-
-/// AG 没凭证(NoCredentials):reload 照常移除 AG providers
-#[tokio::test]
-async fn test_reload_drops_ag_providers_when_no_credentials() {
-    let mut state = state_with_ag_provider().await;
-    state.reload = reload_with_ag_load_failed(false);
-    let result = crate::http::handlers::reload::reload_now(&state)
-        .await
-        .unwrap_or_else(|e| panic!("{}", e.err));
-    assert!(result.published);
-    let snapshot = state.config.read().await;
-    assert!(
-        snapshot
-            .providers
-            .iter()
-            .all(|p| p.protocol != Protocol::Antigravity),
-        "没凭证应移除 AG provider"
-    );
 }
 
 /// 上游等待释放信号时 reload 必须完成,不能依赖固定延迟制造并发窗口。
@@ -1822,42 +1701,6 @@ async fn test_config_snapshot_is_the_only_request_configuration() {
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["data"], json!([]), "删除的 provider 不得从旧镜像复活");
-}
-
-/// 实际 reload 完成后，旧后台结果不得恢复已删除的 provider。
-#[tokio::test]
-async fn test_config_snapshot_version_guards_against_stale_injection() {
-    let state = mock_state();
-    let old = Arc::clone(&*state.config.read().await);
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let config = state.config.clone();
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(async move {
-        ready_tx.send(()).unwrap();
-        release_rx.await.unwrap();
-        publish_refreshed_providers(&config, old.version, old.providers.clone())
-            .await
-            .unwrap()
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(2), ready_rx)
-        .await
-        .unwrap()
-        .unwrap();
-    let _ = handle_reload(axum::extract::State(state.clone()))
-        .await
-        .unwrap();
-    release_tx.send(()).unwrap();
-    assert!(
-        !tokio::time::timeout(std::time::Duration::from_secs(2), tasks.join_next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-    );
-    let current = state.config.read().await;
-    assert_eq!(current.version, 2);
-    assert!(current.providers.is_empty());
 }
 
 // ── to_anthropic_error 上游错误透传 ─────────────────────────────────
@@ -1974,28 +1817,11 @@ fn upstream_error_type_falls_back_by_status() {
     assert_eq!(out["error"]["type"], "invalid_request_error");
 }
 
-const AG_429_RETRY_INFO: &str = r#"{"error":{"code":429,"message":"exhausted","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"29.2s"}]}}"#;
-const AG_503_CAPACITY_RETRY_INFO: &str = r#"{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"17s"}]}}"#;
+const GOOGLE_429_RETRY_INFO: &str = r#"{"error":{"code":429,"message":"exhausted","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"29.2s"}]}}"#;
 
 /// 单 base_url provider 回 429(可选 Retry-After 头),返回客户端看到的 retry-after
 async fn retry_after_for_429(
     protocol: &str,
-    upstream_retry_after: Option<&'static str>,
-) -> Option<String> {
-    retry_after_for_status(
-        protocol,
-        StatusCode::TOO_MANY_REQUESTS,
-        AG_429_RETRY_INFO,
-        upstream_retry_after,
-    )
-    .await
-}
-
-/// 单 base_url provider 回指定状态与 body(可选 Retry-After 头),返回客户端看到的 retry-after
-async fn retry_after_for_status(
-    protocol: &str,
-    status: StatusCode,
-    body: &'static str,
     upstream_retry_after: Option<&'static str>,
 ) -> Option<String> {
     let server =
@@ -2005,7 +1831,11 @@ async fn retry_after_for_status(
             if let Some(ra) = upstream_retry_after {
                 headers.insert(header::RETRY_AFTER, ra.parse().unwrap());
             }
-            (status, headers, body)
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                GOOGLE_429_RETRY_INFO,
+            )
         }))
         .await;
     let state = mock_state();
@@ -2018,57 +1848,23 @@ async fn retry_after_for_status(
         .providers
         .push(provider);
     let resp = post_test_request(state, "/v1/messages", "rl").await;
-    assert_eq!(resp.status(), status);
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     resp.headers()
         .get(header::RETRY_AFTER)
         .map(|v| v.to_str().unwrap().to_owned())
 }
 
 #[tokio::test]
-async fn antigravity_429_body_retry_info_fills_retry_after() {
-    // AG 429 无头:按 body RetryInfo 29.2s 向上取整为 30
+async fn gemini_429_upstream_retry_after_header_passes_through() {
     assert_eq!(
-        retry_after_for_429("antigravity", None).await.as_deref(),
-        Some("30")
-    );
-}
-
-#[tokio::test]
-async fn antigravity_429_upstream_header_wins_over_body() {
-    assert_eq!(
-        retry_after_for_429("antigravity", Some("7"))
-            .await
-            .as_deref(),
+        retry_after_for_429("gemini", Some("7")).await.as_deref(),
         Some("7")
     );
 }
 
 #[tokio::test]
-async fn antigravity_503_capacity_retry_info_fills_retry_after() {
-    // 对齐 CPA ae3d80f7:503 MODEL_CAPACITY_EXHAUSTED 同样按 body RetryInfo 补 Retry-After
-    let ag = |ra| {
-        retry_after_for_status(
-            "antigravity",
-            StatusCode::SERVICE_UNAVAILABLE,
-            AG_503_CAPACITY_RETRY_INFO,
-            ra,
-        )
-    };
-    assert_eq!(ag(None).await.as_deref(), Some("17"));
-    assert_eq!(ag(Some("45")).await.as_deref(), Some("45"));
-    let gemini = retry_after_for_status(
-        "gemini",
-        StatusCode::SERVICE_UNAVAILABLE,
-        AG_503_CAPACITY_RETRY_INFO,
-        None,
-    )
-    .await;
-    assert_eq!(gemini, None);
-}
-
-#[tokio::test]
-async fn non_antigravity_429_body_delay_not_used() {
-    // 只对 Antigravity 生效(CPA 仅 antigravity executor 调 ParseRetryDelay)
+async fn gemini_429_body_retry_info_not_used_for_retry_after() {
+    // 只透传上游 Retry-After 头,不从 body RetryInfo 推断
     assert_eq!(retry_after_for_429("gemini", None).await, None);
 }
 

@@ -34,11 +34,6 @@ pub(crate) async fn read_inbound_body(body: axum::body::Body) -> Result<Bytes, A
         })
 }
 
-/// 截到至多 `max` 字节;落在多字节字符中间时回退到前一个字符边界
-pub(crate) fn truncate_at_char_boundary(s: &str, max: usize) -> &str {
-    &s[..s.floor_char_boundary(max)]
-}
-
 /// 有界读取结果:truncated 表示超过上限,已停止读取并保留前 limit 字节
 #[derive(Debug)]
 pub(crate) struct BoundedBody {
@@ -355,14 +350,6 @@ mod tests {
             assert!(err.err.to_string().contains("停顿"));
             assert_eq!(err.into_response().status(), status);
         }
-    }
-
-    #[test]
-    fn truncate_at_char_boundary_backs_off_inside_multibyte_char() {
-        assert_eq!(truncate_at_char_boundary("abc", 200), "abc");
-        // "a" + "中"(3 字节):上限 2 落在字符中间 → 回退到 1
-        assert_eq!(truncate_at_char_boundary("a中", 2), "a");
-        assert_eq!(truncate_at_char_boundary("a中", 4), "a中");
     }
 
     #[tokio::test]

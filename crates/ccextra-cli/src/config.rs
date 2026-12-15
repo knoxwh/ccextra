@@ -4,8 +4,8 @@ use anyhow::Result;
 use ccextra_core::route::ProviderConfig;
 use ccextra_core::secret::looks_like_bcrypt;
 use ccextra_server::http::{LoggingConfig, NormalizeConfig, PayloadRule};
-use ccextra_server::upstream::AntigravityConfig;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use std::fs;
 
 #[derive(Debug, Deserialize)]
@@ -18,21 +18,12 @@ pub struct Config {
     /// 入口 secret key(可选);配置后 /v1/messages(含 count_tokens)与 /v1/models 需 x-api-key 或 Bearer 匹配
     #[serde(default)]
     pub secret_key: Option<String>,
-    /// Antigravity 凭证目录(可选);默认配置文件旁 `.cache/antigravity`
-    #[serde(default)]
-    pub auth_dir: Option<String>,
     /// xAI 凭证目录(可选);默认配置文件旁 `.cache/xai`
     #[serde(default)]
     pub xai_auth_dir: Option<String>,
     /// Codex 凭证目录(可选);默认配置文件旁 `.cache/codex`
     #[serde(default)]
     pub codex_auth_dir: Option<String>,
-    /// Antigravity 连接池配置(可选);缺省启用连接池,`enabled: false` 为短连接
-    #[serde(default)]
-    pub antigravity: Option<AntigravityConfig>,
-    /// Antigravity 模型白名单(可选);glob 或精确名,缺省/空 = 全量
-    #[serde(default)]
-    pub antigravity_models: Option<Vec<String>>,
     /// User-Agent 覆盖(可选);缺失时用默认值
     #[serde(default)]
     pub user_agents: Option<UserAgents>,
@@ -43,6 +34,13 @@ pub struct Config {
     /// 仅 service.sh 读取以决定是否管理该实例;不改变本进程任何行为,/reload 不生效
     #[serde(default, deserialize_with = "de_on_off")]
     pub official_instance: bool,
+    /// 已移除的 Antigravity 配置项:只为识别旧配置并告警,内容忽略
+    #[serde(default, rename = "auth_dir")]
+    removed_auth_dir: Option<IgnoredAny>,
+    #[serde(default, rename = "antigravity")]
+    removed_antigravity: Option<IgnoredAny>,
+    #[serde(default, rename = "antigravity_models")]
+    removed_antigravity_models: Option<IgnoredAny>,
 }
 
 /// `official_instance` 取值:`on`/`off` 或 bool;其他值(含空值)报错
@@ -78,8 +76,9 @@ pub struct UserAgents {
     pub codex_tui: Option<String>,
     /// Grok CLI 版本号,默认 "1.0.46"(完整交互式 UA 运行时拼接 os/arch)
     pub grok_version: Option<String>,
-    /// Antigravity hub UA,默认与 antigravity::constants::REQUEST_UA 同源
-    pub antigravity: Option<String>,
+    /// 已移除的 Antigravity UA:只为识别旧配置并告警,内容忽略
+    #[serde(default, rename = "antigravity")]
+    removed_antigravity: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,6 +91,27 @@ pub struct ServerConfig {
 }
 
 impl Config {
+    /// 旧配置里残留的 Antigravity 配置项(已移除、被忽略);调用方负责告警
+    pub fn removed_antigravity_keys(&self) -> Vec<&'static str> {
+        [
+            (self.removed_auth_dir.is_some(), "auth_dir"),
+            (self.removed_antigravity.is_some(), "antigravity"),
+            (
+                self.removed_antigravity_models.is_some(),
+                "antigravity_models",
+            ),
+            (
+                self.user_agents
+                    .as_ref()
+                    .is_some_and(|ua| ua.removed_antigravity.is_some()),
+                "user_agents.antigravity",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(present, key)| present.then_some(key))
+        .collect()
+    }
+
     pub fn load(path: &str) -> Result<Self> {
         let content = fs::read_to_string(path)?;
         let mut config: Config = yaml_serde::from_str(&content)?;
@@ -374,6 +394,73 @@ models_file: "custom-models.json"
         file.write_all(yaml.as_bytes()).unwrap();
         let config = Config::load(file.path().to_str().unwrap()).unwrap();
         assert_eq!(config.models_file.as_deref(), Some("custom-models.json"));
+        assert!(config.removed_antigravity_keys().is_empty());
+    }
+
+    /// 旧配置残留的 Antigravity 项仍可加载(内容忽略),并被识别出来供告警
+    #[test]
+    fn test_load_reports_removed_antigravity_keys() {
+        let yaml = r#"
+server:
+  host: "127.0.0.1"
+  port: 8222
+providers: []
+normalize:
+  enabled: true
+  drift_detector: false
+logging:
+  level: info
+  request_body: false
+auth_dir: ".cache/antigravity"
+antigravity:
+  connection-pool:
+    enabled: true
+antigravity_models:
+  - "gemini-*"
+user_agents:
+  claude_cli: "claude-cli/2.1.319"
+  antigravity: "antigravity/hub/2.10.0 darwin/arm64"
+"#;
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(yaml.as_bytes()).unwrap();
+        let config = Config::load(file.path().to_str().unwrap()).unwrap();
+        assert_eq!(
+            config.removed_antigravity_keys(),
+            vec![
+                "auth_dir",
+                "antigravity",
+                "antigravity_models",
+                "user_agents.antigravity"
+            ]
+        );
+    }
+
+    /// 旧的 antigravity 协议 provider 直接报错(协议已不存在),不静默丢路由
+    #[test]
+    fn test_load_rejects_antigravity_protocol_provider() {
+        let yaml = r#"
+server:
+  host: "127.0.0.1"
+  port: 8222
+providers:
+  - name: ag
+    protocol: antigravity
+    base_url: https://example.com
+    key: k
+    models:
+      - name: m1
+        alias: a1
+normalize:
+  enabled: true
+  drift_detector: false
+logging:
+  level: info
+  request_body: false
+"#;
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(yaml.as_bytes()).unwrap();
+        let err = Config::load(file.path().to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("antigravity"), "{err}");
     }
 
     #[test]

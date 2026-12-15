@@ -9,9 +9,8 @@ use ccextra_core::cache_stabilization::{
     DriftApiKind, DriftObserveOptions, maybe_observe_request_drift_with, observe_cache_usage,
 };
 use ccextra_core::convert::{
-    clamp_passthrough_effort, convert_passthrough, convert_to_antigravity_with,
-    convert_to_gemini_with_registry, convert_to_openai_chat_with, convert_to_openai_responses_with,
-    is_antigravity_thought_signature_invalid, is_kimi_thinking_replay_model,
+    clamp_passthrough_effort, convert_passthrough, convert_to_gemini_with_registry,
+    convert_to_openai_chat_with, convert_to_openai_responses_with, is_kimi_thinking_replay_model,
     is_thinking_signature_invalid, kimi_thinking_replay_model_family, sanitize_gpt_reasoning_items,
     sanitize_openai_chat_after_payload, sanitize_passthrough_prompt,
     trim_encrypted_reasoning_items,
@@ -21,9 +20,7 @@ use ccextra_core::normalize::{
 };
 use ccextra_core::prompt_cache::inject_prompt_cache_key;
 use ccextra_core::route::{Protocol, resolve_route};
-use ccextra_core::session::{
-    extract_claude_code_agent_id, extract_claude_code_session, extract_claude_code_thread,
-};
+use ccextra_core::session::{extract_claude_code_session, extract_claude_code_thread};
 use futures::StreamExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -33,10 +30,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::http::auth::check_secret;
 use crate::http::claude_relay::{claude_inbound_user_agent, claude_passthrough_headers};
 use crate::http::error::{AppError, to_anthropic_error, to_google_anthropic_error};
-use crate::http::retry::{parse_google_retry_delay, parse_retry_after, retry_after_header_secs};
+use crate::http::retry::parse_retry_after;
 use crate::http::{AppState, PayloadRule};
 use crate::sse::SseStreamPin;
-use crate::sse::antigravity_replay_cache::AgStreamReplayExtractor;
 use crate::sse::kimi_thinking_replay_cache::KimiStreamReplayExtractor;
 use crate::sse::replay_cache::StreamReplayExtractor;
 use crate::upstream::{UpstreamResponse, is_gpt_model, is_grok_model};
@@ -153,54 +149,11 @@ pub(crate) fn inbound_headers_json(headers: &HeaderMap) -> Value {
     Value::Object(map)
 }
 
-/// AG replay 账本是否因上游错误清理（逐字对齐 CPA
-/// clearAntigravityReasoningReplayOnInvalidSignature：仅 status == 400，body 小写后含
-/// thoughtsignature / thought_signature / signature）。只用于 AG 账本，不影响其它协议的签名门禁。
-fn should_clear_ag_replay_on_error(protocol: Protocol, status: u16, body: &[u8]) -> bool {
-    matches!(protocol, Protocol::Antigravity)
-        && status == 400
-        && is_antigravity_thought_signature_invalid(body)
-}
-
-/// AG 403 是否为封号(对齐 CPA parseAntigravityTOSViolation:`error.code == 403`、
-/// `error.status == PERMISSION_DENIED`、`error.details[]` 含 ErrorInfo `reason == TOS_VIOLATION`,
-/// 后两者忽略大小写与首尾空白)。命中返回申诉链接,按 CPA redactTOSAppealURL 截掉 `?` / `#`
-/// 之后的部分(防签名 / 跟踪参数进日志);无链接为空串。
-fn antigravity_tos_violation_appeal_url(body: &[u8]) -> Option<String> {
-    let v: Value = serde_json::from_slice(body).ok()?;
-    let err = v.get("error")?;
-    if err.get("code").and_then(Value::as_i64) != Some(403)
-        || !err
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("PERMISSION_DENIED"))
-    {
-        return None;
-    }
-    err.get("details")?.as_array()?.iter().find_map(|d| {
-        let is_tos = d.get("@type").and_then(Value::as_str)
-            == Some("type.googleapis.com/google.rpc.ErrorInfo")
-            && d.get("reason")
-                .and_then(Value::as_str)
-                .is_some_and(|r| r.trim().eq_ignore_ascii_case("TOS_VIOLATION"));
-        is_tos.then(|| {
-            let url = d
-                .pointer("/metadata/appeal_url")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            url.split(['?', '#']).next().unwrap_or("").to_string()
-        })
-    })
-}
-
-/// 流式响应旁路提取 replay 的作用域;按协议互斥(Responses / Antigravity / Kimi)
+/// 流式响应旁路提取 replay 的作用域;按协议互斥(Responses / Kimi)
 enum ReplayTap {
     None,
     /// (cache, key, request_fingerprint)
     Responses(crate::sse::replay_cache::ReplayCache, String, String),
-    /// 已按外发 request 构造的提取器(借用 request,不深拷贝):提交走 ReplaceIfUnchanged(snapshot)
-    Antigravity(Box<AgStreamReplayExtractor>),
     /// Kimi thinking:(cache, key, replay_applied)
     Kimi(
         crate::sse::kimi_thinking_replay_cache::KimiThinkingReplayCache,
@@ -209,11 +162,10 @@ enum ReplayTap {
     ),
 }
 
-/// 每个上游 SSE 字节块喂给 replay 提取器;`None` 表示上游干净 EOF
-/// (读错误或客户端取消时不会收到 `None`)
-type ReplayPush = Box<dyn FnMut(Option<&[u8]>) + Send>;
+/// 每个上游 SSE 字节块喂给 replay 提取器
+type ReplayPush = Box<dyn FnMut(&[u8]) + Send>;
 
-/// Gemini/AG 响应侧回剥占位 tool args 只读原始请求的 tools;
+/// Gemini 响应侧回剥占位 tool args 只读原始请求的 tools;
 /// 快照仅保留 tools,避免长会话全量 body 深克隆。
 fn tools_only_snapshot(body: &Value) -> Value {
     let mut snapshot = serde_json::Map::new();
@@ -227,18 +179,16 @@ struct RelayParams {
     protocol: Protocol,
     estimated_input_tokens: Option<usize>,
     tool_names: Option<Arc<HashMap<String, String>>>,
-    /// 转换前 Claude 请求 tools 快照(Gemini/AG 响应用来回剥占位 tool args)
+    /// 转换前 Claude 请求 tools 快照(Gemini 响应用来回剥占位 tool args)
     original_claude_request: Option<Arc<Value>>,
     replay_tap: ReplayTap,
-    signature_model: Option<Arc<str>>,
     /// 客户端入站 model 别名(Responses message_start 预填)
     inbound_model: Option<Arc<str>>,
     token_scope: Option<crate::http::session_tokens::TokenCacheScope>,
     drift_usage_scope: Option<crate::http::session_tokens::DriftUsageScope>,
 }
 
-/// 按协议旁路提取 replay：Responses 用 StreamReplayExtractor；
-/// Antigravity 用 AgStreamReplayExtractor（thoughtSignature 账本）。
+/// 按协议旁路提取 replay：Responses 用 StreamReplayExtractor；Kimi 用 KimiStreamReplayExtractor。
 fn relay_with_replay_tap<S>(stream: S, params: RelayParams) -> SseStreamPin
 where
     S: futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
@@ -254,39 +204,23 @@ where
         ReplayTap::None => Box::new(|_| {}),
         ReplayTap::Responses(cache, key, request_fingerprint) => {
             let mut extractor = StreamReplayExtractor::new(cache, key, request_fingerprint);
-            Box::new(move |bytes| bytes.into_iter().for_each(|b| extractor.push(b)))
+            Box::new(move |bytes| extractor.push(bytes))
         }
-        // 干净 EOF:无 finishReason 的完整流也提交账本(对齐 CPA 7fa46e9d)
-        ReplayTap::Antigravity(mut extractor) => Box::new(move |bytes| match bytes {
-            Some(bytes) => extractor.push(bytes),
-            None => extractor.finish_clean_eof(),
-        }),
         ReplayTap::Kimi(cache, key, applied) => {
             let mut extractor = KimiStreamReplayExtractor::new(cache, key, applied);
-            Box::new(move |bytes| bytes.into_iter().for_each(|b| extractor.push(b)))
+            Box::new(move |bytes| extractor.push(bytes))
         }
     };
-    // 上游读到结尾且途中无读错误才发 `None`;客户端取消时流被提前丢弃,不会走到结尾
-    let stream = async_stream::stream! {
-        let mut stream = Box::pin(stream);
-        let mut failed = false;
-        while let Some(item) = stream.next().await {
-            match &item {
-                Ok(bytes) => push(Some(bytes)),
-                Err(_) => failed = true,
-            }
-            yield item;
+    let stream = stream.inspect(move |item| {
+        if let Ok(bytes) = item {
+            push(bytes);
         }
-        if !failed {
-            push(None);
-        }
-    };
+    });
     crate::sse::relay(
         params.protocol,
         stream,
         params.estimated_input_tokens,
         params.tool_names,
-        params.signature_model,
         params.original_claude_request,
         params.inbound_model.as_deref(),
     )
@@ -336,7 +270,6 @@ fn prepend_sse_frame(first: Result<Bytes, std::io::Error>, rest: SseStreamPin) -
 /// `path` 为扫描到的凭证文件实际路径。
 #[derive(Debug, Clone)]
 pub(crate) enum OAuthRefreshTarget {
-    Antigravity { path: String },
     Codex { path: String },
     Xai { path: String },
 }
@@ -352,8 +285,6 @@ pub(crate) struct PreparedMessageRequest {
     /// 本轮实际生效的 base_url(多 URL 轮转后记录;内部重试用它,不倒退回 `[0]`)
     pub active_base_url: Option<String>,
     pub upstream_key: String,
-    /// Antigravity 连接池 scope 用 refresh_token（稳定跨 access 刷新）；其它协议为 None
-    pub pool_refresh_token: Option<String>,
     pub upstream_proxy: Option<String>,
     /// 可刷新的 OAuth 订阅凭证;API key provider 为 None
     pub oauth_refresh: Option<OAuthRefreshTarget>,
@@ -365,11 +296,10 @@ pub(crate) struct PreparedMessageRequest {
     pub inbound_query: Option<String>,
     pub estimated_input_tokens: Option<usize>,
     pub tool_names: Option<Arc<HashMap<String, String>>>,
-    /// 转换前 Claude 请求 tools 快照(仅 Gemini/AG;响应用来回剥占位 tool args)
+    /// 转换前 Claude 请求 tools 快照(仅 Gemini;响应用来回剥占位 tool args)
     pub original_claude_request: Option<Arc<Value>>,
-    /// 按协议互斥的响应侧 replay 作用域(Responses / Antigravity / Kimi)
+    /// 按协议互斥的响应侧 replay 作用域(Responses / Kimi)
     pub replay: ReplayScope,
-    pub signature_model: Option<Arc<str>>,
     /// 客户端入站 model 别名(body.model 路由前;Responses 回包 message_start 预填)
     pub inbound_model: Arc<str>,
     pub token_scope: Option<crate::http::session_tokens::TokenCacheScope>,
@@ -379,18 +309,13 @@ pub(crate) struct PreparedMessageRequest {
     pub unfit_generation: u64,
 }
 
-/// 按协议互斥的响应侧 replay 作用域(Responses / Antigravity / Kimi)
+/// 按协议互斥的响应侧 replay 作用域(Responses / Kimi)
 pub(crate) enum ReplayScope {
     None,
     Responses {
         cache: crate::sse::replay_cache::ReplayCache,
         key: String,
         fingerprint: String,
-    },
-    Antigravity {
-        cache: crate::sse::antigravity_replay_cache::AgReplayCache,
-        key: String,
-        snapshot: crate::sse::antigravity_replay_cache::AgReplaySnapshot,
     },
     Kimi {
         cache: crate::sse::kimi_thinking_replay_cache::KimiThinkingReplayCache,
@@ -400,16 +325,16 @@ pub(crate) enum ReplayScope {
 }
 
 impl ReplayScope {
-    /// 401 / unfit 重试前失效缓存(AG 账本不清:对齐 CPA,仅 400 无效 signature 清理)
+    /// 401 / unfit 重试前失效缓存
     fn invalidate_for_retry(&self) {
         match self {
             Self::Responses { cache, key, .. } => cache.invalidate(key),
             Self::Kimi { cache, key, .. } => cache.invalidate(key),
-            Self::None | Self::Antigravity { .. } => {}
+            Self::None => {}
         }
     }
 
-    fn stream_tap(&self, body_json: &Value) -> ReplayTap {
+    fn stream_tap(&self) -> ReplayTap {
         match self {
             Self::None => ReplayTap::None,
             Self::Responses {
@@ -417,19 +342,6 @@ impl ReplayScope {
                 key,
                 fingerprint,
             } => ReplayTap::Responses(cache.clone(), key.clone(), fingerprint.clone()),
-            Self::Antigravity {
-                cache,
-                key,
-                snapshot,
-            } => {
-                let empty = Value::Object(Default::default());
-                ReplayTap::Antigravity(Box::new(AgStreamReplayExtractor::new(
-                    cache.clone(),
-                    key.clone(),
-                    snapshot.clone(),
-                    body_json.get("request").unwrap_or(&empty),
-                )))
-            }
             Self::Kimi {
                 cache,
                 key,
@@ -528,9 +440,6 @@ pub(crate) async fn prepare_message_request(
     let mut original_claude_request: Option<Arc<Value>> = None;
     let mut request_fingerprint = String::new();
     let mut kimi_replay_applied = false;
-    // AG thoughtSignature 账本 key：读（注入）与写（响应提交）共用同一值
-    let mut ag_replay_key: Option<String> = None;
-    let mut ag_replay_snapshot = crate::sse::antigravity_replay_cache::AgReplaySnapshot::default();
 
     match route.protocol {
         Protocol::AnthropicOfficial => {
@@ -657,61 +566,11 @@ pub(crate) async fn prepare_message_request(
             let (gemini_body, short_to_original) = convert_to_gemini_with_registry(
                 &body_json,
                 &route.upstream_model,
-                ccextra_core::convert::gemini::SchemaFlavor::Gemini,
                 thinking_registry,
             );
             body_json = gemini_body;
             if !short_to_original.is_empty() {
                 tool_names = Some(Arc::new(short_to_original));
-            }
-        }
-        Protocol::Antigravity => {
-            original_claude_request = Some(Arc::new(tools_only_snapshot(&body_json)));
-            if ccextra_core::antigravity_uses_reasoning_replay(&route.upstream_model) {
-                // 对齐 CPA 85225381：账本按凭证隔离（优先 refresh_token 摘要，无则回退 key，原值不入 key / 日志）
-                let credential_scope = route
-                    .provider_config(providers)
-                    .map(ag_replay_credential_scope_for_provider)
-                    .unwrap_or_default();
-                ag_replay_key = cc_session.as_deref().map(|sess| {
-                    crate::sse::antigravity_replay_cache::ag_replay_session_key(
-                        &route.upstream_model,
-                        &credential_scope,
-                        sess,
-                        &extract_claude_code_agent_id(headers),
-                        &ccextra_core::convert::claude_replay_system_lane(&body_json),
-                    )
-                });
-            }
-            let project_id = {
-                let provider = route.provider_config(providers);
-                provider
-                    .and_then(|p| p.metadata.as_ref())
-                    .and_then(|m| m.get("project_id"))
-                    .map(|s| s.as_str())
-            };
-
-            let (antigravity_body, short_to_original) = convert_to_antigravity_with(
-                &body_json,
-                &route.upstream_model,
-                project_id,
-                thinking_registry,
-                cc_session.as_deref(),
-            );
-            body_json = antigravity_body;
-            if !short_to_original.is_empty() {
-                tool_names = Some(Arc::new(short_to_original));
-            }
-            if ccextra_core::antigravity_uses_reasoning_replay(&route.upstream_model) {
-                ag_replay_snapshot = apply_antigravity_reasoning_replay(
-                    state,
-                    &route,
-                    cc_session.as_deref(),
-                    ag_replay_key.as_deref(),
-                    original_claude_request.as_deref(),
-                    tool_names.as_deref(),
-                    &mut body_json,
-                )?;
             }
         }
     }
@@ -736,7 +595,6 @@ pub(crate) async fn prepare_message_request(
     let (
         upstream_base_urls,
         mut upstream_key,
-        mut pool_refresh_token,
         upstream_proxy,
         provider_prompt_cache_key,
         oauth_target,
@@ -745,37 +603,23 @@ pub(crate) async fn prepare_message_request(
             .provider_config(providers)
             .ok_or_else(|| AppError::new(anyhow::anyhow!("provider 未找到: {}", route.provider)))?;
         let meta = provider.metadata.as_ref();
-        let pool_refresh_token = if matches!(route.protocol, Protocol::Antigravity) {
-            meta.and_then(|m| m.get("refresh_token"))
-                .map(|s| s.as_str().trim().to_string())
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
-        let oauth_target = if matches!(route.protocol, Protocol::Antigravity) {
-            meta.and_then(|m| m.get("credential_path"))
+        let oauth_target = match meta
+            .and_then(|m| m.get("provider_type"))
+            .map(|s| s.as_str())
+        {
+            Some("xai") => meta
+                .and_then(|m| m.get("credential_path"))
                 .cloned()
-                .map(|path| OAuthRefreshTarget::Antigravity { path })
-        } else {
-            match meta
-                .and_then(|m| m.get("provider_type"))
-                .map(|s| s.as_str())
-            {
-                Some("xai") => meta
-                    .and_then(|m| m.get("credential_path"))
-                    .cloned()
-                    .map(|path| OAuthRefreshTarget::Xai { path }),
-                Some("codex") => meta
-                    .and_then(|m| m.get("credential_path"))
-                    .cloned()
-                    .map(|path| OAuthRefreshTarget::Codex { path }),
-                _ => None,
-            }
+                .map(|path| OAuthRefreshTarget::Xai { path }),
+            Some("codex") => meta
+                .and_then(|m| m.get("credential_path"))
+                .cloned()
+                .map(|path| OAuthRefreshTarget::Codex { path }),
+            _ => None,
         };
         (
             provider.base_urls().to_vec(),
             provider.key.clone(),
-            pool_refresh_token,
             provider.proxy_url.clone(),
             provider.prompt_cache_key,
             oauth_target,
@@ -790,14 +634,9 @@ pub(crate) async fn prepare_message_request(
     }
 
     // OAuth 订阅:运行时 token 校验与自动刷新;失败硬失败,不得继续打旧 token
-    let (oauth_refresh, codex_account_id) = ensure_oauth_credentials_fresh(
-        oauth_target,
-        upstream_proxy.as_deref(),
-        &mut upstream_key,
-        &mut pool_refresh_token,
-        &mut body_json,
-    )
-    .await?;
+    let (oauth_refresh, codex_account_id) =
+        ensure_oauth_credentials_fresh(oauth_target, upstream_proxy.as_deref(), &mut upstream_key)
+            .await?;
 
     // prompt_cache_key 注入
     if should_inject_prompt_cache_key(provider_prompt_cache_key, route.protocol, &outbound_model)
@@ -860,30 +699,19 @@ pub(crate) async fn prepare_message_request(
     let is_grok = is_grok_model(&outbound_model);
     let (session_id, thread_id) = if matches!(route.protocol, Protocol::OpenAiResponses) {
         (cc_session.as_deref(), extract_claude_code_thread(headers))
-    } else if (is_grok && matches!(route.protocol, Protocol::OpenAiChat))
-        || matches!(route.protocol, Protocol::Antigravity)
-    {
+    } else if is_grok && matches!(route.protocol, Protocol::OpenAiChat) {
         (cc_session.as_deref(), None)
     } else {
         (None, None)
     };
 
-    // 按协议互斥构造响应侧 replay 作用域(Responses / Antigravity / Kimi)
+    // 按协议互斥构造响应侧 replay 作用域(Responses / Kimi)
     let replay = match route.protocol {
         Protocol::OpenAiResponses => {
             session_id.map_or(ReplayScope::None, |s| ReplayScope::Responses {
                 cache: state.replay_cache.clone(),
                 key: format!("{}:{}", route.upstream_model, s),
                 fingerprint: request_fingerprint.clone(),
-            })
-        }
-        Protocol::Antigravity
-            if ccextra_core::antigravity_uses_reasoning_replay(&route.upstream_model) =>
-        {
-            ag_replay_key.map_or(ReplayScope::None, |key| ReplayScope::Antigravity {
-                cache: state.ag_replay_cache.clone(),
-                key,
-                snapshot: ag_replay_snapshot,
             })
         }
         Protocol::Claude if is_kimi_thinking_replay_model(&route.upstream_model) => {
@@ -899,9 +727,6 @@ pub(crate) async fn prepare_message_request(
         _ => ReplayScope::None,
     };
 
-    let signature_model: Option<Arc<str>> = matches!(route.protocol, Protocol::Antigravity)
-        .then(|| Arc::from(route.upstream_model.as_str()));
-
     let compress = extra_headers.contains_key("chatgpt-account-id");
     let encoded_body = crate::upstream::encode_request_body(route.protocol, &body_json, compress)
         .await
@@ -915,7 +740,6 @@ pub(crate) async fn prepare_message_request(
         upstream_base_urls,
         active_base_url: None,
         upstream_key,
-        pool_refresh_token,
         upstream_proxy,
         oauth_refresh,
         session_id: session_id.map(str::to_string),
@@ -930,7 +754,6 @@ pub(crate) async fn prepare_message_request(
         tool_names,
         original_claude_request,
         replay,
-        signature_model,
         inbound_model: Arc::from(model.as_str()),
         token_scope: session_id
             .map(|session| (Arc::clone(&state.last_input_tokens), session.to_string())),
@@ -945,8 +768,6 @@ async fn ensure_oauth_credentials_fresh(
     target: Option<OAuthRefreshTarget>,
     upstream_proxy: Option<&str>,
     upstream_key: &mut String,
-    pool_refresh_token: &mut Option<String>,
-    body_json: &mut Value,
 ) -> Result<(Option<OAuthRefreshTarget>, Option<String>), AppError> {
     let Some(target) = target else {
         return Ok((None, None));
@@ -954,27 +775,6 @@ async fn ensure_oauth_credentials_fresh(
     let mut codex_account_id: Option<String> = None;
 
     match &target {
-        OAuthRefreshTarget::Antigravity { path } => {
-            let fresh_cred = crate::antigravity::ensure_credential_fresh(
-                std::path::Path::new(path),
-                upstream_proxy,
-                None,
-            )
-            .await
-            .map_err(|e| {
-                AppError::unauthorized(format!("Antigravity 凭证刷新失败,拒绝使用旧 token: {e}"))
-            })?;
-            *upstream_key = fresh_cred.access_token;
-            if !fresh_cred.refresh_token.trim().is_empty() {
-                *pool_refresh_token = Some(fresh_cred.refresh_token);
-            }
-            // 对齐 CPA projectIDForRequest:缺 project 硬失败;发现结果写回出站 body
-            let pid = fresh_cred.project_id.trim();
-            if pid.is_empty() {
-                return Err(AppError::bad_request("antigravity auth missing project_id"));
-            }
-            body_json["project"] = serde_json::Value::String(pid.to_string());
-        }
         OAuthRefreshTarget::Xai { path } => {
             let fresh_cred = crate::xai::ensure_credential_fresh(
                 std::path::Path::new(path),
@@ -1123,115 +923,6 @@ async fn dump_upstream_request(
     .flatten();
     if dumped.is_none() {
         tracing::warn!(path = %log_path.display(), "上游请求诊断信息落盘失败");
-    }
-}
-
-/// Antigravity 账本凭证隔离摘要：优先取 `metadata.refresh_token`（跨 access 刷新稳定），
-/// 静态 key 配置无 refresh_token 时回退 `provider.key`；两者均空返回空串。
-fn ag_replay_credential_scope_for_provider(
-    provider: &ccextra_core::route::ProviderConfig,
-) -> String {
-    provider
-        .metadata
-        .as_ref()
-        .and_then(|m| m.get("refresh_token"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .or_else(|| Some(provider.key.trim()).filter(|s| !s.is_empty()))
-        .map(crate::sse::antigravity_replay_cache::ag_replay_credential_scope)
-        .unwrap_or_default()
-}
-
-/// Antigravity reasoning replay:有会话账本时注入并返回读账本快照;无会话仍做历史稳定 id 降级。
-/// 配对无效本地 400(对齐 CPA statusErr 400)。
-fn apply_antigravity_reasoning_replay(
-    state: &AppState,
-    route: &ccextra_core::route::RouteDecision,
-    cc_session: Option<&str>,
-    ag_replay_key: Option<&str>,
-    original_claude_request: Option<&Value>,
-    tool_names: Option<&HashMap<String, String>>,
-    body_json: &mut Value,
-) -> Result<crate::sse::antigravity_replay_cache::AgReplaySnapshot, AppError> {
-    // 工具表（对齐 CPA toolSchemas 来源：原始 Claude 请求）+ 上游短名映射
-    let replay_tools = ccextra_core::convert::AgReplayToolContext {
-        original_request: original_claude_request,
-        short_to_original: tool_names,
-    };
-    if let (Some(sess), Some(key)) = (cc_session, ag_replay_key) {
-        use crate::sse::antigravity_replay_cache::AgReplayApplyOutcome;
-        let (outcome, snapshot) = state.ag_replay_cache.apply_to_antigravity_body_with_tools(
-            key,
-            body_json,
-            replay_tools,
-        );
-        match outcome {
-            AgReplayApplyOutcome::Applied { items } => {
-                tracing::debug!(
-                    session = %sess,
-                    model = %route.upstream_model,
-                    items,
-                    "antigravity reasoning replay 已注入"
-                );
-            }
-            AgReplayApplyOutcome::Unchanged { items } => {
-                tracing::debug!(
-                    session = %sess,
-                    model = %route.upstream_model,
-                    items,
-                    "antigravity reasoning replay 账本未改写"
-                );
-            }
-            AgReplayApplyOutcome::Invalid { items } => {
-                tracing::warn!(
-                    session = %sess,
-                    model = %route.upstream_model,
-                    items,
-                    "antigravity reasoning replay 账本规范化失败，跳过注入"
-                );
-            }
-            AgReplayApplyOutcome::MissingRequest => {
-                tracing::warn!(
-                    session = %sess,
-                    model = %route.upstream_model,
-                    "antigravity reasoning replay 缺少 request 字段，跳过注入"
-                );
-            }
-            AgReplayApplyOutcome::RolledBack { items } => {
-                tracing::debug!(
-                    session = %sess,
-                    model = %route.upstream_model,
-                    items,
-                    "antigravity reasoning replay 破坏配对，已退回原始请求并按快照清账本"
-                );
-            }
-            AgReplayApplyOutcome::Miss => {
-                // 对齐 CPA：普通 miss 保持安静，避免每轮刷屏
-            }
-            AgReplayApplyOutcome::PairingInvalid { message } => {
-                // 对齐 CPA statusErr 400 → Claude invalid_request_error。每个 AG Gemini
-                // 族请求都校验；历史坏了时每轮同样 400，直到用户 rewind 或 /clear。
-                tracing::debug!(
-                    session = %sess,
-                    model = %route.upstream_model,
-                    "antigravity replay 历史配对无效，本地 400"
-                );
-                return Err(AppError::bad_request(message));
-            }
-        }
-        Ok(snapshot)
-    } else {
-        // 无会话：无账本，但历史稳定 id 仍须降级（对齐 CPA 兜底不依赖 scope）；
-        // 配对无效同样本地 400（见上，坏历史每轮重现）
-        if let Some(message) =
-            crate::sse::antigravity_replay_cache::prepare_antigravity_body_without_ledger(
-                body_json,
-                replay_tools,
-            )
-        {
-            return Err(AppError::bad_request(message));
-        }
-        Ok(Default::default())
     }
 }
 
@@ -1454,24 +1145,6 @@ async fn recover_upstream_error(
         }
     }
 
-    if !err.truncated
-        && should_clear_ag_replay_on_error(prepared.route.protocol, err.status.as_u16(), &err.bytes)
-    {
-        tracing::warn!(
-            protocol = ?prepared.route.protocol,
-            "antigravity thoughtSignature 无效,清空 replay 账本"
-        );
-        if let ReplayScope::Antigravity {
-            cache,
-            key,
-            snapshot,
-        } = &prepared.replay
-        {
-            // 对齐 CPA DeleteAntigravityReasoningReplayItemsIfUnchanged(scope.cacheSnapshot)
-            cache.invalidate_if_unchanged(key, snapshot);
-        }
-    }
-
     // Kimi：注入后仍 400/422 → 清账本（对齐 CPA shouldClearKimiThinkingReplayAfterError）
     if err.is_bad_request_body()
         && let ReplayScope::Kimi {
@@ -1503,18 +1176,6 @@ async fn recover_upstream_error(
         if let Some(ok) = err.retry(prepared, upstream_client, user_agents).await? {
             return Ok(Ok(ok));
         }
-    }
-
-    // AG 封号:只打告警,不改凭证状态(provider 名含邮箱,不入日志)
-    if !err.truncated
-        && err.status.as_u16() == 403
-        && matches!(prepared.route.protocol, Protocol::Antigravity)
-        && let Some(appeal_url) = antigravity_tos_violation_appeal_url(&err.bytes)
-    {
-        tracing::warn!(
-            appeal_url = %appeal_url,
-            "Antigravity 上游 403 TOS_VIOLATION,账号疑似被封,需申诉后恢复"
-        );
     }
 
     Ok(Err(build_upstream_error_response(
@@ -1553,7 +1214,7 @@ pub(crate) async fn deliver_response(
         build_sse_response(status, out)
     } else {
         let body_bytes = crate::limits::read_success_body_or_anthropic(upstream.body).await?;
-        // 成功 body 只解析一次,供 replay / AG / Kimi / drift / 协议转换复用
+        // 成功 body 只解析一次,供 replay / Kimi / drift / 协议转换复用
         let parsed: Option<Value> = serde_json::from_slice(&body_bytes).ok();
         if let Some(ref v) = parsed {
             observe_non_stream_success(prepared, v);
@@ -1589,7 +1250,7 @@ pub(crate) async fn deliver_response(
         }
         // 非 Claude 协议必须转换:converted 为 None 表示转换层无输出(非法 JSON、
         // 缺 choices/response 等形状问题),不得原样透传上游字节(客户端收到非 Anthropic
-        // 形状且状态码 200)。Gemini/AG 的 {"error":…} 由转换层产出空消息,不经此路径。
+        // 形状且状态码 200)。Gemini 的 {"error":…} 由转换层产出空消息,不经此路径。
         let payload = if !matches!(prepared.route.protocol, Protocol::Claude) {
             match converted.and_then(|out| serde_json::to_vec(&out).ok()) {
                 Some(bytes) => Bytes::from(bytes),
@@ -1669,7 +1330,6 @@ impl PreparedMessageRequest {
             extra_headers: &self.extra_headers,
             user_agents,
             inbound_user_agent: self.inbound_user_agent.as_deref(),
-            pool_refresh_token: self.pool_refresh_token.as_deref(),
             query: self.inbound_query.as_deref(),
         }
     }
@@ -1697,31 +1357,6 @@ impl PreparedMessageRequest {
         let rejected = self.upstream_key.clone();
         let proxy = self.upstream_proxy.as_deref();
         match target {
-            OAuthRefreshTarget::Antigravity { path } => {
-                let fresh = crate::antigravity::ensure_credential_fresh(
-                    std::path::Path::new(&path),
-                    proxy,
-                    Some(&rejected),
-                )
-                .await
-                .map_err(|e| {
-                    AppError::unauthorized(format!(
-                        "Antigravity 401 后刷新失败,拒绝使用旧 token: {e}"
-                    ))
-                })?;
-                self.upstream_key = fresh.access_token;
-                if !fresh.refresh_token.trim().is_empty() {
-                    self.pool_refresh_token = Some(fresh.refresh_token);
-                }
-                let pid = fresh.project_id.trim();
-                if pid.is_empty() {
-                    return Err(AppError::bad_request("antigravity auth missing project_id"));
-                }
-                // 与首跳 ensure_credential_fresh 一致:把新 project_id 写回出站 body
-                self.body_json["project"] = serde_json::Value::String(pid.to_string());
-                self.reencode_body().await?;
-                Ok(true)
-            }
             OAuthRefreshTarget::Codex { path } => {
                 let fresh = crate::codex::ensure_credential_fresh(
                     std::path::Path::new(&path),
@@ -1837,7 +1472,7 @@ pub async fn handle_messages(
     }
 }
 
-/// 非流成功旁路:Responses/AG/Kimi replay 落账与 drift cache usage 观测(只读响应)。
+/// 非流成功旁路:Responses/Kimi replay 落账与 drift cache usage 观测(只读响应)。
 fn observe_non_stream_success(prepared: &PreparedMessageRequest, v: &Value) {
     match &prepared.replay {
         ReplayScope::Responses {
@@ -1847,15 +1482,6 @@ fn observe_non_stream_success(prepared: &PreparedMessageRequest, v: &Value) {
         } if v.get("object").and_then(|o| o.as_str()) == Some("response") => {
             let wrapped = json!({"response": v});
             cache.store_from_completed(key, &wrapped, fingerprint);
-        }
-        ReplayScope::Antigravity {
-            cache,
-            key,
-            snapshot,
-        } => {
-            if let Some(request) = prepared.body_json.get("request") {
-                cache.store_from_response(key, snapshot, request, v);
-            }
         }
         ReplayScope::Kimi { cache, key, .. } => {
             cache.store_from_message_response(key, v);
@@ -1907,16 +1533,9 @@ fn record_non_stream_input_tokens(state: &AppState, prepared: &PreparedMessageRe
         let input_tokens = match prepared.route.protocol {
             Protocol::OpenAiChat => v.pointer("/usage/prompt_tokens").and_then(|t| t.as_i64()),
             Protocol::OpenAiResponses => v.pointer("/usage/input_tokens").and_then(|t| t.as_i64()),
-            Protocol::Gemini | Protocol::Antigravity => {
-                let inner = if prepared.route.protocol == Protocol::Antigravity {
-                    v.get("response").unwrap_or(v)
-                } else {
-                    v
-                };
-                inner
-                    .pointer("/usageMetadata/promptTokenCount")
-                    .and_then(|t| t.as_i64())
-            }
+            Protocol::Gemini => v
+                .pointer("/usageMetadata/promptTokenCount")
+                .and_then(|t| t.as_i64()),
             Protocol::Claude | Protocol::AnthropicOfficial => None,
         };
         if let Some(tokens) = input_tokens
@@ -1948,27 +1567,6 @@ fn convert_non_stream_success(prepared: &PreparedMessageRequest, v: &Value) -> O
             Some(convert_gemini_response(
                 v,
                 prepared.tool_names.as_deref().unwrap_or(&HashMap::new()),
-                None,
-                prepared.original_claude_request.as_deref(),
-            ))
-        }
-        Protocol::Antigravity => {
-            use ccextra_core::convert::convert_gemini_response;
-            let mut inner = v.get("response").cloned().unwrap_or_else(|| v.clone());
-            if inner.get("usageMetadata").is_none() {
-                let usage = inner
-                    .get("cpaUsageMetadata")
-                    .or_else(|| v.get("usageMetadata"))
-                    .or_else(|| v.get("cpaUsageMetadata"))
-                    .cloned();
-                if let Some(usage) = usage {
-                    inner["usageMetadata"] = usage;
-                }
-            }
-            Some(convert_gemini_response(
-                &inner,
-                prepared.tool_names.as_deref().unwrap_or(&HashMap::new()),
-                Some(prepared.route.upstream_model.as_str()),
                 prepared.original_claude_request.as_deref(),
             ))
         }
@@ -1981,7 +1579,7 @@ fn build_upstream_error_response(
     final_status: axum::http::StatusCode,
     final_bytes: &[u8],
     final_truncated: bool,
-    mut retry_after: Option<std::time::Duration>,
+    retry_after: Option<std::time::Duration>,
 ) -> Result<Response, AppError> {
     let body = if final_truncated {
         serde_json::to_vec(&json!({
@@ -1995,21 +1593,12 @@ fn build_upstream_error_response(
             }
         }))
         .unwrap_or_default()
-    } else if matches!(protocol, Protocol::Gemini | Protocol::Antigravity) {
+    } else if matches!(protocol, Protocol::Gemini) {
         // Google 输入 token 超限加 `prompt is too long: ` 前缀(对齐 CPA ff9339fe)
         to_google_anthropic_error(final_bytes, final_status)
     } else {
         to_anthropic_error(final_bytes, final_status)
     };
-    // Antigravity 429 / 503(容量不足)常不带 Retry-After 头,等待时长在 body 的 RetryInfo 等字段里;
-    // 上游头优先(对齐 CPA antigravity executor ParseRetryDelay / ae3d80f7)
-    if retry_after.is_none()
-        && matches!(final_status.as_u16(), 429 | 503)
-        && !final_truncated
-        && matches!(protocol, Protocol::Antigravity)
-    {
-        retry_after = parse_google_retry_delay(final_bytes).map(retry_after_header_secs);
-    }
     let mut builder = Response::builder()
         .status(final_status)
         .header(header::CONTENT_TYPE, "application/json");
@@ -2033,8 +1622,7 @@ fn build_stream_relay(
             estimated_input_tokens: prepared.estimated_input_tokens,
             tool_names: prepared.tool_names.clone(),
             original_claude_request: prepared.original_claude_request.clone(),
-            replay_tap: prepared.replay.stream_tap(&prepared.body_json),
-            signature_model: prepared.signature_model.clone(),
+            replay_tap: prepared.replay.stream_tap(),
             inbound_model: Some(Arc::clone(&prepared.inbound_model)),
             token_scope: prepared.token_scope.clone(),
             drift_usage_scope: prepared.drift_usage_scope.clone(),
@@ -2070,7 +1658,7 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    /// 对齐 CPA ff9339fe:仅 Gemini / Antigravity 车道把输入 token 超限归一为 prompt is too long
+    /// 对齐 CPA ff9339fe:仅 Gemini 车道把输入 token 超限归一为 prompt is too long
     #[tokio::test]
     async fn google_token_exceeded_prefix_only_on_google_protocols() {
         let msg = "The input token count (1050377) exceeds the maximum number of tokens allowed (1048576).";
@@ -2078,10 +1666,8 @@ mod tests {
             &json!({"error": {"code": 400, "message": msg, "status": "INVALID_ARGUMENT"}}),
         )
         .unwrap();
-        for protocol in [Protocol::Gemini, Protocol::Antigravity] {
-            let v = error_response_json(protocol, &body).await;
-            assert_eq!(v["error"]["message"], format!("prompt is too long: {msg}"));
-        }
+        let v = error_response_json(Protocol::Gemini, &body).await;
+        assert_eq!(v["error"]["message"], format!("prompt is too long: {msg}"));
         for protocol in [
             Protocol::OpenAiChat,
             Protocol::OpenAiResponses,
@@ -2160,7 +1746,6 @@ mod tests {
             upstream_base_urls: vec!["https://example.invalid".into()],
             active_base_url: None,
             upstream_key: "tok".into(),
-            pool_refresh_token: None,
             upstream_proxy: None,
             oauth_refresh: None,
             session_id: None,
@@ -2172,7 +1757,6 @@ mod tests {
             tool_names: None,
             original_claude_request: None,
             replay: ReplayScope::None,
-            signature_model: None,
             inbound_model: Arc::from("gpt-test"),
             token_scope: None,
             drift_usage_scope: None,
@@ -2206,93 +1790,6 @@ mod tests {
             crate::http::access_log::access_line(None, 401, 3, 3),
             "access status=401 first_byte_ms=3 total_ms=3"
         );
-    }
-
-    /// AG 封号识别对齐 CPA parseAntigravityTOSViolation;申诉链接按 redactTOSAppealURL 脱敏。
-    #[test]
-    fn ag_tos_violation_detect_and_redact() {
-        let body = br#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"banned","details":[
-            {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION",
-             "metadata":{"appeal_url":" https://example.com/appeal?sig=abc#frag ","appeal_url_link_text":"Appeal"}}]}}"#;
-        assert_eq!(
-            antigravity_tos_violation_appeal_url(body).as_deref(),
-            Some("https://example.com/appeal")
-        );
-        // 大小写 / 空白归一;无 metadata → 空串
-        let no_url = br#"{"error":{"code":403,"status":" permission_denied ","details":[
-            {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"tos_violation"}]}}"#;
-        assert_eq!(
-            antigravity_tos_violation_appeal_url(no_url).as_deref(),
-            Some("")
-        );
-    }
-
-    #[test]
-    fn ag_tos_violation_rejects_other_errors() {
-        for body in [
-            // 普通 403
-            br#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[
-                {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#
-                .as_slice(),
-            // 429 配额(reason 偶然同名也不算)
-            br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[
-                {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}"#
-                .as_slice(),
-            // status 不对
-            br#"{"error":{"code":403,"status":"FORBIDDEN","details":[
-                {"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}"#
-                .as_slice(),
-            // @type 不是 ErrorInfo
-            br#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[
-                {"@type":"type.googleapis.com/google.rpc.Help","reason":"TOS_VIOLATION"}]}}"#
-                .as_slice(),
-            // 无 details / 非 JSON
-            br#"{"error":{"code":403,"status":"PERMISSION_DENIED"}}"#.as_slice(),
-            b"forbidden".as_slice(),
-        ] {
-            assert_eq!(
-                antigravity_tos_violation_appeal_url(body),
-                None,
-                "{}",
-                String::from_utf8_lossy(body)
-            );
-        }
-    }
-
-    /// AG 账本清理门禁对齐 CPA：仅 400；422 / 401 / 其它协议不清；含 "signature" 即命中。
-    #[test]
-    fn ag_replay_clear_gate_matches_cpa() {
-        let body = br#"{"error":{"message":"Corrupted thought signature."}}"#;
-        assert!(should_clear_ag_replay_on_error(
-            Protocol::Antigravity,
-            400,
-            body
-        ));
-        assert!(should_clear_ag_replay_on_error(
-            Protocol::Antigravity,
-            400,
-            b"signature mismatch"
-        ));
-        assert!(!should_clear_ag_replay_on_error(
-            Protocol::Antigravity,
-            422,
-            body
-        ));
-        assert!(!should_clear_ag_replay_on_error(
-            Protocol::Antigravity,
-            401,
-            body
-        ));
-        assert!(!should_clear_ag_replay_on_error(
-            Protocol::Claude,
-            400,
-            body
-        ));
-        assert!(!should_clear_ag_replay_on_error(
-            Protocol::Antigravity,
-            400,
-            br#"{"error":{"message":"quota exceeded"}}"#
-        ));
     }
 
     #[test]
@@ -2377,105 +1874,5 @@ mod tests {
             .unwrap();
         assert!(!prepared.extra_headers.contains_key("chatgpt-account-id"));
         assert_eq!(prepared.encoded_body, before);
-    }
-
-    #[test]
-    fn ag_replay_credential_scope_prefers_refresh_token_and_falls_back_to_key() {
-        let with_refresh = ccextra_core::route::ProviderConfig::new(
-            "ag-oauth".into(),
-            Protocol::Antigravity,
-            vec!["https://daily-cloudcode-pa.googleapis.com".into()],
-            "access-key-a".into(),
-            None,
-            false,
-            vec![],
-        )
-        .with_metadata(HashMap::from([(
-            "refresh_token".into(),
-            "refresh-token-a".into(),
-        )]));
-        assert_eq!(
-            ag_replay_credential_scope_for_provider(&with_refresh),
-            crate::sse::antigravity_replay_cache::ag_replay_credential_scope("refresh-token-a")
-        );
-
-        let static_key = ccextra_core::route::ProviderConfig::new(
-            "ag-static".into(),
-            Protocol::Antigravity,
-            vec!["https://daily-cloudcode-pa.googleapis.com".into()],
-            "static-key-b".into(),
-            None,
-            false,
-            vec![],
-        );
-        assert_eq!(
-            ag_replay_credential_scope_for_provider(&static_key),
-            crate::sse::antigravity_replay_cache::ag_replay_credential_scope("static-key-b")
-        );
-
-        let empty_both = ccextra_core::route::ProviderConfig::new(
-            "ag-empty".into(),
-            Protocol::Antigravity,
-            vec!["https://daily-cloudcode-pa.googleapis.com".into()],
-            "   ".into(),
-            None,
-            false,
-            vec![],
-        )
-        .with_metadata(HashMap::from([("refresh_token".into(), " ".into())]));
-        assert_eq!(ag_replay_credential_scope_for_provider(&empty_both), "");
-    }
-
-    /// 对齐 CPA 7fa46e9d:replay tap 仅在上游干净 EOF 时为无 finishReason 的流提交账本;
-    /// 读错误中断不提交。
-    #[tokio::test]
-    async fn antigravity_replay_tap_commits_only_on_clean_eof() {
-        use crate::sse::antigravity_replay_cache::{AgReplayCache, AgReplaySnapshot};
-        let sig = "sig-tap-clean-eof-long-enough";
-        let tool_frame = format!(
-            "data: {{\"response\":{{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"thoughtSignature\":\"{sig}\",\"functionCall\":{{\"name\":\"Bash\",\"args\":{{\"command\":\"ls\"}},\"id\":\"call_1\"}}}}]}}}}],\"usageMetadata\":{{\"promptTokenCount\":12,\"candidatesTokenCount\":3}}}}}}\n\n"
-        );
-        for (name, read_error) in [("clean", false), ("read-error", true)] {
-            let cache = AgReplayCache::new(std::time::Duration::from_secs(60), 128);
-            let key = format!("gemini-3-flash:sess-tap-{name}");
-            let request = json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]});
-            let extractor = AgStreamReplayExtractor::new(
-                cache.clone(),
-                key.clone(),
-                AgReplaySnapshot::default(),
-                &request,
-            );
-            let mut frames = vec![frame(&tool_frame)];
-            if read_error {
-                frames.push(Err(std::io::Error::other("connection reset")));
-            }
-            let out = relay_with_replay_tap(
-                stream::iter(frames),
-                RelayParams {
-                    protocol: Protocol::Antigravity,
-                    estimated_input_tokens: None,
-                    tool_names: None,
-                    original_claude_request: None,
-                    replay_tap: ReplayTap::Antigravity(Box::new(extractor)),
-                    signature_model: Some(Arc::from("gemini-3-flash")),
-                    inbound_model: None,
-                    token_scope: None,
-                    drift_usage_scope: None,
-                },
-            );
-            let _: Vec<_> = out.collect().await;
-            let mut body = json!({"request": {"contents": [
-                {"role": "user", "parts": [{"text": "hi"}]},
-                {"role": "model", "parts": [
-                    {"functionCall": {"id": "call_1", "name": "Bash", "args": {"command": "ls"}}}
-                ]},
-                {"role": "user", "parts": [
-                    {"functionResponse": {"id": "call_1", "name": "Bash", "response": {"result": "ok"}}}
-                ]}
-            ]}});
-            cache.apply_to_antigravity_body(&key, &mut body);
-            let restored = body["request"]["contents"][1]["parts"][0]["thoughtSignature"] == sig;
-            assert_eq!(restored, !read_error, "{name}: {body}");
-        }
     }
 }

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use ccextra_core::route::Protocol;
 use reqwest::Client;
-use serde::Deserialize;
 
 /// 连接池空闲淘汰(短于常见 NAT/LB 静默掐线窗口;流 chunk idle 180s 不是池寿命)。
 pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
@@ -117,10 +116,6 @@ fn serialize_request_body(
     body: &serde_json::Value,
 ) -> serde_json::Result<Vec<u8>> {
     use serde::ser::{SerializeMap, Serializer};
-    // 对齐官方 v1internal proto 字段序(CPA b8e3bc66 部分):外层信封 + request 两层
-    if matches!(protocol, Protocol::Antigravity) {
-        return ccextra_core::convert::serialize_antigravity_body(body);
-    }
     let Some(object) = body
         .as_object()
         .filter(|_| matches!(protocol, Protocol::OpenAiResponses))
@@ -201,14 +196,6 @@ fn endpoint_path(protocol: Protocol, is_stream: bool) -> String {
                 "/v1beta/models/{model}:streamGenerateContent?alt=sse".to_string()
             } else {
                 "/v1beta/models/{model}:generateContent".to_string()
-            }
-        }
-        Protocol::Antigravity => {
-            if is_stream {
-                // 对齐 CLIProxyAPI:流式必须 ?alt=sse
-                "/v1internal:streamGenerateContent?alt=sse".to_string()
-            } else {
-                "/v1internal:generateContent".to_string()
             }
         }
     }
@@ -316,8 +303,6 @@ fn user_agent(
     }
 
     match protocol {
-        // Antigravity 上游按 UA 识别客户端,非 antigravity UA 直接 404
-        Protocol::Antigravity => user_agents.antigravity.to_string(),
         Protocol::OpenAiResponses if is_gpt_model(upstream_model) => {
             user_agents.codex_tui.to_string()
         }
@@ -333,160 +318,12 @@ fn user_agent(
     }
 }
 
-/// Antigravity 连接池配置(字段对齐 CPA AntigravityConnectionPoolConfig)
-///
-/// 默认启用连接池(有意偏离 CPA 的默认短连接):单账户无凭证轮换,短连接
-/// 每请求重做 TCP+TLS 握手且像机器行为,官方 agy(Go net/http)默认复用连接。
-/// 多凭证轮换场景显式 `enabled: false` 回到短连接(防 socket 堆积与陈旧连接,CPA #5494)。
-#[derive(Debug, Deserialize, Clone, Default)]
-pub struct AntigravityConfig {
-    /// 连接池子配置;字段缺失按默认值处理
-    #[serde(default, rename = "connection-pool")]
-    pub connection_pool: AntigravityConnectionPoolConfig,
-}
-
-#[derive(Debug, Deserialize, Clone, Default)]
-pub struct AntigravityConnectionPoolConfig {
-    /// 是否启用连接池;缺省 = true;显式 false = 短连接模式
-    #[serde(default)]
-    pub enabled: Option<bool>,
-    /// 空闲连接存活时长,如 "30s";默认 30s,上限 210s(防超 GFE 240s cutoff)
-    #[serde(default, rename = "idle-conn-timeout")]
-    pub idle_conn_timeout: Option<String>,
-    /// 每凭证每 host 最大空闲连接数;默认 2,上限 100;负值回退短连接
-    #[serde(default, rename = "max-idle-conns-per-host")]
-    pub max_idle_conns_per_host: Option<i64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AntigravityPoolSettings {
-    /// 短连接模式:不保留任何空闲连接(其余字段无意义)
-    pub short_mode: bool,
-    pub idle_conn_timeout: Duration,
-    pub max_idle_conns_per_host: usize,
-}
-
-pub(crate) const ANTIGRAVITY_DEFAULT_IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(30);
-pub(crate) const ANTIGRAVITY_MAX_ALLOWED_IDLE_CONN_TIMEOUT: Duration = Duration::from_secs(210);
-pub(crate) const ANTIGRAVITY_DEFAULT_MAX_IDLE_CONNS_PER_HOST: usize = 2;
-pub(crate) const ANTIGRAVITY_MAX_ALLOWED_MAX_IDLE_CONNS_PER_HOST: usize = 100;
-
-impl AntigravityPoolSettings {
-    /// 按配置解析连接池设置(clamp/回退语义对齐 CPA resolveAntigravityPoolSettings;
-    /// 与 CPA 不同:缺省启用池,仅显式 `enabled: false` 才短连接)
-    pub fn resolve(cfg: Option<&AntigravityConfig>) -> Self {
-        let pooled = Self {
-            short_mode: false,
-            idle_conn_timeout: ANTIGRAVITY_DEFAULT_IDLE_CONN_TIMEOUT,
-            max_idle_conns_per_host: ANTIGRAVITY_DEFAULT_MAX_IDLE_CONNS_PER_HOST,
-        };
-        let short = Self {
-            short_mode: true,
-            ..pooled
-        };
-        let Some(cfg) = cfg else {
-            return pooled;
-        };
-        let pool = &cfg.connection_pool;
-        // 仅显式 enabled: false 才短连接;缺省或 true 保留连接池
-        if !pool.enabled.unwrap_or(true) {
-            return short;
-        }
-        let mut settings = pooled;
-        if let Some(raw) = pool
-            .idle_conn_timeout
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            match parse_go_duration(raw) {
-                // 0/负值(归一为 ZERO)回退短连接(对齐 CPA d <= 0)
-                Ok(d) if d.is_zero() => return short,
-                Ok(d) => {
-                    settings.idle_conn_timeout = d.min(ANTIGRAVITY_MAX_ALLOWED_IDLE_CONN_TIMEOUT)
-                }
-                Err(e) => {
-                    tracing::warn!("antigravity 非法 idle-conn-timeout {raw:?}: {e},沿用默认值");
-                }
-            }
-        }
-        if let Some(val) = pool.max_idle_conns_per_host {
-            if val < 0 {
-                return short;
-            }
-            settings.max_idle_conns_per_host =
-                (val as usize).min(ANTIGRAVITY_MAX_ALLOWED_MAX_IDLE_CONNS_PER_HOST);
-        }
-        settings
-    }
-}
-
-/// 解析 Go time.Duration 字符串子集:ns/us/ms/s/m/h,支持十进制小数
-/// (如 "1.5s",对齐 Go time.ParseDuration 浮点形式);负值或 0 归一为
-/// ZERO(调用方据此回退短连接,对齐 CPA d <= 0),其余非法输入返回 Err。
-/// 与 `http::retry::parse_go_duration`(多段 `1h2m3s`、负值 None、裸 `0` 合法)语义不同,故不合并。
-fn parse_go_duration(raw: &str) -> anyhow::Result<Duration> {
-    let raw = raw.trim();
-    let split = raw
-        .find(|c: char| c.is_ascii_alphabetic() || c == 'µ')
-        .unwrap_or(raw.len());
-    let (value, unit) = raw.split_at(split);
-    let value: f64 = value
-        .parse()
-        .map_err(|_| anyhow::anyhow!("非法时长数值 {value:?}"))?;
-    let secs = match unit {
-        "ns" => value / 1e9,
-        "us" | "µs" => value / 1e6,
-        "ms" => value / 1e3,
-        "s" => value,
-        "m" => value * 60.0,
-        "h" => value * 3600.0,
-        "" => return Err(anyhow::anyhow!("缺少时间单位")),
-        other => return Err(anyhow::anyhow!("不支持的时间单位 {other:?}")),
-    };
-    if !secs.is_finite() || secs > u64::MAX as f64 {
-        return Err(anyhow::anyhow!("时长溢出"));
-    }
-    if secs <= 0.0 {
-        return Ok(Duration::ZERO);
-    }
-    Ok(Duration::from_secs_f64(secs))
-}
-
-/// client 缓存键:(最终代理, 是否 antigravity, 是否禁 redirect, 凭证 scope)
-/// Antigravity 启用连接池时 scope 为凭证短摘要，隔离多账号 TCP/TLS 池。
+/// client 缓存键:(最终代理, 是否禁 redirect)
 /// Claude TLS fingerprint lane 不进此表,见 `FpClientCacheKey` / `fp_clients`。
-type ClientCacheKey = (String, bool, bool, String);
+type ClientCacheKey = (String, bool);
 
 /// Claude Bun 指纹车道缓存键:(代理, 是否禁 redirect)
 type FpClientCacheKey = (String, bool);
-
-/// 对齐 CPA antigravityCredentialScope：仅在 AG + 连接池启用时按凭证分池。
-/// 优先 refresh_token（跨 access 轮换仍稳定）；缺失再回退 access_token。
-fn ant_credential_scope(
-    protocol: Protocol,
-    short_mode: bool,
-    access_token: &str,
-    refresh_token: Option<&str>,
-) -> String {
-    if !matches!(protocol, Protocol::Antigravity) || short_mode {
-        return String::new();
-    }
-    if let Some(refresh) = refresh_token.map(str::trim).filter(|s| !s.is_empty()) {
-        return digest_credential_scope("refresh:", refresh);
-    }
-    let access = access_token.trim();
-    if access.is_empty() {
-        return "anonymous".to_string();
-    }
-    digest_credential_scope("token:", access)
-}
-
-fn digest_credential_scope(prefix: &str, secret: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(secret.as_bytes());
-    format!("{prefix}{}", hex::encode(&digest[..8]))
-}
 
 /// 发起上游请求的参数包:避免按位置传十余个同类型 Option<&str> 错位
 pub(crate) struct UpstreamRequest<'a> {
@@ -502,7 +339,6 @@ pub(crate) struct UpstreamRequest<'a> {
     pub extra_headers: &'a axum::http::HeaderMap,
     pub user_agents: &'a crate::http::UserAgentSet,
     pub inbound_user_agent: Option<&'a str>,
-    pub pool_refresh_token: Option<&'a str>,
     pub query: Option<&'a str>,
 }
 
@@ -529,7 +365,6 @@ impl<'a> UpstreamRequest<'a> {
             extra_headers,
             user_agents,
             inbound_user_agent: None,
-            pool_refresh_token: None,
             query: None,
         }
     }
@@ -543,27 +378,17 @@ pub struct UpstreamClient {
     fp_clients: std::sync::Arc<Mutex<HashMap<FpClientCacheKey, wreq::Client>>>,
     /// 官方 Anthropic 透传独立池(Claude 指纹车道 wreq/BoringSSL,禁重定向,与 clients/fp_clients 隔离)
     official_clients: std::sync::Arc<Mutex<HashMap<String, wreq::Client>>>,
-    /// Antigravity 连接池设置(短连接默认,对齐 CPA antigravity.executor)
-    ant_pool: AntigravityPoolSettings,
     #[cfg(test)]
     pub(crate) attempts: std::sync::Arc<Mutex<Vec<String>>>,
 }
 
 impl UpstreamClient {
     pub fn new(global_proxy: Option<String>) -> Self {
-        Self::with_ant_pool(global_proxy, None)
-    }
-
-    pub fn with_ant_pool(
-        global_proxy: Option<String>,
-        ant_cfg: Option<&AntigravityConfig>,
-    ) -> Self {
         Self {
             global_proxy,
             clients: std::sync::Arc::new(Mutex::new(HashMap::new())),
             fp_clients: std::sync::Arc::new(Mutex::new(HashMap::new())),
             official_clients: std::sync::Arc::new(Mutex::new(HashMap::new())),
-            ant_pool: AntigravityPoolSettings::resolve(ant_cfg),
             #[cfg(test)]
             attempts: Default::default(),
         }
@@ -589,30 +414,14 @@ impl UpstreamClient {
             .unwrap_or_else(|e| format!("error: {e}"))
     }
 
-    /// 按最终代理 + 协议取(或构建)client
-    ///
-    /// Antigravity 连接池设置独立生效(对齐 CPA antigravity executor transport):
-    /// 缓存键为 (代理, 是否 antigravity, 是否禁 redirect, 凭证 scope) 元组。
-    /// 启用连接池时不同凭证（优先 refresh_token）不共享空闲连接；短连接模式 scope 为空。
+    /// 按最终代理取(或构建)client;缓存键为 (代理, 是否禁 redirect)。
     ///
     /// `no_redirect`:Codex 订阅请求(带 chatgpt-account-id 头)禁跟随 redirect。
     /// reqwest 跨 host redirect 只剥 Authorization/Cookie 类敏感头,自定义身份头
     /// (chatgpt-account-id / Session-Id / Originator)会原样转发到重定向目标,
     /// 泄漏订阅身份。对齐 codex CLI:带账号路由头的请求 redirect Policy::none()。
-    pub(crate) fn client_for(
-        &self,
-        proxy_key: &str,
-        protocol: Protocol,
-        no_redirect: bool,
-        credential_scope: &str,
-    ) -> anyhow::Result<Client> {
-        let ant = matches!(protocol, Protocol::Antigravity);
-        let scope = if ant && !self.ant_pool.short_mode {
-            credential_scope.trim().to_string()
-        } else {
-            String::new()
-        };
-        let cache_key: ClientCacheKey = (proxy_key.to_string(), ant, no_redirect, scope);
+    pub(crate) fn client_for(&self, proxy_key: &str, no_redirect: bool) -> anyhow::Result<Client> {
+        let cache_key: ClientCacheKey = (proxy_key.to_string(), no_redirect);
         let mut clients = self
             .clients
             .lock()
@@ -640,21 +449,6 @@ impl UpstreamClient {
             .http2_keep_alive_while_idle(true);
         if no_redirect {
             builder = builder.redirect(reqwest::redirect::Policy::none());
-        }
-        if ant {
-            // Antigravity 专属池:默认保留空闲连接(idle 30s / 每 host 2);
-            // 显式 enabled: false 或 0/负值时短连接(不保留空闲连接,响应结束即关,
-            // 不发 Connection: close)
-            let pool = self.ant_pool;
-            if pool.short_mode {
-                builder = builder.pool_max_idle_per_host(0);
-            } else {
-                builder = builder
-                    .pool_max_idle_per_host(pool.max_idle_conns_per_host)
-                    .pool_idle_timeout(pool.idle_conn_timeout);
-            }
-            // 对齐官方 language_server(Go net/http):Accept-Encoding 只报 gzip,仍自动解压 gzip
-            builder = builder.no_brotli().no_zstd().no_deflate();
         }
         if proxy_key == "direct" {
             builder = builder.no_proxy();
@@ -748,13 +542,7 @@ impl UpstreamClient {
                 Ok(resp) => return Ok(resp),
                 Err(e) if !stale_retried && is_stale_connection(&e) => {
                     tracing::warn!(error = %e, "上游连接失效,丢缓存 Client 后重试一次");
-                    self.drop_pooled_client(
-                        provider_proxy,
-                        Protocol::Claude,
-                        extra_headers,
-                        bearer,
-                        None,
-                    );
+                    self.drop_pooled_client(provider_proxy, Protocol::Claude, extra_headers);
                     stale_retried = true;
                 }
                 Err(e) => return Err(e),
@@ -768,8 +556,6 @@ impl UpstreamClient {
         provider_proxy: Option<&str>,
         protocol: Protocol,
         extra_headers: &axum::http::HeaderMap,
-        api_key: &str,
-        pool_refresh_token: Option<&str>,
     ) {
         // 官方路径不走 stale 重试与通用连接池丢弃(见 H3/G2)
         if matches!(protocol, Protocol::AnthropicOfficial) {
@@ -789,15 +575,8 @@ impl UpstreamClient {
                 .remove(&key);
             return;
         }
-        let ant = matches!(protocol, Protocol::Antigravity);
         let no_redirect = extra_headers.contains_key("chatgpt-account-id");
-        let scope = ant_credential_scope(
-            protocol,
-            self.ant_pool.short_mode,
-            api_key,
-            pool_refresh_token,
-        );
-        let key: ClientCacheKey = (proxy_key, ant, no_redirect, scope);
+        let key: ClientCacheKey = (proxy_key, no_redirect);
         self.clients
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -847,13 +626,7 @@ impl UpstreamClient {
             Ok(resp) => Ok(resp),
             Err(e) if is_stale_connection(&e) => {
                 tracing::warn!(error = %e, "上游连接失效,丢缓存 Client 后重试一次");
-                self.drop_pooled_client(
-                    req.provider_proxy,
-                    req.protocol,
-                    req.extra_headers,
-                    req.api_key,
-                    req.pool_refresh_token,
-                );
+                self.drop_pooled_client(req.provider_proxy, req.protocol, req.extra_headers);
                 self.request_once(&req, upstream_model, routing_hint.as_deref())
                     .await
             }
@@ -880,7 +653,6 @@ impl UpstreamClient {
             extra_headers,
             user_agents,
             inbound_user_agent,
-            pool_refresh_token,
             query,
         } = *params;
         #[cfg(test)]
@@ -892,17 +664,11 @@ impl UpstreamClient {
         let proxy_key = self.resolve_proxy(provider_proxy)?;
         // chatgpt-account-id 仅 Codex OAuth 订阅请求携带:禁 redirect + zstd 压缩标记
         let codex_subscription = extra_headers.contains_key("chatgpt-account-id");
-        let cred_scope = ant_credential_scope(
-            protocol,
-            self.ant_pool.short_mode,
-            api_key,
-            pool_refresh_token,
-        );
         if crate::claude_tls_fp::should_use_fingerprint_lane(matches!(protocol, Protocol::Claude,))
         {
             return self.request_once_fp(params, &proxy_key).await;
         }
-        let client = self.client_for(&proxy_key, protocol, codex_subscription, &cred_scope)?;
+        let client = self.client_for(&proxy_key, codex_subscription)?;
 
         // Gemini 端点需要替换 {model} 占位符
         let endpoint = endpoint_path(protocol, is_stream);
@@ -980,7 +746,6 @@ impl UpstreamClient {
             req = req.header(name, value);
         }
 
-        // Gemini / Antigravity 均不注入 x-vscode-sessionid(现 CPA 与官方路径已无此硬编码头)
         for (name, value) in extra_headers {
             req = req.header(name, value);
         }
@@ -990,17 +755,10 @@ impl UpstreamClient {
         if codex_subscription {
             req = req.header(reqwest::header::CONTENT_ENCODING, "zstd");
         }
-        // Antigravity: CPA chat 不设 Accept; scrub 不强制 application/json,
-        // 留给 reqwest Client::execute 默认 */*(真·无 Accept 需改 client,留 IDE 抓包)。
-        let accept_policy = if matches!(protocol, Protocol::Antigravity) {
-            AcceptScrubPolicy::LeaveClientDefault
-        } else {
-            AcceptScrubPolicy::ForceApplicationJson
-        };
         let req = req
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(bytes::Bytes::clone(body_bytes));
-        let resp = send_with_timeout(req, accept_policy, header_wait(is_stream)).await?;
+        let resp = send_with_timeout(req, header_wait(is_stream)).await?;
 
         let status = resp.status();
         Ok(UpstreamResponse {
@@ -1098,28 +856,14 @@ pub(crate) async fn send_with_timeout_wreq(
     }
 }
 
-/// Antigravity chat 对齐 CPA:不强制 `Accept: application/json`。
-/// 其余协议仍堵住 reqwest 默认 `*/*`。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AcceptScrubPolicy {
-    /// 缺省 / `*/*` → `application/json`(Claude / Gemini / OpenAI 等)。
-    ForceApplicationJson,
-    /// 不注入、不改写 `*/*`;缺省留给 Client::execute 填 `*/*`(Antigravity)。
-    LeaveClientDefault,
-}
-
 /// 出站头 scrub:去掉 reqwest 叠头/默认多余头,保留鉴权与协议必需头。
 ///
 /// - `Content-Type`:RequestBuilder::header 是 append;透传+显式声明会双头,
 ///   一律折叠为单一 `application/json`(本路径 body 均为 JSON;有意丢掉
 ///   charset 等参数,与上游显式声明对齐)。
-/// - `Accept`:
-///   - [`AcceptScrubPolicy::ForceApplicationJson`]:缺省或 `*/*` → `application/json`;
-///     SSE / 入站透传的非 `*/*` Accept 原样保留。
-///   - [`AcceptScrubPolicy::LeaveClientDefault`]:不注入、不把 `*/*` 改成 json
-///     (Antigravity;CPA chat 不设 Accept;reqwest 随后仍可能补 `*/*`)。
+/// - `Accept`:缺省或 `*/*` → `application/json`;SSE / 入站透传的非 `*/*` Accept 原样保留。
 /// - 多值 `Accept` / `User-Agent`:保留首个,去掉叠出来的重复项。
-fn scrub_outbound_request_headers(req: &mut reqwest::Request, accept_policy: AcceptScrubPolicy) {
+fn scrub_outbound_request_headers(req: &mut reqwest::Request) {
     use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue, USER_AGENT};
 
     if req.headers().contains_key(CONTENT_TYPE) {
@@ -1130,18 +874,14 @@ fn scrub_outbound_request_headers(req: &mut reqwest::Request, accept_policy: Acc
 
     let accept_count = req.headers().get_all(ACCEPT).iter().count();
     if accept_count == 0 {
-        if matches!(accept_policy, AcceptScrubPolicy::ForceApplicationJson) {
-            req.headers_mut()
-                .insert(ACCEPT, HeaderValue::from_static("application/json"));
-        }
+        req.headers_mut()
+            .insert(ACCEPT, HeaderValue::from_static("application/json"));
     } else if accept_count > 1 {
         let first = req.headers().get(ACCEPT).expect("accept present").clone();
         req.headers_mut().insert(ACCEPT, first);
     }
-    // ForceApplicationJson:单值或折叠后的首值若仍是 */*,视同缺省
-    if matches!(accept_policy, AcceptScrubPolicy::ForceApplicationJson)
-        && req.headers().get(ACCEPT).and_then(|v| v.to_str().ok()) == Some("*/*")
-    {
+    // 单值或折叠后的首值若仍是 */*,视同缺省
+    if req.headers().get(ACCEPT).and_then(|v| v.to_str().ok()) == Some("*/*") {
         req.headers_mut()
             .insert(ACCEPT, HeaderValue::from_static("application/json"));
     }
@@ -1162,12 +902,11 @@ fn scrub_outbound_request_headers(req: &mut reqwest::Request, accept_policy: Acc
 /// 发送前 scrub 出站头(双 Content-Type / 默认 Accept: */* 等)。
 pub(crate) async fn send_with_timeout(
     request: reqwest::RequestBuilder,
-    accept_policy: AcceptScrubPolicy,
     wait: Duration,
 ) -> anyhow::Result<reqwest::Response> {
     let (client, built) = request.build_split();
     let mut built = built.map_err(|e| anyhow::anyhow!("构建上游请求失败: {e}"))?;
-    scrub_outbound_request_headers(&mut built, accept_policy);
+    scrub_outbound_request_headers(&mut built);
     match tokio::time::timeout(wait, client.execute(built)).await {
         Ok(Ok(resp)) => Ok(resp),
         Ok(Err(e)) => Err(e.into()),
@@ -1293,7 +1032,6 @@ mod tests {
             claude_cli: Arc::new("configured-agent".to_string()),
             codex_tui: Arc::new("codex".to_string()),
             grok_version: Arc::new("1.0.5".to_string()),
-            antigravity: Arc::new("antigravity".to_string()),
         };
         assert_eq!(
             user_agent(
@@ -1321,7 +1059,6 @@ mod tests {
             claude_cli: Arc::new("claude-cli/2.1.258".to_string()),
             codex_tui: Arc::new("codex_cli_rs/0.153.3 (Mac OS 26.6.2; arm64)".to_string()),
             grok_version: Arc::new("1.0.5".to_string()),
-            antigravity: Arc::new("antigravity/hub/2.10.0 darwin/arm64".to_string()),
         };
         const CLAUDE_CLI: &str = "claude-cli/2.1.258";
         const CODEX_CLI: &str = "codex_cli_rs/0.153.3 (Mac OS 26.6.2; arm64)";
@@ -1520,7 +1257,7 @@ mod tests {
                 server.url.trim_start_matches("http://").parse().unwrap();
             let client = UpstreamClient::new(Some("direct".into()));
             client.clients.lock().unwrap().insert(
-                ("direct".into(), false, false, String::new()),
+                ("direct".into(), false),
                 Client::builder()
                     .no_proxy()
                     .resolve(&host.to_ascii_lowercase(), addr)
@@ -1608,7 +1345,7 @@ mod tests {
             2
         );
         assert!(!built.headers().contains_key(reqwest::header::ACCEPT));
-        scrub_outbound_request_headers(&mut built, AcceptScrubPolicy::ForceApplicationJson);
+        scrub_outbound_request_headers(&mut built);
         let cts: Vec<_> = built
             .headers()
             .get_all(reqwest::header::CONTENT_TYPE)
@@ -1635,7 +1372,7 @@ mod tests {
             .body("{}")
             .build()
             .unwrap();
-        scrub_outbound_request_headers(&mut built, AcceptScrubPolicy::ForceApplicationJson);
+        scrub_outbound_request_headers(&mut built);
         assert_eq!(
             built
                 .headers()
@@ -1655,45 +1392,13 @@ mod tests {
             .body("{}")
             .build()
             .unwrap();
-        scrub_outbound_request_headers(&mut built, AcceptScrubPolicy::ForceApplicationJson);
+        scrub_outbound_request_headers(&mut built);
         assert_eq!(
             built
                 .headers()
                 .get(reqwest::header::ACCEPT)
                 .and_then(|v| v.to_str().ok()),
             Some("application/json")
-        );
-    }
-
-    #[test]
-    fn test_scrub_ag_leaves_default_accept() {
-        let client = Client::new();
-        let mut built = client
-            .post("http://example.com/v1internal:generateContent")
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body("{}")
-            .build()
-            .unwrap();
-        assert!(!built.headers().contains_key(reqwest::header::ACCEPT));
-        scrub_outbound_request_headers(&mut built, AcceptScrubPolicy::LeaveClientDefault);
-        assert!(
-            !built.headers().contains_key(reqwest::header::ACCEPT),
-            "AG scrub must not inject Accept; Client::execute may still add */*"
-        );
-
-        let mut star = client
-            .post("http://example.com/v1internal:generateContent")
-            .header(reqwest::header::ACCEPT, "*/*")
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body("{}")
-            .build()
-            .unwrap();
-        scrub_outbound_request_headers(&mut star, AcceptScrubPolicy::LeaveClientDefault);
-        assert_eq!(
-            star.headers()
-                .get(reqwest::header::ACCEPT)
-                .and_then(|v| v.to_str().ok()),
-            Some("*/*")
         );
     }
 
@@ -1809,14 +1514,6 @@ mod tests {
                 false,
                 "application/json",
             ),
-            (
-                Protocol::Antigravity,
-                "/v1internal:generateContent",
-                "gemini-cli",
-                false,
-                // CPA chat 不设 Accept;reqwest execute 缺省补 */*
-                "*/*",
-            ),
         ] {
             let (server, captured) =
                 spawn_captured_server(path, axum::http::StatusCode::OK, "{}").await;
@@ -1931,37 +1628,21 @@ mod tests {
         let client = UpstreamClient::new(Some("socks5://127.0.0.1:1080".into()));
         let key = client.resolve_proxy(None).unwrap();
         assert_eq!(key, "socks5h://127.0.0.1:1080");
-        client
-            .client_for(&key, Protocol::OpenAiChat, false, "")
-            .unwrap();
+        client.client_for(&key, false).unwrap();
         client.fp_client_for(&key, false).unwrap();
     }
 
     #[test]
     fn drop_pooled_client_removes_cached_reqwest_and_fp() {
         let client = UpstreamClient::new(Some("direct".into()));
-        client
-            .client_for("direct", Protocol::OpenAiChat, false, "")
-            .unwrap();
+        client.client_for("direct", false).unwrap();
         assert_eq!(client.clients.lock().unwrap().len(), 1);
-        client.drop_pooled_client(
-            None,
-            Protocol::OpenAiChat,
-            &axum::http::HeaderMap::new(),
-            "sk-test",
-            None,
-        );
+        client.drop_pooled_client(None, Protocol::OpenAiChat, &axum::http::HeaderMap::new());
         assert!(client.clients.lock().unwrap().is_empty());
 
         client.fp_client_for("direct", false).unwrap();
         assert_eq!(client.fp_clients.lock().unwrap().len(), 1);
-        client.drop_pooled_client(
-            None,
-            Protocol::Claude,
-            &axum::http::HeaderMap::new(),
-            "sk-test",
-            None,
-        );
+        client.drop_pooled_client(None, Protocol::Claude, &axum::http::HeaderMap::new());
         assert!(
             client.fp_clients.lock().unwrap().is_empty(),
             "Claude fingerprint lane must drop fp_clients"
@@ -2023,7 +1704,6 @@ mod tests {
             claude_cli: std::sync::Arc::new("claude-cli/2.1.258".into()),
             codex_tui: std::sync::Arc::new("codex_cli_rs/0.153.3".into()),
             grok_version: std::sync::Arc::new("1.0.5".into()),
-            antigravity: std::sync::Arc::new("antigravity/hub/2.10.0".into()),
         }
     }
 
@@ -2047,58 +1727,6 @@ mod tests {
             .await
     }
 
-    /// 抓线:Antigravity client 出站 Accept-Encoding 只有 gzip;其余协议不变。
-    /// 注:reqwest 0.13.5 在 execute 时总会合并内置默认 `accept: */*`,无公开 API 去掉。
-    #[tokio::test]
-    async fn antigravity_wire_accept_encoding_gzip_only() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        async fn capture(protocol: Protocol) -> String {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = socket.read(&mut chunk).await.unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                socket
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
-                    )
-                    .await
-                    .unwrap();
-                String::from_utf8_lossy(&buf).to_ascii_lowercase()
-            });
-            let client = UpstreamClient::new(Some("direct".into()));
-            let http = client.client_for("direct", protocol, false, "").unwrap();
-            let policy = if matches!(protocol, Protocol::Antigravity) {
-                AcceptScrubPolicy::LeaveClientDefault
-            } else {
-                AcceptScrubPolicy::ForceApplicationJson
-            };
-            send_with_timeout(
-                http.post(format!("http://{addr}/x"))
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body("{}"),
-                policy,
-                std::time::Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
-            server.await.unwrap()
-        }
-        let ag = capture(Protocol::Antigravity).await;
-        assert!(ag.contains("\r\naccept-encoding: gzip\r\n"), "{ag}");
-        let other = capture(Protocol::OpenAiChat).await;
-        assert!(other.contains("\r\naccept-encoding: "), "{other}");
-        assert!(!other.contains("\r\naccept-encoding: gzip\r\n"), "{other}");
-    }
-
     #[tokio::test]
     async fn connect_and_timeout_do_not_retry() {
         for timeout in [false, true] {
@@ -2113,7 +1741,7 @@ mod tests {
             };
             let client = UpstreamClient::new(Some("direct".into()));
             client.clients.lock().unwrap().insert(
-                ("direct".into(), false, false, String::new()),
+                ("direct".into(), false),
                 Client::builder()
                     .no_proxy()
                     .timeout(std::time::Duration::from_millis(100))
@@ -2324,18 +1952,12 @@ mod tests {
     #[test]
     fn test_client_caching() {
         let client = UpstreamClient::new(Some("direct".into()));
-        let _c1 = client
-            .client_for("direct", Protocol::OpenAiChat, false, "")
-            .unwrap();
-        let _c2 = client
-            .client_for("direct", Protocol::OpenAiChat, false, "")
-            .unwrap();
+        let _c1 = client.client_for("direct", false).unwrap();
+        let _c2 = client.client_for("direct", false).unwrap();
         // 同一 proxy_key 应返回相同 client(Arc clone)
         // 通过计数验证缓存命中
         let count_before = client.clients.lock().unwrap().len();
-        let _c3 = client
-            .client_for("direct", Protocol::OpenAiChat, false, "")
-            .unwrap();
+        let _c3 = client.client_for("direct", false).unwrap();
         let count_after = client.clients.lock().unwrap().len();
         assert_eq!(count_before, count_after, "缓存应命中,不应重建 client");
     }
@@ -2343,156 +1965,19 @@ mod tests {
     #[test]
     fn test_client_different_proxies() {
         let client = UpstreamClient::new(Some("direct".into()));
-        let _c1 = client
-            .client_for("direct", Protocol::OpenAiChat, false, "")
-            .unwrap();
-        let _c2 = client
-            .client_for("http://proxy1:8080", Protocol::OpenAiChat, false, "")
-            .unwrap();
-        let _c3 = client
-            .client_for("http://proxy2:9090", Protocol::OpenAiChat, false, "")
-            .unwrap();
+        let _c1 = client.client_for("direct", false).unwrap();
+        let _c2 = client.client_for("http://proxy1:8080", false).unwrap();
+        let _c3 = client.client_for("http://proxy2:9090", false).unwrap();
         assert_eq!(client.clients.lock().unwrap().len(), 3);
     }
 
     #[test]
     fn test_claude_fp_lane_isolates_client_pool() {
         let client = UpstreamClient::new(Some("direct".into()));
-        let _default = client
-            .client_for("direct", Protocol::Claude, false, "")
-            .unwrap();
+        let _default = client.client_for("direct", false).unwrap();
         let _fp = client.fp_client_for("direct", false).unwrap();
         assert_eq!(client.clients.lock().unwrap().len(), 1);
         assert_eq!(client.fp_clients.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn test_antigravity_short_connection_isolation() {
-        // Antigravity 缓存键独立于其他协议;显式 enabled: false 为短连接
-        let cfg: super::AntigravityConfig =
-            yaml_serde::from_str("connection-pool:\n  enabled: false").unwrap();
-        let client = UpstreamClient::with_ant_pool(Some("direct".into()), Some(&cfg));
-        let _c1 = client
-            .client_for("direct", Protocol::Antigravity, false, "")
-            .unwrap();
-        let _c2 = client
-            .client_for("direct", Protocol::OpenAiChat, false, "")
-            .unwrap();
-        assert_eq!(client.clients.lock().unwrap().len(), 2);
-
-        // 显式 enabled: false 解析为短连接
-        assert!(client.ant_pool.short_mode);
-        // 未配置默认启用连接池
-        assert!(
-            !UpstreamClient::new(Some("direct".into()))
-                .ant_pool
-                .short_mode
-        );
-    }
-
-    #[test]
-    fn test_antigravity_pool_scopes_by_credential() {
-        use super::AntigravityConfig;
-        let cfg: AntigravityConfig =
-            yaml_serde::from_str("connection-pool:\n  enabled: true").unwrap();
-        let client = UpstreamClient::with_ant_pool(Some("direct".into()), Some(&cfg));
-        assert!(!client.ant_pool.short_mode);
-        // refresh 优先：同一 access、不同 refresh → 不同池；access 轮换、refresh 不变 → 同池
-        let scope_a =
-            ant_credential_scope(Protocol::Antigravity, false, "access-a", Some("refresh-a"));
-        let scope_b =
-            ant_credential_scope(Protocol::Antigravity, false, "access-a", Some("refresh-b"));
-        let scope_a_rotated = ant_credential_scope(
-            Protocol::Antigravity,
-            false,
-            "access-a-next",
-            Some("refresh-a"),
-        );
-        assert_ne!(scope_a, scope_b);
-        assert_eq!(scope_a, scope_a_rotated);
-        assert!(scope_a.starts_with("refresh:"));
-        let scope_access_only =
-            ant_credential_scope(Protocol::Antigravity, false, "access-only", None);
-        assert!(scope_access_only.starts_with("token:"));
-        let _c1 = client
-            .client_for("direct", Protocol::Antigravity, false, &scope_a)
-            .unwrap();
-        let _c2 = client
-            .client_for("direct", Protocol::Antigravity, false, &scope_b)
-            .unwrap();
-        let _c1b = client
-            .client_for("direct", Protocol::Antigravity, false, &scope_a)
-            .unwrap();
-        assert_eq!(client.clients.lock().unwrap().len(), 2);
-        // 短连接模式忽略 scope，共用一个 AG 短连接条目
-        let short_cfg: AntigravityConfig =
-            yaml_serde::from_str("connection-pool:\n  enabled: false").unwrap();
-        let short = UpstreamClient::with_ant_pool(Some("direct".into()), Some(&short_cfg));
-        let _s1 = short
-            .client_for("direct", Protocol::Antigravity, false, &scope_a)
-            .unwrap();
-        let _s2 = short
-            .client_for("direct", Protocol::Antigravity, false, &scope_b)
-            .unwrap();
-        assert_eq!(short.clients.lock().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn test_antigravity_pool_settings_resolution() {
-        use super::{AntigravityConfig, AntigravityPoolSettings};
-
-        // 缺省(无 antigravity 段):启用连接池,30s / 每 host 2
-        let s = AntigravityPoolSettings::resolve(None);
-        assert!(!s.short_mode);
-        assert_eq!(s.max_idle_conns_per_host, 2);
-        assert_eq!(s.idle_conn_timeout, Duration::from_secs(30));
-
-        // 有 antigravity 段但未写 connection-pool / enabled:同样默认启用
-        for yaml in [
-            "{}",
-            "connection-pool: {}",
-            "connection-pool:\n  max-idle-conns-per-host: 3",
-        ] {
-            let cfg: AntigravityConfig = yaml_serde::from_str(yaml).unwrap();
-            assert!(
-                !AntigravityPoolSettings::resolve(Some(&cfg)).short_mode,
-                "{yaml}"
-            );
-        }
-
-        // enabled: true → 默认 2 连接 / 30s
-        let cfg: AntigravityConfig =
-            yaml_serde::from_str("connection-pool:\n  enabled: true").unwrap();
-        let s = AntigravityPoolSettings::resolve(Some(&cfg));
-        assert!(!s.short_mode);
-        assert_eq!(s.max_idle_conns_per_host, 2);
-        assert_eq!(s.idle_conn_timeout, Duration::from_secs(30));
-
-        // enabled: false → 短连接
-        let cfg: AntigravityConfig =
-            yaml_serde::from_str("connection-pool:\n  enabled: false").unwrap();
-        assert!(AntigravityPoolSettings::resolve(Some(&cfg)).short_mode);
-
-        // 超上限钳制:timeout ≤210s,idle ≤100
-        let cfg: AntigravityConfig =
-            yaml_serde::from_str("connection-pool:\n  enabled: true\n  idle-conn-timeout: \"600s\"\n  max-idle-conns-per-host: 500").unwrap();
-        let s = AntigravityPoolSettings::resolve(Some(&cfg));
-        assert_eq!(s.idle_conn_timeout, Duration::from_secs(210));
-        assert_eq!(s.max_idle_conns_per_host, 100);
-
-        // 负值 / 0 timeout 回退短连接(显式 enabled: true 与缺省 enabled 均如此)
-        for enabled in ["  enabled: true\n", ""] {
-            let cfg: AntigravityConfig = yaml_serde::from_str(&format!(
-                "connection-pool:\n{enabled}  max-idle-conns-per-host: -1"
-            ))
-            .unwrap();
-            assert!(AntigravityPoolSettings::resolve(Some(&cfg)).short_mode);
-            let cfg: AntigravityConfig = yaml_serde::from_str(&format!(
-                "connection-pool:\n{enabled}  idle-conn-timeout: \"0s\""
-            ))
-            .unwrap();
-            assert!(AntigravityPoolSettings::resolve(Some(&cfg)).short_mode);
-        }
     }
 
     #[tokio::test]
@@ -2594,12 +2079,6 @@ mod tests {
         for protocol in [Protocol::Claude, Protocol::OpenAiChat, Protocol::Gemini] {
             assert_eq!(serialize_request_body(protocol, &body).unwrap(), original);
         }
-        // Antigravity 按官方 proto 字段序(CPA b8e3bc66 部分):已知键前置,其余保持原序
-        assert_eq!(
-            std::str::from_utf8(&serialize_request_body(Protocol::Antigravity, &body).unwrap())
-                .unwrap(),
-            r#"{"model":"test","input":[{"z":1,"a":2}],"service_tier":null,"stream":false}"#
-        );
         assert_eq!(
             std::str::from_utf8(&serialize_request_body(Protocol::OpenAiResponses, &body).unwrap())
                 .unwrap(),

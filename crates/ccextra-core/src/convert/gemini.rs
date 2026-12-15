@@ -2,25 +2,11 @@
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
 
-use regex::Regex;
-
-use super::antigravity_tools::antigravity_tool_name_to_upstream;
-use super::gemini_schema::{
-    clean_json_schema_for_gemini, clean_nested_schema_for_antigravity_claude,
-    clean_nested_schema_for_antigravity_tool,
-};
+use super::gemini_schema::clean_json_schema_for_gemini;
 use super::is_ignorable_system_text;
 use super::message_convert::convert_messages;
 use super::tool_sanitize::{sanitize_function_name, sanitized_function_name_map};
-
-/// schema 清洗语义(对齐 CPA:Gemini 直连 vs Antigravity VALIDATED)
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SchemaFlavor {
-    Gemini,
-    Antigravity,
-}
 
 /// 对齐 CPA ClaudeOutputJSONSchema:`output_config.format` 为对象、`type` 去空白后
 /// 大小写不敏感等于 `json_schema`、`schema` 为对象时返回 schema
@@ -36,34 +22,17 @@ fn claude_output_json_schema(body: &Value) -> Option<&Value> {
     format.get("schema").filter(|s| s.is_object())
 }
 
-/// 对齐 CPA useAntigravitySchema / requirePlaceholder:
-/// Claude VALIDATED 与 gemini-3-pro / gemini-3.1-pro 才补空 schema 占位。
-pub fn antigravity_requires_validated_placeholder(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
-    lower.contains("claude") || lower.contains("gemini-3-pro") || lower.contains("gemini-3.1-pro")
-}
-
 /// 转换 Anthropic 请求体为 Gemini 格式
 ///
 /// 返回 (Gemini 请求体, 短名→原名映射)
 pub fn convert_to_gemini(body: &Value, upstream_model: &str) -> (Value, HashMap<String, String>) {
-    convert_to_gemini_with_registry(body, upstream_model, SchemaFlavor::Gemini, &[])
-}
-
-/// 带 schema 语义的转换入口(Antigravity 走 VALIDATED 清洗)
-pub fn convert_to_gemini_with(
-    body: &Value,
-    upstream_model: &str,
-    flavor: SchemaFlavor,
-) -> (Value, HashMap<String, String>) {
-    convert_to_gemini_with_registry(body, upstream_model, flavor, &[])
+    convert_to_gemini_with_registry(body, upstream_model, &[])
 }
 
 /// 带 reasoning 注册表的 Gemini 转换(HTTP 热重载快照注入;查不到不钳)
 pub fn convert_to_gemini_with_registry(
     body: &Value,
     upstream_model: &str,
-    flavor: SchemaFlavor,
     registry: &[crate::thinking::ModelCapability],
 ) -> (Value, HashMap<String, String>) {
     let mut gemini = serde_json::json!({ "contents": [] });
@@ -73,14 +42,7 @@ pub fn convert_to_gemini_with_registry(
     let (short_to_original, original_to_short) = match body.get("tools").and_then(|t| t.as_array())
     {
         Some(tools_arr) => {
-            let is_claude_target = upstream_model.to_lowercase().contains("claude");
-            let require_ag_placeholder = antigravity_requires_validated_placeholder(upstream_model);
-            let (gemini_tools, short_map) = convert_tool_definitions(
-                tools_arr,
-                flavor,
-                is_claude_target,
-                require_ag_placeholder,
-            );
+            let (gemini_tools, short_map) = convert_tool_definitions(tools_arr);
             if !gemini_tools.is_empty() {
                 gemini["tools"] = serde_json::json!([{ "functionDeclarations": gemini_tools }]);
             }
@@ -93,18 +55,12 @@ pub fn convert_to_gemini_with_registry(
         None => (HashMap::new(), HashMap::new()),
     };
 
-    // system → systemInstruction(过滤 attribution;Antigravity 一律中和前导 Claude 身份句;
-    // 清洗 Claude 触发块压制过度推理)
+    // system → systemInstruction(过滤 attribution;清洗 Claude 触发块压制过度推理)
     let mut system_parts = Vec::new();
     match body.get("system") {
         Some(Value::String(s)) => {
             // 先清洗,再过滤 ignorable 文本
             let cleaned = super::to_openai_responses::strip_claude_system_for_gemini(s);
-            let cleaned = if flavor == SchemaFlavor::Antigravity {
-                neutralize_claude_identity(&cleaned)
-            } else {
-                cleaned
-            };
             if !cleaned.trim().is_empty() && !is_ignorable_system_text(&cleaned, upstream_model) {
                 system_parts.push(serde_json::json!({"text": cleaned.trim()}));
             }
@@ -116,11 +72,6 @@ pub fn convert_to_gemini_with_registry(
                 }
                 if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
                     let cleaned = super::to_openai_responses::strip_claude_system_for_gemini(text);
-                    let cleaned = if flavor == SchemaFlavor::Antigravity {
-                        neutralize_claude_identity(&cleaned)
-                    } else {
-                        cleaned
-                    };
                     if !cleaned.trim().is_empty()
                         && !is_ignorable_system_text(&cleaned, upstream_model)
                     {
@@ -141,36 +92,25 @@ pub fn convert_to_gemini_with_registry(
 
     // 消息
     if let Some(messages_arr) = body.get("messages").and_then(|m| m.as_array()) {
-        // 对齐 CPA:Antigravity 保留带兼容签名 thinking 块,Gemini 直连全丢
+        // 对齐 CPA:Gemini 直连丢弃 thinking 块
         gemini["contents"] = serde_json::json!(convert_messages(
             messages_arr,
             &original_to_short,
-            flavor == SchemaFlavor::Antigravity,
             upstream_model
         ));
     }
 
     // 对齐 CPA EnsureGeminiLeadingUserContent:切片历史/工具续跑时首 turn 可能为
     // model,Gemini 侧要求 contents 以 user 开头,前置空 user turn。
-    // 对齐 CPA DropGeminiTrailingThoughtOnlyContent(a2718314):先剥尾部纯 thought
-    // model turn(防 Antigravity「以 model 结尾」400,#6530)。
+    // 对齐 CPA DropGeminiTrailingThoughtOnlyContent(a2718314):剥尾部纯 thought model turn。
     // 对齐 CPA EnsureGeminiTrailingUserContent(15d2148b):尾 turn 为 model 时补空
     // user;纯 functionResponse 保留(上游期望模型续写),但 FR 嵌套媒体时仍补
-    // (#6524)。Antigravity claude 目标全部跳过(adapter 拒空 text part)。
-    // 顺序：Antigravity 对齐 CPA ensureAntigravityGeminiBoundaryUserContent（剥 → 首 → 尾，
-    // antigravity_executor.go）；Gemini 直连保持原有「首 → 剥 → 尾」不变。
-    let is_claude_target = upstream_model.to_lowercase().contains("claude");
+    // (#6524)。顺序为「首 → 剥 → 尾」。
     if let Some(contents) = gemini.get_mut("contents").and_then(|c| c.as_array_mut()) {
-        match flavor {
-            SchemaFlavor::Antigravity if is_claude_target => {}
-            SchemaFlavor::Antigravity => ensure_antigravity_gemini_boundary_user_content(contents),
-            SchemaFlavor::Gemini => {
-                // 对齐 CPA gemini_executor.go Execute/ExecuteStream（及 vertex 同位置）：外发前
-                // SanitizeGeminiRequestThoughtSignatures(body, "contents")，再补边界 user 回合
-                super::signature::sanitize_gemini_request_thought_signatures(contents);
-                ensure_gemini_boundary_user_content(contents)
-            }
-        }
+        // 对齐 CPA gemini_executor.go Execute/ExecuteStream（及 vertex 同位置）：外发前
+        // SanitizeGeminiRequestThoughtSignatures(body, "contents")，再补边界 user 回合
+        super::signature::sanitize_gemini_request_thought_signatures(contents);
+        ensure_gemini_boundary_user_content(contents);
     }
 
     // 生成配置
@@ -191,12 +131,8 @@ pub fn convert_to_gemini_with_registry(
         generation_config.insert("stopSequences".into(), stop.clone());
     }
     // output_config.format(json_schema)→ responseMimeType + responseJsonSchema(对齐 CPA
-    // 32842348/ac415c08/62c419e0);Gemini 直连 schema 原样下发,Antigravity 由
-    // convert_to_antigravity 改名 responseSchema 并按响应 schema 清洗。AG Claude 模型保守不映射
-    // (CPA 对 claude-opus/sonnet-5-5 改写进 system 结构化输出,其余 Claude 原生下发
-    // responseSchema;两者 ccextra 均未跟,保持原先丢弃)。
-    let is_antigravity_claude = flavor == SchemaFlavor::Antigravity && is_claude_target;
-    if !is_antigravity_claude && let Some(schema) = claude_output_json_schema(body) {
+    // 32842348/ac415c08/62c419e0);schema 原样下发
+    if let Some(schema) = claude_output_json_schema(body) {
         generation_config.insert("responseMimeType".into(), "application/json".into());
         generation_config.insert("responseJsonSchema".into(), schema.clone());
     }
@@ -207,8 +143,8 @@ pub fn convert_to_gemini_with_registry(
             Some("enabled") => {
                 if let Some(budget) = thinking_obj.get("budget_tokens").and_then(|b| b.as_i64()) {
                     // Gemini 4 不收 thinkingBudget(官方 400 INVALID_ARGUMENT):直连按预算
-                    // 映射 LOW/MEDIUM/HIGH(有意偏离 CPA 原样转发);Antigravity 未抓包核实,保持原样
-                    if flavor == SchemaFlavor::Gemini && is_gemini_4_model(upstream_model) {
+                    // 映射 LOW/MEDIUM/HIGH(有意偏离 CPA 原样转发)
+                    if is_gemini_4_model(upstream_model) {
                         if let Some(level) = gemini_4_level_from_budget(budget) {
                             generation_config.insert(
                                 "thinkingConfig".into(),
@@ -226,17 +162,14 @@ pub fn convert_to_gemini_with_registry(
             Some("adaptive" | "auto") => {
                 // 对齐 CPA:effort 显式给则透传 thinkingLevel;否则按目标模型
                 // thinking.max 发 thinkingBudget,查不到再兜底 "high"。
-                // Antigravity 无预算表,走 thinkingLevel,并按注册表钳到模型档位
-                // (gemini-3.8-flash-high 只认 high,effort=max 不得抬成 max)
                 let effort = body
                     .pointer("/output_config/effort")
                     .and_then(|e| e.as_str())
                     .map(|e| e.trim().to_lowercase())
                     .filter(|e| !e.is_empty());
 
-                // 预算表仅 Gemini 直连:max/缺失 → thinkingBudget
-                let use_budget_path = flavor == SchemaFlavor::Gemini
-                    && (effort.as_deref() == Some("max") || effort.is_none());
+                // max/缺失 → thinkingBudget
+                let use_budget_path = effort.as_deref() == Some("max") || effort.is_none();
 
                 if use_budget_path {
                     if let Some(max_budget) = gemini_thinking_max_budget(upstream_model) {
@@ -264,8 +197,7 @@ pub fn convert_to_gemini_with_registry(
                         _ => "high",
                     };
                     // 对齐 CPA 9dfddd61:generativelanguage 大小写敏感,小写 level 触发
-                    // 400 invalid argument;Antigravity 同样大写(对齐 CPA 07dea1d04:
-                    // normalizeAntigravityV1InternalThinkingLevelDoc 覆盖所有 v1internal 路由)
+                    // 400 invalid argument
                     let level = level.to_uppercase();
                     generation_config.insert(
                         "thinkingConfig".into(),
@@ -282,17 +214,15 @@ pub fn convert_to_gemini_with_registry(
     }
 
     // tool_choice(对齐 CPA:auto/none/any/tool,名称清洗后与声明一致)
-    // strict 工具触发 VALIDATED(对齐 CPA f247e2b0,仅 Gemini 直连;
-    // Antigravity 的 VALIDATED 由 claude 模型触发,不随 strict)
-    let has_strict_tool = flavor == SchemaFlavor::Gemini
-        && body
-            .get("tools")
-            .and_then(|t| t.as_array())
-            .is_some_and(|tools| {
-                tools
-                    .iter()
-                    .any(|t| t.get("strict") == Some(&Value::Bool(true)))
-            });
+    // strict 工具触发 VALIDATED(对齐 CPA f247e2b0)
+    let has_strict_tool = body
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|t| t.get("strict") == Some(&Value::Bool(true)))
+        });
     let tool_choice = body.get("tool_choice").filter(|tc| !tc.is_null());
     if let Some(tool_choice) = tool_choice {
         let (choice_type, choice_name) = match tool_choice {
@@ -324,14 +254,8 @@ pub fn convert_to_gemini_with_registry(
                         .get(choice_name)
                         .cloned()
                         .unwrap_or_else(|| sanitize_function_name(choice_name));
-                    // 对齐 CPA 6a26e92a:Antigravity tool_choice 冲突名加前缀
-                    let upstream_name = if flavor == SchemaFlavor::Antigravity {
-                        antigravity_tool_name_to_upstream(&gemini_name)
-                    } else {
-                        gemini_name
-                    };
                     gemini["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"] =
-                        serde_json::json!([upstream_name]);
+                        serde_json::json!([gemini_name]);
                 }
             }
             _ => {}
@@ -342,21 +266,6 @@ pub fn convert_to_gemini_with_registry(
     }
 
     (gemini, short_to_original)
-}
-
-/// 对齐 sub2api dd292e3b0:仅中和 system 块开头的 Claude 身份句，保留后续指令。
-fn neutralize_claude_identity(text: &str) -> String {
-    static OPENER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?i)^[ \t\r\n]*You are (?:a Claude agent, built on Anthropic'?s Claude Agent SDK|Claude Code, Anthropic'?s official CLI for Claude(?:, running within the Claude Agent SDK)?)\.?",
-        )
-        .unwrap()
-    });
-    if let Some(matched) = OPENER.find(text) {
-        format!("You are an AI agent.{}", &text[matched.end()..])
-    } else {
-        text.to_string()
-    }
 }
 
 /// 对齐 CPA registry models.json gemini 节 thinking.max(仅 Gemini 直连目标)
@@ -450,19 +359,10 @@ fn content_is_thought_only_model_turn(content: &Value) -> bool {
 }
 
 /// Gemini 直连：首 turn 为 model 时前置空 user;剥尾部纯 thought model turn;尾 model turn
-/// 补空 user(ccextra 既有顺序,不随 AG 对齐改动)。
+/// 补空 user。
 pub(crate) fn ensure_gemini_boundary_user_content(contents: &mut Vec<Value>) {
     ensure_gemini_leading_user_content(contents);
     drop_gemini_trailing_thought_only_content(contents);
-    ensure_gemini_trailing_user_content(contents);
-}
-
-/// Antigravity 非 Claude 目标(对齐 CPA ensureAntigravityGeminiBoundaryUserContent):
-/// 先 DropGeminiTrailingThoughtOnlyContent,再 EnsureGeminiBoundaryUserContent(首 → 尾)。
-/// 转换器与 AG replay prepare 之后共用。
-pub(crate) fn ensure_antigravity_gemini_boundary_user_content(contents: &mut Vec<Value>) {
-    drop_gemini_trailing_thought_only_content(contents);
-    ensure_gemini_leading_user_content(contents);
     ensure_gemini_trailing_user_content(contents);
 }
 
@@ -513,14 +413,7 @@ fn ensure_gemini_trailing_user_content(contents: &mut Vec<Value>) {
 /// web_search 服务端工具剥离(对齐 CPA:无 input_schema 自然排除)
 ///
 /// 返回 (转换后的定义数组, 短名→原名映射)
-/// `is_claude_target`:Antigravity Claude 时展平 parameters 多分支 anyOf/oneOf(对齐 CPA 5efe9758)
-/// `require_ag_placeholder`:对齐 CPA requirePlaceholder(claude / gemini-3-pro / gemini-3.1-pro)
-pub fn convert_tool_definitions(
-    tools: &[Value],
-    flavor: SchemaFlavor,
-    is_claude_target: bool,
-    require_ag_placeholder: bool,
-) -> (Vec<Value>, HashMap<String, String>) {
+pub fn convert_tool_definitions(tools: &[Value]) -> (Vec<Value>, HashMap<String, String>) {
     let mut gemini_tools = Vec::new();
     let mut short_to_original = HashMap::new();
 
@@ -555,28 +448,12 @@ pub fn convert_tool_definitions(
             .cloned()
             .unwrap_or_else(|| sanitize_function_name(original_name));
 
-        // 对齐 CPA 6a26e92a:Antigravity 冲突工具名加 external_ 前缀
-        let upstream_name = if flavor == SchemaFlavor::Antigravity {
-            antigravity_tool_name_to_upstream(&short_name)
-        } else {
-            short_name.clone()
-        };
-
-        let mut gemini_tool = serde_json::json!({ "name": upstream_name });
+        let mut gemini_tool = serde_json::json!({ "name": short_name.clone() });
         if let Some(desc) = tool.get("description") {
             gemini_tool["description"] = desc.clone();
         }
         if let Some(input_schema) = tool.get("input_schema") {
-            let mut schema = match flavor {
-                SchemaFlavor::Gemini => clean_json_schema_for_gemini(input_schema),
-                // 对齐 CPA 5efe9758:仅 AG+claude 参数 schema 展平多分支 union
-                SchemaFlavor::Antigravity if is_claude_target => {
-                    clean_nested_schema_for_antigravity_claude(input_schema)
-                }
-                SchemaFlavor::Antigravity => {
-                    clean_nested_schema_for_antigravity_tool(input_schema, require_ag_placeholder)
-                }
-            };
+            let mut schema = clean_json_schema_for_gemini(input_schema);
 
             // 对齐 CPA f051442:Terminal 工具剥离 description 参数(防 Gemini 误填自然语言)
             if is_terminal_tool(original_name) {
@@ -662,19 +539,6 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_to_antigravity_claude_skips_empty_user_turn() {
-        let anthropic = json!({
-            "model": "m", "max_tokens": 100,
-            "messages": [{"role": "assistant", "content": [{"type": "text", "text": "resume"}]}]
-        });
-        let (gemini, _) =
-            convert_to_gemini_with(&anthropic, "claude-opus-5", SchemaFlavor::Antigravity);
-        let contents = gemini["contents"].as_array().unwrap();
-        assert_eq!(contents.len(), 1);
-        assert_eq!(contents[0]["role"], "model");
-    }
-
-    #[test]
     fn test_convert_to_gemini_sampling_params() {
         let anthropic = json!({
             "model": "m", "max_tokens": 100, "temperature": 0.5, "top_p": 0.9, "top_k": 40,
@@ -705,22 +569,6 @@ mod tests {
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0]["text"], "You are helpful");
         assert_eq!(gemini["systemInstruction"]["role"], "user");
-    }
-
-    #[test]
-    fn test_convert_to_antigravity_neutralizes_all_claude_identities() {
-        let anthropic = json!({
-            "model": "m", "max_tokens": 100,
-            "system": [
-                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK. Solve bugs."},
-            ],
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        let (gemini, _) =
-            convert_to_gemini_with(&anthropic, "gemini-2.5-pro", SchemaFlavor::Antigravity);
-        let parts = gemini["systemInstruction"]["parts"].as_array().unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0]["text"], "You are an AI agent. Solve bugs.");
     }
 
     #[test]
@@ -782,27 +630,6 @@ IMPORTANT: Assist with authorized security testing.
         assert!(!combined_text.contains("<response_style>"));
         assert!(!combined_text.contains("Be very verbose"));
         assert!(!combined_text.contains("IMPORTANT: Assist with authorized security testing"));
-    }
-
-    #[test]
-    fn test_convert_to_antigravity_claude_neutralizes_identity() {
-        // AG Claude 与 AG Gemini 同处理:前导身份句中和为 You are an AI agent.
-        let anthropic = json!({
-            "model": "m", "max_tokens": 100,
-            "system": [
-                {"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
-                {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude. Solve bugs."},
-                {"type": "text", "text": "You are helpful"}
-            ],
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        let (gemini, _) =
-            convert_to_gemini_with(&anthropic, "claude-opus-5", SchemaFlavor::Antigravity);
-        let parts = gemini["systemInstruction"]["parts"].as_array().unwrap();
-        assert_eq!(parts.len(), 3);
-        assert_eq!(parts[0]["text"], "You are an AI agent.");
-        assert_eq!(parts[1]["text"], "You are an AI agent. Solve bugs.");
-        assert_eq!(parts[2]["text"], "You are helpful");
     }
 
     #[test]
@@ -949,65 +776,6 @@ IMPORTANT: Assist with authorized security testing.
     }
 
     #[test]
-    fn test_convert_to_antigravity_gemini_4_thinking_unchanged() {
-        // Antigravity:adaptive 走大写 thinkingLevel(对齐 CPA 07dea1d04);enabled 预算原样转发(未抓包,暂不改)
-        let adaptive = json!({
-            "model": "m", "max_tokens": 1000,
-            "thinking": {"type": "adaptive"},
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        let (gemini, _) =
-            convert_to_gemini_with(&adaptive, "gemini-4-argon-high", SchemaFlavor::Antigravity);
-        assert_eq!(
-            gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "HIGH"
-        );
-        let enabled = json!({
-            "model": "m", "max_tokens": 1000,
-            "thinking": {"type": "enabled", "budget_tokens": 4096},
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        let (gemini, _) =
-            convert_to_gemini_with(&enabled, "gemini-4-argon-high", SchemaFlavor::Antigravity);
-        assert_eq!(
-            gemini["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            4096
-        );
-    }
-
-    #[test]
-    fn test_convert_to_antigravity_thinking_level_uppercase() {
-        // 对齐 CPA 07dea1d04:v1internal 全路由把小写 thinkingLevel 归一为大写
-        let body = |effort: &str| {
-            json!({
-                "model": "m", "max_tokens": 1000,
-                "thinking": {"type": "adaptive"},
-                "output_config": {"effort": effort},
-                "messages": [{"role": "user", "content": "hi"}]
-            })
-        };
-        let (gemini, _) = convert_to_gemini_with(
-            &body("high"),
-            "gemini-3.8-flash-high",
-            SchemaFlavor::Antigravity,
-        );
-        assert_eq!(
-            gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "HIGH"
-        );
-        // 注册表未收录的模型不钳制,medium 原档位大写
-        let (gemini, _) = convert_to_gemini_with(
-            &body("medium"),
-            "gemini-x-unknown",
-            SchemaFlavor::Antigravity,
-        );
-        assert_eq!(
-            gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "MEDIUM"
-        );
-    }
-
-    #[test]
     fn test_convert_to_gemini_appends_trailing_user_turn() {
         // 对齐 CPA 5dc428f3:尾 turn 为 model 时补空 user turn
         let anthropic = json!({
@@ -1018,22 +786,6 @@ IMPORTANT: Assist with authorized security testing.
             ]
         });
         let (gemini, _) = convert_to_gemini(&anthropic, "gemini-2.5-pro");
-        let contents = gemini["contents"].as_array().unwrap();
-        assert_eq!(contents.len(), 3);
-        assert_eq!(contents[2]["role"], "user");
-        assert_eq!(contents[2]["parts"][0]["text"], "");
-
-        // Antigravity claude 目标跳过(adapter 拒空 text part)
-        let (gemini, _) =
-            convert_to_gemini_with(&anthropic, "claude-opus-5", SchemaFlavor::Antigravity);
-        assert_eq!(gemini["contents"].as_array().unwrap().len(), 2);
-
-        // Antigravity 非 claude 目标同样补齐(跳过条件只限 claude 目标,不限 flavor)
-        let (gemini, _) = convert_to_gemini_with(
-            &anthropic,
-            "gemini-3.8-flash-high",
-            SchemaFlavor::Antigravity,
-        );
         let contents = gemini["contents"].as_array().unwrap();
         assert_eq!(contents.len(), 3);
         assert_eq!(contents[2]["role"], "user");
@@ -1074,42 +826,11 @@ IMPORTANT: Assist with authorized security testing.
                 ]}
             ]
         });
-        let (gemini, _) = convert_to_gemini_with(
-            &anthropic,
-            "gemini-3.8-flash-high",
-            SchemaFlavor::Antigravity,
-        );
+        let (gemini, _) = convert_to_gemini(&anthropic, "gemini-3.8-flash-high");
         let contents = gemini["contents"].as_array().unwrap();
         assert_eq!(contents.len(), 1);
         assert_eq!(contents[0]["role"], "user");
         assert_eq!(contents[0]["parts"][0]["text"], "hi");
-    }
-
-    #[test]
-    fn test_keeps_trailing_model_turn_with_visible_text() {
-        // 含真实文本的 model turn 不剥,仍补空 user
-        let anthropic = json!({
-            "model": "m", "max_tokens": 100,
-            "messages": [
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": [
-                    {"type": "thinking", "thinking": "reason"},
-                    {"type": "text", "text": "answer"}
-                ]}
-            ]
-        });
-        let (gemini, _) = convert_to_gemini_with(
-            &anthropic,
-            "gemini-3.8-flash-high",
-            SchemaFlavor::Antigravity,
-        );
-        let contents = gemini["contents"].as_array().unwrap();
-        assert_eq!(contents.len(), 3);
-        assert_eq!(contents[1]["role"], "model");
-        assert_eq!(contents[1]["parts"][0]["thought"], true);
-        assert_eq!(contents[1]["parts"][1]["text"], "answer");
-        assert_eq!(contents[2]["role"], "user");
-        assert_eq!(contents[2]["parts"][0]["text"], "");
     }
 
     #[test]
@@ -1183,81 +904,6 @@ IMPORTANT: Assist with authorized security testing.
         assert!(!content_has_function_response_media(&plain));
     }
 
-    fn adaptive_max_body() -> Value {
-        json!({
-            "model": "m", "max_tokens": 1000,
-            "thinking": {"type": "adaptive"},
-            "output_config": {"effort": "max"},
-            "messages": [{"role": "user", "content": "hi"}]
-        })
-    }
-
-    #[test]
-    fn test_antigravity_clamps_effort_max_to_high_sku() {
-        // high SKU 注册表只认 high,effort=max 不得抬成其他
-        let registry = vec![crate::thinking::ModelCapability {
-            id: "gemini-3.8-flash-high".into(),
-            reasoning_levels: vec!["high".into()],
-            force_effort: None,
-            max_completion_tokens: None,
-        }];
-        let (gemini, _) = convert_to_gemini_with_registry(
-            &adaptive_max_body(),
-            "gemini-3.8-flash-high",
-            SchemaFlavor::Antigravity,
-            &registry,
-        );
-        assert_eq!(
-            gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "HIGH"
-        );
-        assert!(
-            gemini["generationConfig"]["thinkingConfig"]
-                .get("thinkingBudget")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_antigravity_default_effort_clamps_to_high_sku() {
-        // 无 output_config.effort 时 CPA 缺省 high,再按 SKU 钳制
-        let anthropic = json!({
-            "model": "m", "max_tokens": 1000,
-            "thinking": {"type": "adaptive"},
-            "messages": [{"role": "user", "content": "hi"}]
-        });
-        let (gemini, _) = convert_to_gemini_with(
-            &anthropic,
-            "gemini-3.8-flash-high",
-            SchemaFlavor::Antigravity,
-        );
-        assert_eq!(
-            gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "HIGH"
-        );
-    }
-
-    #[test]
-    fn test_antigravity_force_effort_overrides_inbound() {
-        // force_effort 固定档:入站 max 不按 SKU 钳,直接改写为 low
-        let registry = vec![crate::thinking::ModelCapability {
-            id: "gemini-3.8-flash-high".into(),
-            reasoning_levels: vec!["high".into()],
-            force_effort: Some("low".into()),
-            max_completion_tokens: None,
-        }];
-        let (gemini, _) = convert_to_gemini_with_registry(
-            &adaptive_max_body(),
-            "gemini-3.8-flash-high",
-            SchemaFlavor::Antigravity,
-            &registry,
-        );
-        assert_eq!(
-            gemini["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "LOW"
-        );
-    }
-
     #[test]
     fn test_convert_to_gemini_tool_choice() {
         let base = |tc: Value| {
@@ -1270,15 +916,7 @@ IMPORTANT: Assist with authorized security testing.
         };
         let (g, _) = convert_to_gemini(&base(json!({"type": "none"})), "m");
         assert_eq!(g["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
-        // Gemini 直连与 Antigravity 均保留工具声明(对齐 CPA 80aa2b1d)
-        assert!(g.get("tools").is_some());
-
-        let (g, _) = convert_to_gemini_with(
-            &base(json!({"type": "none"})),
-            "gemini-3.8-flash-high",
-            SchemaFlavor::Antigravity,
-        );
-        assert_eq!(g["toolConfig"]["functionCallingConfig"]["mode"], "NONE");
+        // 保留工具声明(对齐 CPA 80aa2b1d)
         assert!(g.get("tools").is_some());
         assert_eq!(g["tools"][0]["functionDeclarations"][0]["name"], "Read");
 
@@ -1335,14 +973,6 @@ IMPORTANT: Assist with authorized security testing.
         let mut not_strict = strict_base(json!({"type": "auto"}));
         not_strict["tools"][0]["strict"] = json!(false);
         let (g, _) = convert_to_gemini(&not_strict, "m");
-        assert_eq!(g["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
-
-        // Antigravity 不随 strict 触发(VALIDATED 由 claude 模型决定)
-        let (g, _) = convert_to_gemini_with(
-            &strict_base(json!({"type": "auto"})),
-            "gemini-3.8-flash",
-            SchemaFlavor::Antigravity,
-        );
         assert_eq!(g["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
 
         // strict 不外泄进 functionDeclarations
@@ -1407,8 +1037,7 @@ IMPORTANT: Assist with authorized security testing.
                 "properties": {"path": {"type": "STRING"}}
             }
         })];
-        let (gemini_tools, short_map) =
-            convert_tool_definitions(&tools, SchemaFlavor::Gemini, false, false);
+        let (gemini_tools, short_map) = convert_tool_definitions(&tools);
 
         assert_eq!(gemini_tools.len(), 1);
         assert_eq!(gemini_tools[0]["name"], "Read");
@@ -1438,8 +1067,7 @@ IMPORTANT: Assist with authorized security testing.
                 "required": ["command", "description"]
             }
         })];
-        let (gemini_tools, _) =
-            convert_tool_definitions(&tools, SchemaFlavor::Gemini, false, false);
+        let (gemini_tools, _) = convert_tool_definitions(&tools);
 
         let schema = &gemini_tools[0]["parametersJsonSchema"];
         let props = schema["properties"].as_object().unwrap();
@@ -1472,8 +1100,7 @@ IMPORTANT: Assist with authorized security testing.
                 "required": ["query", "description"]
             }
         })];
-        let (gemini_tools, _) =
-            convert_tool_definitions(&tools, SchemaFlavor::Gemini, false, false);
+        let (gemini_tools, _) = convert_tool_definitions(&tools);
 
         let schema = &gemini_tools[0]["parametersJsonSchema"];
         let props = schema["properties"].as_object().unwrap();
@@ -1489,71 +1116,12 @@ IMPORTANT: Assist with authorized security testing.
     }
 
     #[test]
-    fn test_antigravity_requires_validated_placeholder_gate() {
-        assert!(antigravity_requires_validated_placeholder("claude-opus-5"));
-        assert!(antigravity_requires_validated_placeholder("gemini-3-pro"));
-        assert!(antigravity_requires_validated_placeholder(
-            "gemini-3.1-pro-preview"
-        ));
-        assert!(!antigravity_requires_validated_placeholder(
-            "gemini-3.8-flash-high"
-        ));
-        assert!(!antigravity_requires_validated_placeholder(
-            "gemini-2.5-pro"
-        ));
-    }
-
-    #[test]
-    fn test_convert_tool_definitions_claude_flattens_multibranch() {
-        // 对齐 CPA 5efe9758:仅 AG+claude 展平 parameters 多分支 union
-        let tools = vec![json!({
-            "name": "submit",
-            "description": "d",
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "item": {
-                        "anyOf": [
-                            {"type": "string"},
-                            {
-                                "type": "object",
-                                "properties": {"image": {"type": "string"}},
-                                "required": ["image"]
-                            }
-                        ]
-                    }
-                },
-                "required": ["item"]
-            }
-        })];
-        let (claude_tools, _) =
-            convert_tool_definitions(&tools, SchemaFlavor::Antigravity, true, true);
-        let schema = &claude_tools[0]["parametersJsonSchema"];
-        assert!(
-            schema["properties"]["item"].get("anyOf").is_none(),
-            "{schema}"
-        );
-        assert_eq!(schema["properties"]["item"]["type"], "object");
-
-        let (ag_tools, _) =
-            convert_tool_definitions(&tools, SchemaFlavor::Antigravity, false, false);
-        assert_eq!(
-            ag_tools[0]["parametersJsonSchema"]["properties"]["item"]["anyOf"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-    }
-
-    #[test]
     fn test_convert_tool_definitions_sanitize_conflict() {
         let tools = vec![
             json!({"name": "tool-name", "input_schema": {"type": "object"}}),
             json!({"name": "tool_name", "input_schema": {"type": "object"}}),
         ];
-        let (gemini_tools, short_map) =
-            convert_tool_definitions(&tools, SchemaFlavor::Gemini, false, false);
+        let (gemini_tools, short_map) = convert_tool_definitions(&tools);
         // 对齐 CPA:"-" 保留,不再冲突
         assert_eq!(gemini_tools[0]["name"], "tool-name");
         assert_eq!(gemini_tools[1]["name"], "tool_name");
@@ -1561,41 +1129,8 @@ IMPORTANT: Assist with authorized security testing.
         assert_eq!(short_map.get("tool_name").unwrap(), "tool_name");
     }
 
-    /// 边界顺序：AG 对齐 CPA（剥 → 首 → 尾），Gemini 直连保持既有（首 → 剥 → 尾）。
-    /// 只有「除合成首 user 外全是尾部纯 thought model 回合」时两者结果不同。
-    #[test]
-    fn boundary_order_antigravity_matches_cpa_gemini_unchanged() {
-        let thought_only = json!({"role": "model", "parts": [{"text": "t", "thought": true}]});
-        let empty_user = json!({"role": "user", "parts": [{"text": ""}]});
-
-        let mut ag = vec![thought_only.clone()];
-        ensure_antigravity_gemini_boundary_user_content(&mut ag);
-        assert_eq!(
-            ag,
-            vec![empty_user.clone(), thought_only.clone(), empty_user.clone()]
-        );
-
-        let mut gemini = vec![thought_only.clone()];
-        ensure_gemini_boundary_user_content(&mut gemini);
-        assert_eq!(gemini, vec![empty_user.clone()]);
-
-        // 常见形态两者一致：尾部纯 thought 被剥，以 user 结尾
-        let common = vec![
-            json!({"role": "user", "parts": [{"text": "q"}]}),
-            json!({"role": "model", "parts": [{"text": "a"}]}),
-            thought_only,
-        ];
-        let (mut a, mut g) = (common.clone(), common);
-        ensure_antigravity_gemini_boundary_user_content(&mut a);
-        ensure_gemini_boundary_user_content(&mut g);
-        assert_eq!(a, g);
-        assert_eq!(a.len(), 3);
-        assert_eq!(a[2], empty_user);
-    }
-
     /// 对齐 CPA gemini_executor.go Execute/ExecuteStream：Gemini 直连外发前跑
     /// SanitizeGeminiRequestThoughtSignatures——并行 call 只有首个带哨兵，兄弟 call 去签名；
-    /// Antigravity 走 prepare 链，不在 converter 里 sanitize。
     #[test]
     fn gemini_direct_sanitizes_parallel_call_signatures() {
         let body = json!({
@@ -1628,15 +1163,5 @@ IMPORTANT: Assist with authorized security testing.
         );
         assert!(parts[1].get("thoughtSignature").is_none());
         assert!(parts[1].get("thought_signature").is_none());
-
-        let (ag, _) =
-            convert_to_gemini_with_registry(&body, "gemini-3-pro", SchemaFlavor::Antigravity, &[]);
-        let ag_model = ag["contents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|c| c["role"] == "model")
-            .unwrap();
-        assert!(ag_model["parts"][1].get("thoughtSignature").is_some());
     }
 }

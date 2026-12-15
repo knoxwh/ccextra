@@ -137,7 +137,7 @@ pub fn to_anthropic_error(body: &[u8], status: StatusCode) -> Vec<u8> {
     serde_json::to_vec(&anthropic_error_value(body, status)).unwrap_or_default()
 }
 
-/// Gemini / Antigravity 上游错误 → anthropic 错误形状;`invalid_request_error` 且文案为
+/// Gemini 上游错误 → anthropic 错误形状;`invalid_request_error` 且文案为
 /// Google 输入 token 超限时加 `prompt is too long: ` 前缀,让 Claude Code 识别上下文溢出
 /// 并自动压缩(对齐 CPA `ff9339fe` normalizeClaudePromptTooLongMessage)。
 pub fn to_google_anthropic_error(body: &[u8], status: StatusCode) -> Vec<u8> {
@@ -414,7 +414,7 @@ mod tests {
         assert_eq!(out["error"]["message"], msg);
     }
 
-    /// 非 Google 车道(to_anthropic_error)不改写,只作用于 Gemini / Antigravity
+    /// 非 Google 车道(to_anthropic_error)不改写,只作用于 Gemini
     #[test]
     fn non_google_error_conversion_keeps_message() {
         let body = google_error(400, GOOGLE_MSG, "INVALID_ARGUMENT");

@@ -14,7 +14,6 @@ pub enum Protocol {
     #[serde(rename = "openai_responses")]
     OpenAiResponses,
     Gemini,
-    Antigravity,
 }
 
 #[derive(Debug, Clone)]
@@ -90,13 +89,13 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub prompt_cache_key: bool,
     pub models: Vec<ModelConfig>,
-    /// 额外元数据(用于 Antigravity 的 project_id 等)
+    /// 额外元数据(如 OAuth provider 的 credential_path / provider_type)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<std::collections::HashMap<String, String>>,
 }
 
 impl ProviderConfig {
-    /// 运行时构造 ProviderConfig（用于动态注入，如 Antigravity）
+    /// 运行时构造 ProviderConfig（用于动态注入的 OAuth provider）
     pub fn new(
         name: String,
         protocol: Protocol,
@@ -118,7 +117,7 @@ impl ProviderConfig {
         }
     }
 
-    /// 设置 metadata (用于 Antigravity provider)
+    /// 设置 metadata (用于动态注入的 OAuth provider)
     pub fn with_metadata(mut self, metadata: std::collections::HashMap<String, String>) -> Self {
         self.metadata = Some(metadata);
         self
@@ -506,17 +505,17 @@ models:
     #[test]
     fn test_gemini_protocol_parse() {
         let yaml = r#"
-name: antigravity
+name: gemini-test
 protocol: gemini
 base_url: ""
 key: placeholder
 models:
   - name: gemini-2.0-flash-thinking-exp
-    alias: ag-gemini-thinking
+    alias: gemini-thinking
 "#;
         let provider: ProviderConfig = yaml_serde::from_str(yaml).unwrap();
         assert_eq!(provider.protocol, Protocol::Gemini);
-        assert_eq!(provider.name, "antigravity");
+        assert_eq!(provider.name, "gemini-test");
         assert_eq!(provider.base_urls().len(), 1);
         assert_eq!(provider.base_urls()[0], "");
     }

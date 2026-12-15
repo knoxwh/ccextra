@@ -1,7 +1,7 @@
 use super::*;
 use crate::http::{
-    AppState, ConfigSnapshot, LoggingConfig, NormalizeConfig, PayloadRule, ProviderRefreshConfig,
-    RuntimeConfig, UserAgentSet, app, auth::auth_cache, claude_relay::CLAUDE_ACCEPT_ENCODING,
+    AppState, ConfigSnapshot, LoggingConfig, NormalizeConfig, PayloadRule, RuntimeConfig,
+    UserAgentSet, app, auth::auth_cache, claude_relay::CLAUDE_ACCEPT_ENCODING,
     claude_relay::is_claude_passthrough_header_excluded,
 };
 use crate::upstream::UpstreamClient;
@@ -85,7 +85,6 @@ fn build_state(
             claude_cli: Arc::new("claude-cli/2.1.319".into()),
             codex_tui: Arc::new("codex_cli_rs/0.153.3".into()),
             grok_version: Arc::new("1.0.46".into()),
-            antigravity: Arc::new("antigravity/hub/2.10.0".into()),
         },
         thinking_registry: Arc::new(vec![]),
     };
@@ -94,7 +93,6 @@ fn build_state(
         providers,
         payload_rules,
         runtime,
-        refresh: ProviderRefreshConfig::default(),
     });
     AppState {
         config: Arc::new(RwLock::new(snapshot)),
@@ -102,10 +100,6 @@ fn build_state(
         reload: Arc::new(|| Box::pin(async { Err(anyhow::anyhow!("unused")) })),
         drift: DriftState::new(64),
         replay_cache: crate::sse::replay_cache::ReplayCache::new(Duration::from_secs(60), 64),
-        ag_replay_cache: crate::sse::antigravity_replay_cache::AgReplayCache::new(
-            Duration::from_secs(60),
-            64,
-        ),
         kimi_thinking_replay_cache:
             crate::sse::kimi_thinking_replay_cache::KimiThinkingReplayCache::new(
                 Duration::from_secs(60),

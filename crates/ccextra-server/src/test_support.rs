@@ -1,4 +1,4 @@
-use axum::{Router, body::Body, http::StatusCode};
+use axum::{Router, http::StatusCode};
 use bytes::Bytes;
 
 pub(crate) struct TestServer {
@@ -74,14 +74,6 @@ pub(crate) fn response(status: StatusCode, body: impl Into<reqwest::Body>) -> re
         .body(body.into())
         .unwrap()
         .into()
-}
-
-pub(crate) fn stalled_body() -> Body {
-    use futures::StreamExt;
-    Body::from_stream(
-        futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(b"{"))])
-            .chain(futures::stream::pending()),
-    )
 }
 
 #[derive(Clone, Default)]

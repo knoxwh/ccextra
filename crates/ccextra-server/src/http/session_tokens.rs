@@ -23,10 +23,10 @@ where
     // scope 缺失同样零成本透传。
     let active =
         scope.is_some() && !matches!(protocol, Protocol::Claude | Protocol::AnthropicOfficial);
-    // 预过滤关键词按协议选:Gemini/AG 的 cpaUsageMetadata 是大写 Usage,
-    // 小写 "usage" 会漏帧;其四条取值路径均含 promptTokenCount。
+    // 预过滤关键词按协议选:Gemini 的 usageMetadata 无小写 "usage" 子串,
+    // 其取值路径均含 promptTokenCount。
     let usage_keyword = match protocol {
-        Protocol::Gemini | Protocol::Antigravity => "promptTokenCount",
+        Protocol::Gemini => "promptTokenCount",
         Protocol::Claude
         | Protocol::AnthropicOfficial
         | Protocol::OpenAiChat
@@ -56,10 +56,8 @@ where
                             Protocol::OpenAiChat => value.pointer("/usage/prompt_tokens")
                                 .or_else(|| value.pointer("/choices/0/usage/prompt_tokens")),
                             Protocol::OpenAiResponses => value.pointer("/response/usage/input_tokens"),
-                            Protocol::Gemini | Protocol::Antigravity => value.pointer("/response/usageMetadata/promptTokenCount")
-                                .or_else(|| value.pointer("/response/cpaUsageMetadata/promptTokenCount"))
-                                .or_else(|| value.pointer("/usageMetadata/promptTokenCount"))
-                                .or_else(|| value.pointer("/cpaUsageMetadata/promptTokenCount")),
+                            Protocol::Gemini => value.pointer("/response/usageMetadata/promptTokenCount")
+                                .or_else(|| value.pointer("/usageMetadata/promptTokenCount")),
                             Protocol::Claude | Protocol::AnthropicOfficial => None,
                         }.and_then(serde_json::Value::as_u64)
                             .and_then(|tokens| usize::try_from(tokens).ok())
@@ -190,7 +188,7 @@ fn extract_cache_usage_tokens(
                 .unwrap_or(0);
             Some((cache_read, cache_creation))
         }
-        Protocol::Gemini | Protocol::Antigravity => None,
+        Protocol::Gemini => None,
         Protocol::AnthropicOfficial => {
             tracing::error!("AnthropicOfficial 不应进入 extract_cache_usage_tokens");
             None
@@ -355,20 +353,6 @@ mod tests {
         )
         .await;
         assert_eq!(scope.0.lock().unwrap().get("s"), Some(9));
-    }
-
-    /// AG 会发只带 cpaUsageMetadata(大写 Usage)的帧,预过滤不得漏掉
-    #[tokio::test]
-    async fn tap_antigravity_cpa_usage_metadata_survives_prefilter() {
-        let scope = scope();
-        let frames = vec!["data: {\"cpaUsageMetadata\":{\"promptTokenCount\":11}}\n\n".to_string()];
-        drain_tap(
-            ccextra_core::route::Protocol::Antigravity,
-            Some(scope.clone()),
-            frames,
-        )
-        .await;
-        assert_eq!(scope.0.lock().unwrap().get("s"), Some(11));
     }
 
     #[tokio::test]

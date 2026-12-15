@@ -418,7 +418,6 @@ dependencies = [
  "http-body-util",
  "lru",
  "md-5",
- "regex",
  "reqwest",
  "serde",
  "serde_json",

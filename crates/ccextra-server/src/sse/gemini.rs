@@ -151,19 +151,17 @@ fn map_google_rpc_status_to_http(code: i64, status: &str) -> u16 {
     }
 }
 
-/// 流内错误帧识别(对齐 CPA 44c9b4e06 geminiInBandError):Gemini 直连带非空 candidates
-/// 不算错误;Antigravity 不豁免(CPA AG 执行器 extractAntigravityInBandError 只看
-/// error / response.error,不看 candidates,也与本函数此前对 AG 的行为一致)。
+/// 流内错误帧识别(对齐 CPA 44c9b4e06 geminiInBandError):带非空 candidates 不算错误。
 /// 取 error / response.error(对象或非空字符串);code 缺失或不在 400..=599 时回退
 /// status_code,再经 gRPC code/status 映射。返回 (HTTP 状态, 归一化 `{"error":...}` body)
-fn gemini_in_band_error(chunk: &serde_json::Value, antigravity: bool) -> Option<(u16, Vec<u8>)> {
+fn gemini_in_band_error(chunk: &serde_json::Value) -> Option<(u16, Vec<u8>)> {
     let has_candidates = |path: &str| {
         chunk
             .pointer(path)
             .and_then(serde_json::Value::as_array)
             .is_some_and(|c| !c.is_empty())
     };
-    if !antigravity && (has_candidates("/candidates") || has_candidates("/response/candidates")) {
+    if has_candidates("/candidates") || has_candidates("/response/candidates") {
         return None;
     }
     let error = [chunk.get("error"), chunk.pointer("/response/error")]
@@ -199,22 +197,11 @@ fn gemini_in_band_error(chunk: &serde_json::Value, antigravity: bool) -> Option<
     ))
 }
 
-/// AG replay 账本旁路(AgStreamReplayExtractor)复用:与 relay 同口径判定 AG 流内错误帧
-/// (RPC 数组先解包,error / response.error,Antigravity 不因 candidates 豁免)
-pub(crate) fn is_antigravity_in_band_error_frame(frame: &serde_json::Value) -> bool {
-    if frame.is_array() {
-        gemini_in_band_error(&unwrap_google_rpc_error_array(frame.clone()), true).is_some()
-    } else {
-        gemini_in_band_error(frame, true).is_some()
-    }
-}
-
 fn process_gemini_events(
     events: Vec<SseEvent>,
     relay: &mut GeminiRelayState,
     input_tokens: i64,
     tool_map: &HashMap<String, String>,
-    signature_model: Option<&str>,
     original_request: Option<&serde_json::Value>,
 ) -> Vec<Bytes> {
     let mut output = Vec::new();
@@ -249,8 +236,8 @@ fn process_gemini_events(
         };
 
         // 无 `event: error` 的流内错误帧:转 Anthropic error 收尾,不再按正常结束
-        // (对齐 CPA 44c9b4e06 geminiInBandError;Antigravity 同经 MapGoogleRPCStatusToHTTP)
-        if let Some((code, error_body)) = gemini_in_band_error(&chunk, signature_model.is_some()) {
+        // (对齐 CPA 44c9b4e06 geminiInBandError)
+        if let Some((code, error_body)) = gemini_in_band_error(&chunk) {
             let status = axum::http::StatusCode::from_u16(code)
                 .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
             // Google 输入 token 超限加 `prompt is too long: ` 前缀(对齐 CPA ff9339fe)
@@ -265,14 +252,12 @@ fn process_gemini_events(
             continue;
         }
 
-        // Antigravity 信封解包;usageMetadata 可能在信封根或 cpaUsageMetadata。
-        let mut chunk = match chunk.get("response") {
+        // `response` 信封解包;usageMetadata 可能在信封根。
+        let chunk = match chunk.get("response") {
             Some(inner) => {
                 let mut inner = inner.clone();
                 if inner.get("usageMetadata").is_none()
-                    && let Some(usage) = chunk
-                        .get("usageMetadata")
-                        .or_else(|| chunk.get("cpaUsageMetadata"))
+                    && let Some(usage) = chunk.get("usageMetadata")
                 {
                     inner["usageMetadata"] = usage.clone();
                 }
@@ -280,11 +265,6 @@ fn process_gemini_events(
             }
             None => chunk,
         };
-        if chunk.get("usageMetadata").is_none()
-            && let Some(usage) = chunk.get("cpaUsageMetadata").cloned()
-        {
-            chunk["usageMetadata"] = usage;
-        }
 
         // 空信封、空 candidates 不算已开始响应;usage 对象可单独作为有效 payload。
         let has_payload = chunk
@@ -314,13 +294,9 @@ fn process_gemini_events(
             relay.message_started = true;
         }
 
-        for event in convert_gemini_stream_chunk(
-            &chunk,
-            &mut relay.stream,
-            tool_map,
-            signature_model,
-            original_request,
-        ) {
+        for event in
+            convert_gemini_stream_chunk(&chunk, &mut relay.stream, tool_map, original_request)
+        {
             let event_type = event["type"].as_str().unwrap_or("");
             output.push(emit::sse(event_type, &event));
         }
@@ -339,55 +315,12 @@ fn process_gemini_events(
 
 /// Gemini SSE 流转 Anthropic SSE。
 ///
-/// 未完成终态收尾(缺 finishReason 或 usage)时在 clean EOF/`[DONE]` 强制收尾(与 Antigravity 一致)。
+/// 未完成终态收尾(缺 finishReason 或 usage)时在 clean EOF/`[DONE]` 强制收尾。
 /// 签名原样透传(CPA gemini/claude 响应侧不做归一化)。
 pub fn relay_gemini_to_anthropic<S>(
     stream: S,
     estimated_input_tokens: Option<usize>,
     tool_names: Option<Arc<HashMap<String, String>>>,
-    original_claude_request: Option<Arc<serde_json::Value>>,
-) -> SseStreamPin
-where
-    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
-{
-    relay_gemini_like_to_anthropic(
-        stream,
-        estimated_input_tokens,
-        tool_names,
-        None,
-        original_claude_request,
-    )
-}
-
-/// Antigravity SSE 流转 Anthropic SSE。
-///
-/// 缺失 finishReason 或 usage 时按 CPA 在 clean EOF/`[DONE]` 强制收尾。
-/// `signature_model` 为上游模型名,出站 thoughtSignature 按 CPA
-/// formatClaudeSignatureValue 归一化(claude 组解回原生 E 形)。
-pub fn relay_antigravity_to_anthropic<S>(
-    stream: S,
-    estimated_input_tokens: Option<usize>,
-    tool_names: Option<Arc<HashMap<String, String>>>,
-    signature_model: Arc<str>,
-    original_claude_request: Option<Arc<serde_json::Value>>,
-) -> SseStreamPin
-where
-    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
-{
-    relay_gemini_like_to_anthropic(
-        stream,
-        estimated_input_tokens,
-        tool_names,
-        Some(signature_model),
-        original_claude_request,
-    )
-}
-
-fn relay_gemini_like_to_anthropic<S>(
-    stream: S,
-    estimated_input_tokens: Option<usize>,
-    tool_names: Option<Arc<HashMap<String, String>>>,
-    signature_model: Option<Arc<str>>,
     original_claude_request: Option<Arc<serde_json::Value>>,
 ) -> SseStreamPin
 where
@@ -433,7 +366,6 @@ where
                 &mut relay,
                 input_tokens as i64,
                 &tool_map,
-                signature_model.as_deref(),
                 original_request.as_deref(),
             ) {
                 yield Ok(output);
@@ -452,7 +384,6 @@ where
                 &mut relay,
                 input_tokens as i64,
                 &tool_map,
-                signature_model.as_deref(),
                 original_request.as_deref(),
             ) {
                 yield Ok(output);
@@ -486,18 +417,6 @@ mod tests {
             .collect()
     }
 
-    async fn collect_antigravity_output<S>(stream: S) -> String
-    where
-        S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
-    {
-        relay_antigravity_to_anthropic(stream, None, None, Arc::from("gemini-2.5-pro"), None)
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .map(|item| String::from_utf8_lossy(&item.unwrap()).into_owned())
-            .collect()
-    }
-
     #[tokio::test]
     async fn test_empty_gemini_response_is_error() {
         let output = collect_output(stream::iter(vec![Ok(Bytes::from(
@@ -520,8 +439,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_antigravity_done_without_finish_synthesizes_terminal() {
-        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
+    async fn test_gemini_response_envelope_done_without_finish_synthesizes_terminal() {
+        let output = collect_output(stream::iter(vec![Ok(Bytes::from(
             "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}],\"usageMetadata\":{\"promptTokenCount\":3}}}\n\ndata: [DONE]\n\n",
         ))]))
         .await;
@@ -530,8 +449,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_antigravity_done_with_finish_without_usage_force_finalizes() {
-        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
+    async fn test_gemini_done_with_finish_without_usage_force_finalizes() {
+        let output = collect_output(stream::iter(vec![Ok(Bytes::from(
             "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}}\n\ndata: [DONE]\n\n",
         ))]))
         .await;
@@ -541,9 +460,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_antigravity_tool_continuation_finish_without_usage_closes_json_and_signature() {
+    async fn test_gemini_tool_continuation_finish_without_usage_closes_json_and_signature() {
         let sig = "sig_tool_continuation_without_usage";
-        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(format!(
+        let output = collect_output(stream::iter(vec![Ok(Bytes::from(format!(
             "data: {{\"response\":{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"functionCall\":{{\"name\":\"read_file\",\"args\":{{\"path\":\"a.go\"}}}}}}]}}}}]}}}} \n\n\
              data: {{\"response\":{{\"candidates\":[{{\"content\":{{\"parts\":[{{\"thoughtSignature\":\"{sig}\",\"functionCall\":{{\"args\":{{\"line\":1}}}}}}]}},\"finishReason\":\"STOP\"}}]}}}}\n\n\
              data: [DONE]\n\n"
@@ -622,8 +541,7 @@ mod tests {
             let frame = format!(
                 "data: {{\"response\":{{\"candidates\":[{{\"content\":{{\"role\":\"model\",\"parts\":[{{\"text\":\"hi\"}}]}},\"finishReason\":\"STOP\"}}]{rid}}}}}\n\n"
             );
-            let output =
-                collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(frame))])).await;
+            let output = collect_output(stream::iter(vec![Ok(Bytes::from(frame))])).await;
             let id = start_id(&output);
             assert!(id.starts_with("msg_") && id.len() > 4, "{output}");
             ids.push(id);
@@ -715,7 +633,7 @@ mod tests {
     #[tokio::test]
     async fn test_unexpected_tool_call_emits_sse_api_error() {
         // 对齐 CPA cf07c78a:零输出 UNEXPECTED_TOOL_CALL 同 MALFORMED 走 api_error
-        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
+        let output = collect_output(stream::iter(vec![Ok(Bytes::from(
             "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"UNEXPECTED_TOOL_CALL\"}],\"modelVersion\":\"m\"}}\n\ndata: [DONE]\n\n",
         ))]))
         .await;
@@ -728,7 +646,7 @@ mod tests {
     #[tokio::test]
     async fn test_data_error_frame_before_start_emits_upstream_message() {
         // 无 event: error 的 data 错误帧:保留上游原因与状态映射,不再报 "ended before response start"
-        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
+        let output = collect_output(stream::iter(vec![Ok(Bytes::from(
             "data: {\"error\":{\"code\":429,\"message\":\"Resource has been exhausted\",\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n",
         ))]))
         .await;
@@ -743,7 +661,7 @@ mod tests {
     #[tokio::test]
     async fn test_data_error_frame_input_token_exceeded_gets_prompt_too_long() {
         // 对齐 CPA ff9339fe:已提交流内的 400 输入 token 超限同样加前缀
-        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
+        let output = collect_output(stream::iter(vec![Ok(Bytes::from(
             "data: {\"error\":{\"code\":400,\"message\":\"The input token count exceeds the maximum number of tokens allowed (1048576).\",\"status\":\"INVALID_ARGUMENT\"}}\n\n",
         ))]))
         .await;
@@ -836,32 +754,23 @@ mod tests {
         ];
         for (payload, want) in cases {
             let chunk: serde_json::Value = serde_json::from_str(payload).unwrap();
-            let got = gemini_in_band_error(&chunk, false).map(|(code, _)| code);
+            let got = gemini_in_band_error(&chunk).map(|(code, _)| code);
             assert_eq!(got, *want, "{payload}");
         }
     }
 
     #[test]
-    fn test_in_band_error_candidates_exemption_is_gemini_only() {
-        // Gemini 直连:带非空 candidates 的帧不算错误(CPA geminiInBandError);
-        // Antigravity:CPA extractAntigravityInBandError 不看 candidates,error 即错误
+    fn test_in_band_error_candidates_exemption() {
+        // 带非空 candidates 的帧不算错误(CPA geminiInBandError)
         let chunk = serde_json::json!({
             "candidates": [{"content": {"parts": [{"text": "hi"}]}}],
             "error": {"code": 503, "message": "overload"}
         });
-        assert_eq!(gemini_in_band_error(&chunk, false), None);
-        assert_eq!(
-            gemini_in_band_error(&chunk, true).map(|(code, _)| code),
-            Some(503)
-        );
+        assert_eq!(gemini_in_band_error(&chunk), None);
         let wrapped = serde_json::json!({
             "response": {"candidates": [{"content": {"parts": [{"text": "hi"}]}}], "error": {"code": 429}}
         });
-        assert_eq!(gemini_in_band_error(&wrapped, false), None);
-        assert_eq!(
-            gemini_in_band_error(&wrapped, true).map(|(code, _)| code),
-            Some(429)
-        );
+        assert_eq!(gemini_in_band_error(&wrapped), None);
     }
 
     #[test]
@@ -886,7 +795,7 @@ mod tests {
             {"response": {"error": "upstream overloaded"}}
         ]));
         assert_eq!(unwrapped, serde_json::json!({"candidates": []}));
-        assert_eq!(gemini_in_band_error(&unwrapped, true), None);
+        assert_eq!(gemini_in_band_error(&unwrapped), None);
         // 首元素非对象且无错误元素 → Null(帧被忽略);非数组原样
         assert_eq!(
             unwrap_google_rpc_error_array(serde_json::json!([1, {"candidates": []}])),
@@ -906,7 +815,7 @@ mod tests {
                 "data: {\"error\":{\"code\":503,\"message\":\"overloaded\"},\"request_id\":\"req_gw_1\"}\n\n",
             ))]))
             .await,
-            collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
+            collect_output(stream::iter(vec![Ok(Bytes::from(
                 "data: [{\"error\":\"upstream overloaded\",\"request_id\":\"req_gw_1\"}]\n\n",
             ))]))
             .await,
@@ -917,28 +826,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_antigravity_continuation_finish_streams_max_tokens() {
-        // CONTINUATION(未实现续写)按 CPA 续写耗尽的合成 MAX_TOKENS 语义收尾为 max_tokens
-        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
-            "data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"CONTINUATION\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1}}}\n\n",
-        ))]))
-        .await;
-        assert!(output.contains("partial"), "{output}");
-        assert!(
-            output.contains("\"stop_reason\":\"max_tokens\""),
-            "{output}"
-        );
-        assert!(output.contains("event: message_stop"), "{output}");
-        assert!(!output.contains("event: error"), "{output}");
-    }
-
-    #[tokio::test]
-    async fn test_antigravity_error_frame_with_candidates_is_error_but_gemini_is_not() {
+    async fn test_error_frame_with_candidates_is_not_error() {
         let frame = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}],\"error\":{\"code\":503,\"message\":\"overloaded\"}}\n\n";
-        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(frame))])).await;
-        assert!(output.contains("event: error"), "{output}");
-        assert!(output.contains("overloaded"), "{output}");
-        assert!(!output.contains("event: message_stop"), "{output}");
         let output = collect_output(stream::iter(vec![Ok(Bytes::from(frame))])).await;
         assert!(!output.contains("event: error"), "{output}");
     }
@@ -959,7 +848,7 @@ mod tests {
     #[tokio::test]
     async fn test_data_error_frame_rpc_array_and_string_error() {
         // RPC 数组包装(对齐 CPA UnwrapGoogleRPCErrorObjectBytes)与字符串 error
-        let output = collect_antigravity_output(stream::iter(vec![Ok(Bytes::from(
+        let output = collect_output(stream::iter(vec![Ok(Bytes::from(
             "data: [{\"error\":{\"code\":8,\"message\":\"quota\",\"status\":\"RESOURCE_EXHAUSTED\"}}]\n\n",
         ))]))
         .await;

@@ -1,4 +1,4 @@
-// 三个 OAuth 模块(antigravity / codex / xai)共用的纯工具函数:
+// OAuth 模块(codex / xai)共用的纯工具函数:
 // 凭证原子写 + 锁、auth_dir 解析、文件名清洗、刷新单飞锁、错误分类、登录辅助。
 // 各模块保留自身的凭证结构、文件命名与扫描规则。
 // (写回语义对齐 CPA sdk/auth/filestore.go:原子写、目录 0700、文件 0600)
@@ -32,15 +32,6 @@ impl RefreshError {
         }
     }
 
-    pub fn transport(label: &'static str, message: impl Into<String>, retryable: bool) -> Self {
-        Self {
-            label,
-            status: None,
-            message: message.into(),
-            retryable,
-        }
-    }
-
     pub fn http(label: &'static str, status: u16, message: impl Into<String>) -> Self {
         Self {
             label,
@@ -71,7 +62,7 @@ pub fn refresh_status_retryable(status: u16) -> bool {
     status >= 500
 }
 
-/// 三个 OAuth 模块共用的控制面 HTTP client:30s 总超时(对齐 CPA fetch 路径,
+/// OAuth 模块共用的控制面 HTTP client:30s 总超时(对齐 CPA fetch 路径,
 /// 防端点不可达时启动/reload 挂死);代理按 `ccextra_core::proxy::parse_proxy` 解析,
 /// 未配置即报错,不继承环境变量或系统代理。
 pub fn oauth_http_client(proxy_url: Option<&str>, label: &str) -> Result<reqwest::Client> {
@@ -352,8 +343,8 @@ mod tests {
     #[test]
     fn write_credential_file_creates_lock_file_and_restricts_permissions() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sub").join("antigravity-a.json");
-        write_credential_file(&path, b"{}", "antigravity").unwrap();
+        let path = dir.path().join("sub").join("xai-a.json");
+        write_credential_file(&path, b"{}", "xai").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"{}");
         assert!(PathBuf::from(format!("{}.lock", path.display())).exists());
         #[cfg(unix)]

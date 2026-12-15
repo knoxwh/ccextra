@@ -61,43 +61,32 @@ pub struct UserAgentSet {
     pub claude_cli: Arc<String>,
     pub codex_tui: Arc<String>,
     pub grok_version: Arc<String>,
-    pub antigravity: Arc<String>,
 }
 
 /// 热重载结果:闭包重读配置文件,返回新配置
 pub struct ReloadData {
     pub refresh: ProviderRefreshConfig,
     pub providers: Vec<ProviderConfig>,
-    /// Antigravity 有凭证但拉取全失败:reload 沿用当前快照的 AG providers(对齐 CPA 失败保旧)
-    pub antigravity_load_failed: bool,
     pub payload_rules: Vec<PayloadRule>,
     pub normalize: NormalizeConfig,
     pub logging: LoggingConfig,
     pub secret: Option<String>,
     /// 全局代理 URL;`direct`/`none` = 直连,缺省/空值/非法为配置错误(见 `ccextra_core::proxy`)
     pub proxy_url: Option<String>,
-    /// Antigravity 连接池配置(缺省启用连接池,`enabled: false` 为短连接;字段对齐 CPA connection-pool)
-    pub antigravity: Option<crate::upstream::AntigravityConfig>,
     pub user_agents: UserAgentSet,
     pub thinking_registry: Arc<Vec<ccextra_core::thinking::ModelCapability>>,
 }
 
-/// 当前生效配置的后台刷新输入，目录在 CLI 中解析为相对配置文件的路径。
+/// OAuth 凭证目录与全局代理(启动 / reload 时静态校验代理);目录在 CLI 中解析为相对配置文件的路径。
 #[derive(Clone, Default)]
 pub struct ProviderRefreshConfig {
-    pub auth_dir: Option<std::path::PathBuf>,
     pub xai_auth_dir: Option<std::path::PathBuf>,
     pub codex_auth_dir: Option<std::path::PathBuf>,
-    /// Antigravity 模型白名单;空 = 全量
-    pub antigravity_models: Option<Vec<String>>,
-    /// Antigravity hub UA（与 user_agents.antigravity / REQUEST_UA 同源）
-    pub antigravity_user_agent: Option<String>,
     pub proxy_url: Option<String>,
-    pub static_providers: Vec<ProviderConfig>,
 }
 
 impl ProviderRefreshConfig {
-    /// OAuth 动态 provider(Antigravity/xAI/Codex)沿用 `server.proxy_url`:
+    /// OAuth 动态 provider(xAI/Codex)沿用 `server.proxy_url`:
     /// 任一凭证目录有启用中的凭证时全局代理必须有效。启动与 `/reload` 在加载凭证前静态校验,
     /// 否则 token 刷新失败只会逐个 warn 跳过凭证,配置错误被吞掉。
     pub fn validate_oauth_proxy(&self) -> anyhow::Result<()> {
@@ -110,12 +99,7 @@ impl ProviderRefreshConfig {
              count: &dyn Fn(&std::path::Path) -> anyhow::Result<usize>| {
                 dir.as_deref().map_or(0, |d| count(d).unwrap_or(0))
             };
-        let n = enabled(&self.auth_dir, &|d| {
-            Ok(crate::antigravity::list(d)?
-                .iter()
-                .filter(|(_, c)| !c.disabled)
-                .count())
-        }) + enabled(&self.xai_auth_dir, &|d| {
+        let n = enabled(&self.xai_auth_dir, &|d| {
             Ok(crate::xai::list(d)?
                 .iter()
                 .filter(|(_, c)| !c.disabled)
@@ -140,7 +124,6 @@ pub struct ConfigSnapshot {
     pub providers: Vec<ProviderConfig>,
     pub payload_rules: Vec<PayloadRule>,
     pub runtime: RuntimeConfig,
-    pub refresh: ProviderRefreshConfig,
 }
 
 #[derive(Clone)]
@@ -155,9 +138,7 @@ pub struct AppState {
     /// reasoning replay 缓存(会话 → 上一轮 replay 项;responses+grok 用,
     /// 对齐 CPA xai reasoning replay;server 层持有,core 无 IO)
     pub replay_cache: crate::sse::replay_cache::ReplayCache,
-    /// Antigravity thoughtSignature 账本(与 Responses ReplayCache 分离)
-    pub ag_replay_cache: crate::sse::antigravity_replay_cache::AgReplayCache,
-    /// Kimi thinking 回放(protocol:claude Messages；与 AG/Responses 分离)
+    /// Kimi thinking 回放(protocol:claude Messages；与 Responses 分离)
     pub kimi_thinking_replay_cache: crate::sse::kimi_thinking_replay_cache::KimiThinkingReplayCache,
     /// session_id → 最新 input_tokens(避免非 Claude 上游 count_tokens 估算不准导致 context 跳动)
     pub last_input_tokens: Arc<std::sync::Mutex<session_tokens::SessionTokenCache>>,
@@ -263,27 +244,6 @@ pub struct LoggingConfig {
 
 async fn health_check() -> &'static str {
     "ok"
-}
-
-pub async fn publish_refreshed_providers(
-    config: &Arc<RwLock<Arc<ConfigSnapshot>>>,
-    expected_version: u64,
-    providers: Vec<ProviderConfig>,
-) -> anyhow::Result<bool> {
-    ccextra_core::route::validate_providers(&providers)?;
-    let mut guard = config.write().await;
-    if guard.version != expected_version || guard.providers == providers {
-        return Ok(false);
-    }
-    let next_version = guard.version.wrapping_add(1);
-    *guard = Arc::new(ConfigSnapshot {
-        version: next_version,
-        providers,
-        payload_rules: guard.payload_rules.clone(),
-        runtime: guard.runtime.clone(),
-        refresh: guard.refresh.clone(),
-    });
-    Ok(true)
 }
 
 pub fn app(state: AppState) -> Router {

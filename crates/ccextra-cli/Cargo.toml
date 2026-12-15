@@ -32,5 +32,3 @@ time = { workspace = true, features = ["formatting", "local-offset"] }
 
 [dev-dependencies]
 tempfile.workspace = true
-# start_paused 测试时钟(Antigravity 启动退避用例)
-tokio = { workspace = true, features = ["test-util"] }

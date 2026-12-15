@@ -30,7 +30,7 @@ use crate::convert::{is_ignorable_system_text, strip_attribution_line};
 ///
 /// 实现策略:按 XML 标签 / markdown header 分段,白名单匹配保留,黑名单丢弃,其余保留。
 ///
-/// Gemini/Antigravity/OpenAI-Chat 调用别名(功能相同,名称区分用途)。
+/// Gemini/OpenAI-Chat 调用别名(功能相同,名称区分用途)。
 pub fn strip_claude_system_for_gemini(system: &str) -> String {
     strip_claude_system_for_gpt(system)
 }

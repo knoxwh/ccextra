@@ -53,7 +53,7 @@ pub fn list(auth_dir: &Path) -> Result<Vec<(PathBuf, CodexCredential)>> {
                         entries.push((path, cred));
                     }
                 }
-                // 对齐 antigravity:坏文件告警,不静默丢 provider
+                // 坏文件告警,不静默丢 provider
                 Err(err) => tracing::warn!("skip {}: {err}", path.display()),
             }
         }
@@ -106,7 +106,7 @@ mod tests {
         }
     }
 
-    /// 坏凭证文件:list 跳过并告警(对齐 antigravity),不静默丢 provider
+    /// 坏凭证文件:list 跳过并告警,不静默丢 provider
     #[test]
     fn list_warns_on_corrupt_credential_file() {
         let dir = tempfile::tempdir().unwrap();

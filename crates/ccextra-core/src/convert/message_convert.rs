@@ -3,31 +3,11 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-use super::antigravity_tools::antigravity_tool_name_to_upstream;
 use super::signature::{
-    GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR, SignatureProvider,
-    is_codex_commentary_signature_marker, resolve_thinking_signature,
-    resolve_tool_use_thought_signature, signature_provider_from_model_name,
+    GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR, is_codex_commentary_signature_marker,
 };
 use super::tool_id::tool_name_from_claude_tool_use_id;
 use super::tool_sanitize::sanitize_function_name;
-
-/// Gemini/Antigravity functionCall/functionResponse id 消毒
-/// (对齐 magpie codeassist.go:27 unsafeToolID,防客户端特殊字符触发上游 400)
-fn sanitize_gemini_tool_id(id: &str, antigravity: bool) -> String {
-    if !antigravity || id.is_empty() {
-        return id.to_string();
-    }
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
 
 /// functionCall 附加的思考签名哨兵(对齐 CPA geminiClaudeThoughtSignature)
 const THOUGHT_SIGNATURE_SENTINEL: &str = GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR;
@@ -41,13 +21,11 @@ struct ToolHistory {
 /// 转换 Anthropic messages 为 Gemini contents
 ///
 /// original_to_short: 原始工具名 → 上游清洗短名(本轮 tools 声明)
-/// antigravity: Antigravity 语义(保留带非空 signature 的 thinking 块,
-/// 工具图缺省 mimeType 补 image/png);工具图均嵌进 functionResponse.parts
+/// 工具图均嵌进 functionResponse.parts
 /// upstream_model: 目标模型名(用于签名兼容性检查)
 pub fn convert_messages(
     messages: &[Value],
     original_to_short: &HashMap<String, String>,
-    antigravity: bool,
     upstream_model: &str,
 ) -> Vec<Value> {
     let mut contents = Vec::new();
@@ -75,14 +53,8 @@ pub fn convert_messages(
         match role {
             "user" => {
                 let content = align_tool_results(&msg["content"], &preceding_tool_use_ids);
-                let mut parts = convert_content_to_parts(
-                    &content,
-                    original_to_short,
-                    antigravity,
-                    upstream_model,
-                    &mut tool_history,
-                    false,
-                );
+                let mut parts =
+                    convert_content_to_parts(&content, original_to_short, &mut tool_history, false);
                 if !parts.is_empty() {
                     // 对齐 CPA 4fde97f4:user turn 构建后重排 parts
                     reorder_gemini_user_parts(&mut parts);
@@ -93,8 +65,6 @@ pub fn convert_messages(
                 let parts = convert_content_to_parts(
                     &msg["content"],
                     original_to_short,
-                    antigravity,
-                    upstream_model,
                     &mut tool_history,
                     true,
                 );
@@ -118,143 +88,7 @@ pub fn convert_messages(
         }
     }
 
-    // 对齐 CPA 3de5709d:Antigravity claude 模型先拆分 functionResponse 回合
-    // 再合并纯 user 回合;其余路径保持 MergeAdjacentGeminiContents
-    if antigravity && upstream_model.to_lowercase().contains("claude") {
-        merge_adjacent_gemini_user_contents(split_gemini_function_response_turns(contents))
-    } else {
-        merge_adjacent_gemini_contents(contents)
-    }
-}
-
-/// 对齐 CPA SplitGeminiFunctionResponseTurns:混合 user 回合内 functionResponse
-/// parts 拆为独立回合;紧跟含 functionCall 的 model 回合的连续 user 回合中,
-/// functionResponse 回合提升到纯文本/reminder 回合之前,保证紧邻 model 回合。
-fn split_gemini_function_response_turns(contents: Vec<Value>) -> Vec<Value> {
-    if contents.is_empty() {
-        return contents;
-    }
-    let mut split = Vec::with_capacity(contents.len());
-    for content in contents {
-        let is_user = content.get("role").and_then(|r| r.as_str()) == Some("user");
-        let parts = content.get("parts").and_then(|p| p.as_array());
-        if !is_user || !parts.is_some_and(|p| p.iter().any(is_function_response_part)) {
-            split.push(content);
-            continue;
-        }
-        let parts = parts.unwrap();
-        let mut response_parts = Vec::new();
-        let mut other_parts = Vec::new();
-        for part in parts {
-            if is_function_response_part(part) {
-                response_parts.push(part.clone());
-            } else {
-                other_parts.push(part.clone());
-            }
-        }
-        if !response_parts.is_empty() {
-            split.push(json!({ "role": "user", "parts": response_parts }));
-        }
-        if !other_parts.is_empty() {
-            split.push(json!({ "role": "user", "parts": other_parts }));
-        }
-    }
-
-    // 紧跟含 functionCall 的 model 回合的连续 user 回合:合并全部 functionResponse
-    // parts 为单回合置于最前,其余回合顺延
-    let mut out = Vec::with_capacity(split.len());
-    let mut index = 0;
-    while index < split.len() {
-        if split[index].get("role").and_then(|r| r.as_str()) != Some("user") {
-            out.push(split[index].clone());
-            index += 1;
-            continue;
-        }
-        let start = index;
-        while index < split.len()
-            && split[index].get("role").and_then(|r| r.as_str()) == Some("user")
-        {
-            index += 1;
-        }
-        let user_run = &split[start..index];
-        let preceding_model_has_fc = out.last().is_some_and(|content| {
-            content.get("role").and_then(|r| r.as_str()) == Some("model")
-                && content
-                    .get("parts")
-                    .and_then(|parts| parts.as_array())
-                    .is_some_and(|parts| {
-                        parts.iter().any(|part| part.get("functionCall").is_some())
-                    })
-        });
-        let run_has_fr = user_run.iter().any(content_has_gemini_function_response);
-
-        if preceding_model_has_fc && run_has_fr && user_run.len() > 1 {
-            let mut combined_fr_parts = Vec::new();
-            let mut other_turns = Vec::new();
-            for turn in user_run {
-                if content_has_gemini_function_response(turn) {
-                    if let Some(parts) = turn.get("parts").and_then(|p| p.as_array()) {
-                        combined_fr_parts.extend(parts.iter().cloned());
-                    }
-                } else {
-                    other_turns.push(turn.clone());
-                }
-            }
-            if !combined_fr_parts.is_empty() {
-                out.push(json!({ "role": "user", "parts": combined_fr_parts }));
-            }
-            out.extend(other_turns);
-        } else {
-            out.extend(user_run.iter().cloned());
-        }
-    }
-    out
-}
-
-/// 回合是否含 functionResponse part(对齐 CPA ContentHasGeminiFunctionResponse)
-fn content_has_gemini_function_response(content: &Value) -> bool {
-    content
-        .get("parts")
-        .and_then(|p| p.as_array())
-        .is_some_and(|parts| parts.iter().any(is_function_response_part))
-}
-
-/// part 是否为 functionResponse(兼容 function_response 蛇形键)
-fn is_function_response_part(part: &Value) -> bool {
-    part.get("functionResponse").is_some() || part.get("function_response").is_some()
-}
-
-/// 对齐 CPA MergeAdjacentGeminiUserContents:仅合并都不含 functionResponse 的
-/// 相邻 user 回合,不做 parts 重排
-fn merge_adjacent_gemini_user_contents(contents: Vec<Value>) -> Vec<Value> {
-    if contents.len() <= 1 {
-        return contents;
-    }
-    let mut merged: Vec<Value> = Vec::with_capacity(contents.len());
-    for content in contents {
-        let role = content.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        let Some(parts) = content.get("parts").and_then(|p| p.as_array()) else {
-            continue;
-        };
-        if parts.is_empty() {
-            continue;
-        }
-
-        if let Some(last) = merged.last_mut() {
-            let last_role = last.get("role").and_then(|r| r.as_str()).unwrap_or("");
-            if last_role == "user"
-                && role == "user"
-                && !content_has_gemini_function_response(last)
-                && !content_has_gemini_function_response(&content)
-                && let Some(last_parts) = last.get_mut("parts").and_then(|p| p.as_array_mut())
-            {
-                last_parts.extend(parts.iter().cloned());
-                continue;
-            }
-        }
-        merged.push(content);
-    }
-    merged
+    merge_adjacent_gemini_contents(contents)
 }
 
 /// 合并连续相邻的 user content 回合(对齐 CPA MergeAdjacentGeminiContents)。
@@ -382,8 +216,6 @@ pub(crate) fn align_tool_results(content: &Value, preceding_tool_use_ids: &[Stri
 fn convert_content_to_parts(
     content: &Value,
     original_to_short: &HashMap<String, String>,
-    antigravity: bool,
-    upstream_model: &str,
     tool_history: &mut ToolHistory,
     record_tool_use_ids: bool,
 ) -> Vec<Value> {
@@ -401,8 +233,6 @@ fn convert_content_to_parts(
                     &mut parts,
                     block,
                     original_to_short,
-                    antigravity,
-                    upstream_model,
                     tool_history,
                     record_tool_use_ids,
                 );
@@ -414,26 +244,11 @@ fn convert_content_to_parts(
     parts
 }
 
-/// tool_use 块上可能携带的签名字段(对齐 CPA resolveToolUseThoughtSignature 的三条路径)。
-/// Anthropic 原生 tool_use 不带签名,通常返回 None。
-fn tool_use_signature_field(block: &Value) -> Option<&str> {
-    ["signature", "thought_signature"]
-        .iter()
-        .find_map(|key| block.get(*key).and_then(|v| v.as_str()))
-        .or_else(|| {
-            block
-                .pointer("/extra_content/google/thought_signature")
-                .and_then(|v| v.as_str())
-        })
-}
-
 /// 单个 content block → 0..n 个 Gemini parts(tool_result 可能追加图片 part)
 fn append_block_parts(
     parts: &mut Vec<Value>,
     block: &Value,
     original_to_short: &HashMap<String, String>,
-    antigravity: bool,
-    upstream_model: &str,
     tool_history: &mut ToolHistory,
     record_tool_use_ids: bool,
 ) {
@@ -450,9 +265,7 @@ fn append_block_parts(
                 parts.push(json!({ "text": text }));
             }
         }
-        // thinking 块默认丢弃(Gemini 非 compat 路径);Antigravity 按目标族解析签名
-        // (对齐 CPA antigravity 翻译器:签名经 resolveProviderCompatibleSignature
-        // 归一化,claude 目标出双层 R 形;无签名时仅 gemini 目标保住思维文本)
+        // thinking 块丢弃(Gemini 非 compat 路径);commentary marker 改写为纯文本
         "thinking" => {
             let text = block.get("thinking").and_then(|t| t.as_str()).unwrap_or("");
             let raw_signature = block
@@ -460,30 +273,9 @@ fn append_block_parts(
                 .and_then(|s| s.as_str())
                 .unwrap_or("");
             // 对齐 CPA 531721bf 跨格式:commentary marker → 纯文本,不进 thoughtSignature
-            if is_codex_commentary_signature_marker(raw_signature) {
-                if !text.is_empty() {
-                    parts.push(json!({ "text": text }));
-                }
-                return;
+            if is_codex_commentary_signature_marker(raw_signature) && !text.is_empty() {
+                parts.push(json!({ "text": text }));
             }
-            if !antigravity {
-                return;
-            }
-            // 空文本块只在 CPA 的 detached carrier 路径上有意义,该机制未移植 → 丢弃
-            if text.is_empty() {
-                return;
-            }
-            let signature = resolve_thinking_signature(upstream_model, raw_signature);
-            if signature.is_empty()
-                && signature_provider_from_model_name(upstream_model) != SignatureProvider::Gemini
-            {
-                return;
-            }
-            let mut part = json!({ "thought": true, "text": text });
-            if !signature.is_empty() {
-                part["thoughtSignature"] = json!(signature);
-            }
-            parts.push(part);
         }
         "tool_use" => {
             // name 经清洗后必须匹配本轮 tools 声明(短名),否则上游无法配对
@@ -521,28 +313,14 @@ fn append_block_parts(
                 "name": short,
                 "args": input
             });
-            // 对齐 CPA 6a26e92a:Antigravity 冲突工具名加 external_ 前缀
-            if antigravity
-                && let Some(name_str) = function_call.get("name").and_then(|n| n.as_str())
-            {
-                function_call["name"] = json!(antigravity_tool_name_to_upstream(name_str));
-            }
             if !tool_use_id.is_empty() {
-                function_call["id"] = json!(sanitize_gemini_tool_id(tool_use_id, antigravity));
+                function_call["id"] = json!(tool_use_id);
             }
-            // antigravity 按目标族解析(claude 目标不发哨兵,对齐 CPA
-            // resolveToolUseThoughtSignature);gemini 直连恒发哨兵
-            // (对齐 CPA gemini_claude_request 的 geminiClaudeThoughtSignature)
-            let thought_signature = if antigravity {
-                resolve_tool_use_thought_signature(upstream_model, tool_use_signature_field(block))
-            } else {
-                THOUGHT_SIGNATURE_SENTINEL.to_string()
-            };
-            parts.push(if thought_signature.is_empty() {
-                json!({ "functionCall": function_call })
-            } else {
-                json!({ "thoughtSignature": thought_signature, "functionCall": function_call })
-            });
+            // gemini 直连恒发哨兵(对齐 CPA gemini_claude_request 的 geminiClaudeThoughtSignature)
+            parts.push(json!({
+                "thoughtSignature": THOUGHT_SIGNATURE_SENTINEL,
+                "functionCall": function_call
+            }));
         }
         "tool_result" => {
             let Some(tool_use_id) = block.get("tool_use_id").and_then(|i| i.as_str()) else {
@@ -574,25 +352,11 @@ fn append_block_parts(
             };
             let response = json!({ response_key: result });
 
-            // 对齐 CPA 6a26e92a:Antigravity 冲突工具名加 external_ 前缀
-            let upstream_func_name = if antigravity {
-                antigravity_tool_name_to_upstream(&func_name)
-            } else {
-                func_name
-            };
-
-            // 工具图嵌进 functionResponse.parts(inlineData 驼峰)。Gemini 直连对齐
-            // CPA be864305(mimeType 原值);Antigravity 对齐 CPA fixCLIToolResponse
-            // 归一化,缺省 image/png——Cloud Code Assist 忽略无 mimeType 的 inlineData
+            // 工具图嵌进 functionResponse.parts(inlineData 驼峰;对齐 CPA be864305,mimeType 原值)
             if !images.is_empty() {
                 let image_parts: Vec<Value> = images
                     .into_iter()
                     .map(|(mime_type, data)| {
-                        let mime_type = if antigravity && mime_type.is_empty() {
-                            "image/png".to_string()
-                        } else {
-                            mime_type
-                        };
                         json!({
                             "inlineData": { "mimeType": mime_type, "data": data }
                         })
@@ -600,8 +364,8 @@ fn append_block_parts(
                     .collect();
                 parts.push(json!({
                     "functionResponse": {
-                        "id": sanitize_gemini_tool_id(tool_use_id, antigravity),
-                        "name": upstream_func_name,
+                        "id": tool_use_id,
+                        "name": func_name,
                         "response": response,
                         "parts": image_parts
                     }
@@ -609,8 +373,8 @@ fn append_block_parts(
             } else {
                 parts.push(json!({
                     "functionResponse": {
-                        "id": sanitize_gemini_tool_id(tool_use_id, antigravity),
-                        "name": upstream_func_name,
+                        "id": tool_use_id,
+                        "name": func_name,
                         "response": response
                     }
                 }));
@@ -635,7 +399,7 @@ fn append_block_parts(
             }));
         }
         "document" | "container_upload" => {
-            // base64 文档/container_upload → inline_data;Gemini/Antigravity 均支持 PDF 等
+            // base64 文档/container_upload → inline_data;Gemini 支持 PDF 等
             let source = block.get("source").unwrap_or(&Value::Null);
             if source.get("type").and_then(|t| t.as_str()) != Some("base64") {
                 return;
@@ -728,7 +492,6 @@ fn base64_image_data(block: &Value) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine;
     use serde_json::json;
 
     #[test]
@@ -738,7 +501,7 @@ mod tests {
             json!({"role": "assistant", "content": "Hi there"}),
         ];
         let map = HashMap::new();
-        let contents = convert_messages(&messages, &map, false, "gemini-2.0");
+        let contents = convert_messages(&messages, &map, "gemini-2.0");
 
         assert_eq!(contents.len(), 2);
         assert_eq!(contents[0]["role"], "user");
@@ -753,7 +516,7 @@ mod tests {
             "role": "user",
             "content": [{"type": "text", "text": ""}, {"type": "text", "text": "hi"}]
         })];
-        let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+        let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
         let parts = contents[0]["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0]["text"], "hi");
@@ -772,7 +535,7 @@ mod tests {
             ]),
         ] {
             let messages = vec![json!({"role": "assistant", "content": content})];
-            let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+            let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
             let parts = contents[0]["parts"].as_array().unwrap();
             assert_eq!(parts.len(), 1, "{content}");
             assert_eq!(parts[0]["text"], "answer", "{content}");
@@ -785,7 +548,7 @@ mod tests {
             json!({"role": "system", "content": [{"type": "text", "text": "permissions note"}]}),
             json!({"role": "system", "content": "x-anthropic-billing-header: abc"}),
         ];
-        let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+        let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
         // attribution 文本的 system 消息被整体跳过
         assert_eq!(contents.len(), 1);
         assert_eq!(contents[0]["role"], "user");
@@ -800,7 +563,7 @@ mod tests {
         let messages = vec![
             json!({"role": "system", "content": "x-anthropic-billing-header: abc\npermissions note"}),
         ];
-        let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+        let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
         assert_eq!(contents.len(), 1);
         let text = contents[0]["parts"][0]["text"].as_str().unwrap();
         assert!(text.contains("permissions note"));
@@ -828,7 +591,7 @@ mod tests {
                 "content": [{"type": "tool_result", "tool_use_id": "Read-3", "content": "ok"}]
             }),
         ];
-        let contents = convert_messages(&messages, &map, false, "gemini-2.0");
+        let contents = convert_messages(&messages, &map, "gemini-2.0");
         let parts = contents[0]["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
         // 对齐 CPA:name 用声明短名,附加签名哨兵
@@ -863,7 +626,7 @@ mod tests {
                 ]
             }),
         ];
-        let contents = convert_messages(&messages, &map, false, "gemini-2.0");
+        let contents = convert_messages(&messages, &map, "gemini-2.0");
         let calls = contents[0]["parts"].as_array().unwrap();
         assert_eq!(calls[0]["functionCall"]["id"], "opaque-a");
         assert_eq!(calls[1]["functionCall"]["id"], "opaque-b");
@@ -889,7 +652,7 @@ mod tests {
                 "content": "File contents here"
             }]
         })];
-        let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+        let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
         let parts = contents[0]["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!(parts[0]["functionResponse"]["name"], "mcp__x__query-docs");
@@ -900,7 +663,7 @@ mod tests {
     }
 
     /// 对齐 CPA 81de4b9c/068fe153:`is_error: true` 写 response.error,其余(缺省、
-    /// false、非布尔)写 response.result;Gemini 直连与 Antigravity、含图与不含图一致
+    /// false、非布尔)写 response.result;含图与不含图一致
     #[test]
     fn test_convert_messages_tool_result_error_semantics() {
         let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
@@ -937,32 +700,21 @@ mod tests {
                 true,
             ),
         ];
-        for antigravity in [false, true] {
-            for (fields, key, want, has_image) in &cases {
-                let mut block = json!({"type": "tool_result", "tool_use_id": "Read-1"});
-                for (k, v) in fields.as_object().unwrap() {
-                    block[k] = v.clone();
-                }
-                let messages = vec![json!({"role": "user", "content": [block]})];
-                let contents =
-                    convert_messages(&messages, &HashMap::new(), antigravity, "gemini-3-flash");
-                let parts = contents[0]["parts"].as_array().unwrap();
-                let response = &parts[0]["functionResponse"]["response"];
-                assert_eq!(
-                    response,
-                    &json!({ *key: want.clone() }),
-                    "antigravity={antigravity} fields={fields}"
-                );
-                assert_eq!(parts.len(), 1, "antigravity={antigravity}");
-                let image_count = parts[0]["functionResponse"]["parts"]
-                    .as_array()
-                    .map_or(0, Vec::len);
-                assert_eq!(
-                    image_count,
-                    usize::from(*has_image),
-                    "antigravity={antigravity}"
-                );
+        for (fields, key, want, has_image) in &cases {
+            let mut block = json!({"type": "tool_result", "tool_use_id": "Read-1"});
+            for (k, v) in fields.as_object().unwrap() {
+                block[k] = v.clone();
             }
+            let messages = vec![json!({"role": "user", "content": [block]})];
+            let contents = convert_messages(&messages, &HashMap::new(), "gemini-3-flash");
+            let parts = contents[0]["parts"].as_array().unwrap();
+            let response = &parts[0]["functionResponse"]["response"];
+            assert_eq!(response, &json!({ *key: want.clone() }), "fields={fields}");
+            assert_eq!(parts.len(), 1);
+            let image_count = parts[0]["functionResponse"]["parts"]
+                .as_array()
+                .map_or(0, Vec::len);
+            assert_eq!(image_count, usize::from(*has_image));
         }
     }
 
@@ -979,7 +731,7 @@ mod tests {
                 ]
             }]
         })];
-        let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+        let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
         let parts = contents[0]["parts"].as_array().unwrap();
         // 对齐 CPA be864305:图嵌进 functionResponse.parts,无兄弟 part
         assert_eq!(parts.len(), 1);
@@ -1009,7 +761,7 @@ mod tests {
                  "content": [img("", "A1")]}
             ]
         })];
-        let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-3-flash");
+        let contents = convert_messages(&messages, &HashMap::new(), "gemini-3-flash");
         let parts = contents[0]["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 2);
         let fr = &parts[0]["functionResponse"];
@@ -1028,28 +780,6 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_messages_antigravity_nests_tool_images() {
-        let messages = vec![json!({
-            "role": "user",
-            "content": [{
-                "type": "tool_result",
-                "tool_use_id": "Read-1",
-                "content": [
-                    {"type": "text", "text": "see image"},
-                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
-                ]
-            }]
-        })];
-        let contents = convert_messages(&messages, &HashMap::new(), true, "claude-opus-5");
-        let parts = contents[0]["parts"].as_array().unwrap();
-        assert_eq!(parts.len(), 1);
-        let fr = &parts[0]["functionResponse"];
-        assert_eq!(fr["parts"].as_array().unwrap().len(), 1);
-        assert_eq!(fr["parts"][0]["inlineData"]["mimeType"], "image/png");
-        assert_eq!(fr["parts"][0]["inlineData"]["data"], "AAAA");
-    }
-
-    #[test]
     fn test_convert_messages_image_block() {
         let messages = vec![json!({
             "role": "user",
@@ -1058,7 +788,7 @@ mod tests {
                 {"type": "text", "text": "what is this"}
             ]
         })];
-        let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+        let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
         let parts = contents[0]["parts"].as_array().unwrap();
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0]["inline_data"]["mime_type"], "image/jpeg");
@@ -1078,7 +808,7 @@ mod tests {
                 }
             }]
         })];
-        let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+        let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
         assert_eq!(contents.len(), 1);
         assert_eq!(
             contents[0]["parts"][0]["inline_data"]["mime_type"],
@@ -1100,7 +830,7 @@ mod tests {
                 }
             }]
         })];
-        let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+        let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
         assert_eq!(contents.len(), 1);
         assert_eq!(
             contents[0]["parts"][0]["inline_data"]["mime_type"],
@@ -1122,7 +852,7 @@ mod tests {
                 }
             }]
         })];
-        let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+        let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
         assert!(contents.is_empty());
     }
 
@@ -1136,58 +866,10 @@ mod tests {
         ];
         let mut map = HashMap::new();
         map.insert("Read".to_string(), "Read".to_string());
-        let contents = convert_messages(&messages, &map, false, "gemini-2.0");
+        let contents = convert_messages(&messages, &map, "gemini-2.0");
         // 尾部未应答 functionCall 的 model 回合被剥离
         assert_eq!(contents.len(), 1);
         assert_eq!(contents[0]["role"], "user");
-    }
-
-    #[test]
-    fn test_thinking_signature_compatibility_claude() {
-        // Claude 目标:原生 E 形签名通过严格校验并归一化为上游 R 形;GPT 签名丢弃
-        use super::super::signature::fixtures::{claude_native_default, claude_upstream_signature};
-        let native = claude_native_default();
-        let upstream = claude_upstream_signature(&native);
-        let messages = vec![json!({
-            "role": "assistant",
-            "content": [
-                {"type": "thinking", "thinking": "claude-ok", "signature": native},
-                {"type": "thinking", "thinking": "gpt-bad", "signature": "gAAAA-gpt"},
-                {"type": "text", "text": "answer"}
-            ]
-        })];
-        let contents = convert_messages(&messages, &HashMap::new(), true, "claude-opus-5");
-        let parts = contents[0]["parts"].as_array().unwrap();
-        // 只保留 Claude 签名的 thinking 块
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0]["thought"], true);
-        assert_eq!(parts[0]["text"], "claude-ok");
-        assert_eq!(parts[0]["thoughtSignature"], upstream);
-        assert_eq!(parts[1]["text"], "answer");
-    }
-
-    #[test]
-    fn test_thinking_signature_compatibility_grok() {
-        // Grok 只是目标族:signatureProviderMatchesTarget 不含 grok(对齐 CPA),
-        // antigravity 路径下 grok 目标的 thinking 块一律丢弃
-        let mut high_entropy = vec![0u8; 64];
-        for (i, byte) in high_entropy.iter_mut().enumerate() {
-            *byte = (i * 7 % 256) as u8;
-        }
-        let valid_grok = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&high_entropy);
-
-        let messages = vec![json!({
-            "role": "assistant",
-            "content": [
-                {"type": "thinking", "thinking": "grok-ok", "signature": valid_grok},
-                {"type": "thinking", "thinking": "gpt-bad", "signature": "gAAAA-gpt"},
-                {"type": "text", "text": "answer"}
-            ]
-        })];
-        let contents = convert_messages(&messages, &HashMap::new(), true, "grok-beta");
-        let parts = contents[0]["parts"].as_array().unwrap();
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0]["text"], "answer");
     }
 
     #[test]
@@ -1212,7 +894,7 @@ mod tests {
             let messages = vec![json!({"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": id, "content": content}
             ]})];
-            let contents = convert_messages(&messages, &HashMap::new(), false, "gemini-2.0");
+            let contents = convert_messages(&messages, &HashMap::new(), "gemini-2.0");
             let result = &contents[0]["parts"][0]["functionResponse"]["response"]["result"];
             let result_str = result.as_str().unwrap();
             assert!(result_str.starts_with(prefix), "{id}");
@@ -1249,7 +931,7 @@ mod tests {
         ];
         let mut map = HashMap::new();
         map.insert("Read".to_string(), "Read".to_string());
-        let contents = convert_messages(&messages, &map, false, "gemini-2.0");
+        let contents = convert_messages(&messages, &map, "gemini-2.0");
 
         // 1. model 回合:包含 functionCall
         assert_eq!(contents.len(), 2);
@@ -1294,7 +976,7 @@ mod tests {
         ];
         let mut map = HashMap::new();
         map.insert("Read".to_string(), "Read".to_string());
-        let contents = convert_messages(&messages, &map, false, "gemini-2.0");
+        let contents = convert_messages(&messages, &map, "gemini-2.0");
 
         assert_eq!(contents.len(), 2);
         let user_parts = contents[1]["parts"].as_array().unwrap();
@@ -1327,111 +1009,11 @@ mod tests {
         ];
         let mut map = HashMap::new();
         map.insert("Read".to_string(), "Read".to_string());
-        let contents = convert_messages(&messages, &map, false, "gemini-2.0");
+        let contents = convert_messages(&messages, &map, "gemini-2.0");
 
         let user_parts = contents[1]["parts"].as_array().unwrap();
         // text 已在前,无需重排
         assert_eq!(user_parts[0]["text"], "leading text");
-        assert!(user_parts[1]["functionResponse"].is_object());
-    }
-
-    #[test]
-    fn test_function_response_stays_adjacent_to_model_turn() {
-        let messages = vec![
-            json!({
-                "role": "assistant",
-                "content": [{
-                    "type": "tool_use",
-                    "id": "Read-1",
-                    "name": "Read",
-                    "input": {}
-                }]
-            }),
-            json!({
-                "role": "system",
-                "content": "continue after tool"
-            }),
-            json!({
-                "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": "Read-1",
-                    "content": "ok"
-                }]
-            }),
-        ];
-        let contents = convert_messages(&messages, &HashMap::new(), true, "claude-sonnet");
-
-        assert_eq!(contents[1]["role"], "user");
-        assert!(contents[1]["parts"][0]["functionResponse"].is_object());
-        assert_eq!(
-            contents[2]["parts"][0]["text"],
-            "<system-reminder>\ncontinue after tool\n</system-reminder>"
-        );
-    }
-
-    #[test]
-    fn test_antigravity_claude_splits_mixed_user_turn() {
-        // 对齐 CPA 3de5709d:混合 user 回合拆分后 functionResponse 回合在前
-        let messages = vec![
-            json!({
-                "role": "assistant",
-                "content": [{
-                    "type": "tool_use",
-                    "id": "Read-1",
-                    "name": "Read",
-                    "input": {}
-                }]
-            }),
-            json!({
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": "note"},
-                    {"type": "tool_result", "tool_use_id": "Read-1", "content": "ok"}
-                ]
-            }),
-        ];
-        let contents = convert_messages(&messages, &HashMap::new(), true, "claude-sonnet");
-
-        assert_eq!(contents.len(), 3);
-        assert!(contents[1]["parts"][0]["functionResponse"].is_object());
-        assert_eq!(contents[2]["parts"][0]["text"], "note");
-    }
-
-    #[test]
-    fn test_antigravity_non_claude_keeps_merge_reorder() {
-        // 非 claude 模型维持 MergeAdjacentGeminiContents:合并 + text 重排在前
-        let messages = vec![
-            json!({
-                "role": "assistant",
-                "content": [{
-                    "type": "tool_use",
-                    "id": "Read-1",
-                    "name": "Read",
-                    "input": {}
-                }]
-            }),
-            json!({
-                "role": "system",
-                "content": "continue after tool"
-            }),
-            json!({
-                "role": "user",
-                "content": [{
-                    "type": "tool_result",
-                    "tool_use_id": "Read-1",
-                    "content": "ok"
-                }]
-            }),
-        ];
-        let contents = convert_messages(&messages, &HashMap::new(), true, "gemini-3.5-pro");
-
-        assert_eq!(contents.len(), 2);
-        let user_parts = contents[1]["parts"].as_array().unwrap();
-        assert_eq!(
-            user_parts[0]["text"],
-            "<system-reminder>\ncontinue after tool\n</system-reminder>"
-        );
         assert!(user_parts[1]["functionResponse"].is_object());
     }
 
@@ -1461,46 +1043,5 @@ mod tests {
         assert_eq!(parts[0]["text"], "leading text");
         assert_eq!(parts[1]["tool_use_id"], "call_1");
         assert_eq!(parts[2]["tool_use_id"], "call_2");
-    }
-
-    /// 稳定 tool_use id 不含工具名：functionResponse.name 必须取历史 tool_use.name，
-    /// 含 `-` 的 MCP 名与 AG `external_` 冲突名同样走历史；旧式 id 反解行为不变。
-    #[test]
-    fn tool_result_name_comes_from_history_for_stable_ids() {
-        let stable = crate::convert::tool_id::gemini_claude_tool_use_id(
-            "native-9",
-            "mcp__x__query-docs",
-            None,
-        );
-        let messages = vec![
-            json!({"role": "user", "content": "hi"}),
-            json!({"role": "assistant", "content": [
-                {"type": "tool_use", "id": stable, "name": "mcp__x__query-docs", "input": {}},
-                {"type": "tool_use", "id": "Read-3", "name": "Read", "input": {"p": "/a"}}
-            ]}),
-            json!({"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": stable, "content": "ok"},
-                {"type": "tool_result", "tool_use_id": "Read-3", "content": "ok2"}
-            ]}),
-        ];
-        let contents = convert_messages(&messages, &HashMap::new(), true, "gemini-3-flash");
-        let fcs = contents[1]["parts"].as_array().unwrap();
-        assert_eq!(fcs[0]["functionCall"]["id"], stable.as_str());
-        assert_eq!(fcs[0]["functionCall"]["name"], "mcp__x__query-docs");
-        let frs = contents[2]["parts"].as_array().unwrap();
-        assert_eq!(frs[0]["functionResponse"]["id"], stable.as_str());
-        assert_eq!(frs[0]["functionResponse"]["name"], "mcp__x__query-docs");
-        assert_eq!(frs[1]["functionResponse"]["id"], "Read-3");
-        assert_eq!(frs[1]["functionResponse"]["name"], "Read");
-
-        // 旧式 id 缺历史时仍按 {name}-{counter} 反解（行为不变）
-        let orphan = vec![json!({"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": "mcp__x__query-docs-12", "content": "ok"}
-        ]})];
-        let contents = convert_messages(&orphan, &HashMap::new(), true, "gemini-3-flash");
-        assert_eq!(
-            contents[0]["parts"][0]["functionResponse"]["name"],
-            "mcp__x__query-docs"
-        );
     }
 }

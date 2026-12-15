@@ -35,7 +35,6 @@ wreq = { version = "=0.16.3", default-features = true, features = ["json", "stre
 time = { workspace = true, features = ["formatting", "parsing", "std"] }
 getrandom = "0.4"
 fslock = "0.2"
-regex.workspace = true
 # 入站 body 超限识别(LengthLimitError → 413)
 http-body-util = "0.1"
 

@@ -313,7 +313,7 @@ fn strip_claude_signature_prefix(raw: &str) -> String {
     }
 }
 
-/// 归一化为 Antigravity 回放所需的双层 R 形(对齐 NormalizeClaudeThinkingSignature)。
+/// 归一化为双层 R 形(对齐 NormalizeClaudeThinkingSignature)。
 /// strict 为真时额外校验 protobuf 树。
 pub fn normalize_claude_thinking_signature(raw: &str, strict: bool) -> Result<String, String> {
     let sig = strip_claude_signature_prefix(raw);
@@ -1182,113 +1182,6 @@ pub fn compatible_signature_for_provider_block(
     Some(decision.normalized)
 }
 
-/// Antigravity Claude 回放要求的双层 R 形(对齐 CompatibleAntigravityClaudeThinkingSignature)。
-/// 只接受严格可识别为 Claude 的签名,Gemini E 前缀信封无法从更松的旁路混进来。
-pub fn compatible_antigravity_claude_thinking_signature(raw: &str) -> Option<String> {
-    if detect_signature_provider(raw) != SignatureProvider::Claude {
-        return None;
-    }
-    normalize_claude_thinking_signature(&signature_payload_without_prefix(raw), true).ok()
-}
-
-// ---- antigravity 请求侧解析(对齐 antigravity_claude_request.go)----
-//
-// CPA 的 carrier 编解码与签名恢复缓存均未移植,故此处只保留客户端自带签名那条路:
-// CPA 默认 cache 模式,raw 非空时只走 resolveProviderCompatibleSignature,
-// 失败即返回空,既不回退 bypass 归一化也不查恢复缓存。
-
-/// 对齐 resolveProviderCompatibleSignature
-pub fn resolve_provider_compatible_signature(
-    target: SignatureProvider,
-    raw: &str,
-    block_kind: SignatureBlockKind,
-) -> String {
-    if raw.is_empty() {
-        return String::new();
-    }
-    if target == SignatureProvider::Claude {
-        return compatible_antigravity_claude_thinking_signature(raw).unwrap_or_default();
-    }
-    compatible_signature_for_provider_block(target, raw, block_kind).unwrap_or_default()
-}
-
-/// thinking 块签名解析(对齐 resolveThinkingSignatureRequired 的无缓存/无 carrier 子集)。
-/// 返回空串表示该块无可用签名,调用方按目标族决定丢块还是保文本。
-pub fn resolve_thinking_signature(model_name: &str, raw: &str) -> String {
-    let target = signature_provider_from_model_name(model_name);
-    if target == SignatureProvider::Gemini {
-        // 非 carrier 输入在 CPA 里解出 inner=raw、marked=false,blockKind 固定 ModelPart
-        return resolve_provider_compatible_signature(
-            target,
-            raw,
-            SignatureBlockKind::GeminiModelPart,
-        );
-    }
-    resolve_provider_compatible_signature(target, raw, SignatureBlockKind::Unknown)
-}
-
-/// tool_use 块签名解析(对齐 resolveToolUseThoughtSignature,allowSyntheticFallback=true)。
-/// Anthropic tool_use 块不带签名字段,故 raw 通常为 None:
-/// claude 目标返回空(不发 thoughtSignature),其余目标回落 Gemini bypass 哨兵。
-pub fn resolve_tool_use_thought_signature(model_name: &str, raw: Option<&str>) -> String {
-    let target = signature_provider_from_model_name(model_name);
-    if let Some(value) = raw {
-        let block_kind = if target == SignatureProvider::Gemini {
-            SignatureBlockKind::GeminiFunctionCall
-        } else {
-            SignatureBlockKind::Unknown
-        };
-        let signature = resolve_provider_compatible_signature(target, value, block_kind);
-        if !signature.is_empty() {
-            return signature;
-        }
-    }
-    if target == SignatureProvider::Claude {
-        return String::new();
-    }
-    GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_string()
-}
-
-// ---- antigravity 响应侧(对齐 antigravity_claude_response.go)----
-
-/// 模型组(对齐 cache.GetModelGroup)。注意判定顺序 gpt → claude → gemini,
-/// 与 signature_provider_from_model_name(claude 优先)不同,别互换。
-pub fn model_group(model_name: &str) -> String {
-    if model_name.contains("gpt") {
-        return "gpt".to_string();
-    }
-    if model_name.contains("claude") {
-        return "claude".to_string();
-    }
-    if model_name.contains("gemini") {
-        return "gemini".to_string();
-    }
-    model_name.to_string()
-}
-
-/// R 形(双层 base64)解回 E 形(单层,Anthropic 格式)(对齐 decodeSignature)。
-/// 非 R 前缀原样返回;R 前缀但解码失败返回 None(CPA 返回空串跳过该签名)。
-pub fn decode_signature(signature: &str) -> Option<String> {
-    if signature.is_empty() {
-        return Some(String::new());
-    }
-    if !signature.starts_with('R') {
-        return Some(signature.to_string());
-    }
-    let decoded = STANDARD.decode(signature).ok()?;
-    String::from_utf8(decoded).ok()
-}
-
-/// 出站 signature 字段值(对齐 formatClaudeSignatureValue)。
-/// claude 组解回提供方原生 E 形,解码失败得空串(CPA 照发空值,不省字段);
-/// 其余组原样透传(Gemini 签名是原生回放状态)。
-pub fn format_claude_signature_value(model_name: &str, signature: &str) -> String {
-    if model_group(model_name) == "claude" {
-        return decode_signature(signature).unwrap_or_default();
-    }
-    signature.to_string()
-}
-
 // ---- Gemini 请求签名清洗(对齐 gemini_sanitize.go)----
 
 /// 回放到 Gemini 的 thoughtSignature:兼容的原样保留,缺失/未知/跨族换哨兵
@@ -1502,7 +1395,7 @@ pub(crate) mod fixtures {
         STANDARD.encode(payload)
     }
 
-    /// 上游(Antigravity)形态签名(R 形,双层 base64)
+    /// 双层 R 形签名(原生 E 形再 base64 一层)
     pub(crate) fn claude_upstream_signature(native: &str) -> String {
         STANDARD.encode(native.as_bytes())
     }
@@ -1511,18 +1404,12 @@ pub(crate) mod fixtures {
     pub(crate) fn claude_native_default() -> String {
         claude_native_signature(12, Some(2), "claude-sonnet-4-6", true)
     }
-
-    /// 非 Anthropic 原始签名(48 字节 0x34,无信封)
-    pub(crate) fn non_claude_raw_signature() -> String {
-        STANDARD.encode([0x34u8; 48])
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::fixtures::{
         claude_native_default, claude_native_signature, claude_upstream_signature,
-        non_claude_raw_signature,
     };
     use super::*;
 
@@ -1620,8 +1507,8 @@ mod tests {
             SignatureProvider::Claude
         );
         assert_eq!(
-            resolve_thinking_signature("claude-sonnet-4-6", &native),
-            upstream
+            normalize_claude_thinking_signature(&native, true),
+            Ok(upstream)
         );
     }
 
@@ -1631,62 +1518,22 @@ mod tests {
         let native = claude_native_default();
         let upstream = claude_upstream_signature(&native);
         assert_eq!(
-            resolve_thinking_signature("claude-sonnet-4-6", &upstream),
-            upstream
+            normalize_claude_thinking_signature(&upstream, true),
+            Ok(upstream)
         );
     }
 
     #[test]
-    fn test_invalid_signature_yields_empty() {
-        // 对齐 CPA CacheModeDropsInvalidSignature:非 Claude 信封一律空串(丢块)
-        let foreign = non_claude_raw_signature();
-        assert_eq!(
-            resolve_thinking_signature("claude-sonnet-4-6", &foreign),
-            ""
-        );
-        assert_eq!(resolve_thinking_signature("claude-sonnet-4-6", ""), "");
+    fn test_strict_normalize_minimal_and_broken_container() {
         // 极简载荷(只有 channel_id)仍严格有效,对齐 CPA testMinimalAnthropicSignature
         let minimal = claude_native_signature(12, None, "", false);
         assert_eq!(
-            compatible_antigravity_claude_thinking_signature(&minimal),
-            Some(claude_upstream_signature(&minimal))
+            normalize_claude_thinking_signature(&minimal, true),
+            Ok(claude_upstream_signature(&minimal))
         );
         // E 形但 container 缺 channel block:严格校验拒掉
         let broken = STANDARD.encode([0x12u8, 0x00]);
-        assert_eq!(
-            compatible_antigravity_claude_thinking_signature(&broken),
-            None
-        );
-    }
-
-    #[test]
-    fn test_format_claude_signature_value() {
-        let native = claude_native_default();
-        let upstream = claude_upstream_signature(&native);
-        // claude 组:R 形解回原生 E 形,无前缀
-        assert_eq!(
-            format_claude_signature_value("claude-sonnet-4-6", &upstream),
-            native
-        );
-        // 解码失败得空串(CPA 照发空值)
-        assert_eq!(
-            format_claude_signature_value("claude-sonnet-4-6", "R!!!"),
-            ""
-        );
-        // 其余组原样透传(Gemini 签名是原生回放状态)
-        assert_eq!(
-            format_claude_signature_value("gemini-2.5-pro", &upstream),
-            upstream
-        );
-    }
-
-    #[test]
-    fn test_model_group_order() {
-        // 对齐 GetModelGroup:gpt → claude → gemini → 模型名本身
-        assert_eq!(model_group("gpt-5.6-terra"), "gpt");
-        assert_eq!(model_group("claude-sonnet-4-6"), "claude");
-        assert_eq!(model_group("gemini-2.5-pro"), "gemini");
-        assert_eq!(model_group("grok-4.6"), "grok-4.6");
+        assert!(normalize_claude_thinking_signature(&broken, true).is_err());
     }
 
     /// xorshift 填充的高熵字节,标准无填充 base64
@@ -1735,36 +1582,6 @@ mod tests {
             &STANDARD_NO_PAD.encode(vec![7u8; 64])
         ));
         assert!(!is_valid_grok_encrypted_content(""));
-    }
-
-    #[test]
-    fn test_tool_use_thought_signature_fallback() {
-        // 对齐 resolveToolUseThoughtSignature(allowSyntheticFallback=true):
-        // claude 目标空串(不发 thoughtSignature),其余目标回落 bypass 哨兵
-        assert_eq!(
-            resolve_tool_use_thought_signature("claude-opus-5", None),
-            ""
-        );
-        assert_eq!(
-            resolve_tool_use_thought_signature("gemini-2.5-pro", None),
-            GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR
-        );
-        assert_eq!(
-            resolve_tool_use_thought_signature("gpt-5.6", None),
-            GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR
-        );
-        // gemini 目标:bypass 哨兵原样回放,无法识别的 blob 回落哨兵
-        assert_eq!(
-            resolve_tool_use_thought_signature(
-                "gemini-2.5-pro",
-                Some(GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR)
-            ),
-            GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR
-        );
-        assert_eq!(
-            resolve_tool_use_thought_signature("gemini-2.5-pro", Some(&high_entropy_base64(48))),
-            GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR
-        );
     }
 
     // ---- SanitizeGeminiRequestThoughtSignatures(移植 CPA gemini_sanitize_test.go)----
