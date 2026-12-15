@@ -7,13 +7,12 @@
 //! Compares returned JA3/JA4 against `claude_tls_fp` baseline (wreq/BoringSSL Bun Hello).
 //! Exit non-zero on mismatch.
 
-use ccextra_server::claude_tls_fp::{
-    PROFILE_ID, TARGET_JA3_HASH, TARGET_JA4, build_fingerprint_client,
-};
+use ccextra_server::claude_tls_fp::{PROFILE_ID, TARGET_JA3_HASH, TARGET_JA4};
+use ccextra_server::upstream::build_bun_client;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let client = build_fingerprint_client("direct", false)?;
+    let client = build_bun_client("direct", false)?;
     let url = "https://tls.peet.ws/api/all";
     eprintln!("profile={PROFILE_ID}");
     eprintln!("GET {url}");

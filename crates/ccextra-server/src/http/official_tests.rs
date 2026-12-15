@@ -1446,7 +1446,7 @@ async fn test_31_official_uses_claude_fingerprint_client_hello() {
     let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = ln.local_addr().unwrap().port();
     let cap = tokio::spawn(capture_client_hello_shape(ln));
-    let fp = crate::claude_tls_fp::build_fingerprint_client("direct", false).unwrap();
+    let fp = crate::upstream::build_bun_client("direct", false).unwrap();
     let _ = tokio::time::timeout(
         Duration::from_secs(10),
         fp.get(format!("https://localhost:{port}/")).send(),

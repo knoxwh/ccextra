@@ -1,17 +1,16 @@
-//! Claude 指纹车道回环回归：真实 `build_fingerprint_client` 发出的 ClientHello
+//! Bun 车道回环回归：真实 `build_bun_client` 发出的 ClientHello
 //!（`protocol: claude` 与官方透传 `anthropic_official` 共用此构建）
 //! 必须算出 `TARGET_JA3_HASH` / `TARGET_JA4`。只读第一个 ClientHello 就断开，
 //! 不做握手、不联网。btls / wreq 升级导致 Hello 漂移时这里会红。
 
 mod common;
 
-use ccextra_server::claude_tls_fp::{
-    TARGET_JA3_HASH, TARGET_JA4, build_fingerprint_client, ja3_hash,
-};
+use ccextra_server::claude_tls_fp::{TARGET_JA3_HASH, TARGET_JA4, ja3_hash};
+use ccextra_server::upstream::build_bun_client;
 
 /// `no_redirect`:`protocol: claude` 用 false,官方透传 `official_client_for` 用 true;两者 Hello 须一致。
 async fn assert_client_hello_matches_target(no_redirect: bool) {
-    let client = build_fingerprint_client("direct", no_redirect).unwrap();
+    let client = build_bun_client("direct", no_redirect).unwrap();
     let (ja3, ja4, ja4_r) = common::capture_fingerprint(|url| async move {
         let _ = client.get(url).send().await;
     })
