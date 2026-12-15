@@ -20,7 +20,7 @@ models.json
 # 运行时日志
 /logs/
 
-# 项目缓存(含 Antigravity 凭证)
+# 项目缓存(含 OAuth 凭证)
 .cache/
 
 # Claude Code 本地指导文件

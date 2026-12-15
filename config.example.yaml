@@ -11,16 +11,12 @@ user_agents:
   claude_cli: "claude-cli/2.1.258"
   codex_tui: "codex_cli_rs/0.153.3 (Mac OS 26.6.2; arm64)"
   grok_version: "1.0.46"
-  antigravity: "antigravity/hub/2.40.0 (aidev_client; os_type=darwin; arch=arm64)"
 
 # 入口 secret key(可选)。配置后 /v1/messages、/v1/messages/count_tokens 与
 # /v1/models 需 x-api-key 匹配;/health 与 /reload 不认证。
 # 注意:明文 secret_key 不得以 sk-ant- 开头(该前缀保留给 Anthropic 凭证)。
 # Claude Code 用 ANTHROPIC_AUTH_TOKEN 或环境变量注入该 key。
 secret_key: "sk-ccextra-xxx"
-
-# Antigravity 凭证目录(可选)。默认配置文件旁 .cache/antigravity。
-# auth_dir: ".cache/antigravity"
 
 # xAI Grok 凭证目录(可选)。默认配置文件旁 .cache/xai。
 # xai_auth_dir: ".cache/xai"
@@ -33,11 +29,6 @@ secret_key: "sk-ccextra-xxx"
 # 验收: cargo run -p ccextra-server --example peet_fp
 # 说明: crates/ccextra-server/src/claude_tls_fp/STATUS.md
 
-
-# Antigravity 模型白名单(可选)。glob 或精确名;缺省/空 = 全量发布。
-# antigravity_models:
-#   - "gemini-3.8-flash-*"
-
 # reasoning 级别注册表(可选)。相对配置文件解析,默认同目录 models.json。
 # 缺文件 = 不钳制 effort;/reload 会重读。示例见仓库根 models.json。
 # models_file: "models.json"
@@ -47,15 +38,6 @@ secret_key: "sk-ccextra-xxx"
 # 运行目录缺失时自动由 scripts/official/config.yaml.example 生成(也可 ./service.sh official-init),二进制随仓库根 ./ccextra 同步;
 # off 时确保它停止并移除其 plist(含 ~/Library/LaunchAgents 下的中转 starter plist)。不改变本进程任何行为,/reload 不生效;改后执行 ./service.sh restart。
 official_instance: off
-
-# Antigravity 连接池(可选)。默认启用连接池:单账户无凭证轮换,短连接每请求
-# 重做 TCP+TLS 握手,官方 agy(Go net/http)默认复用连接。
-# 多凭证轮换场景可显式 enabled: false 回到短连接(防 socket 堆积与陈旧连接错误)。
-# antigravity:
-#   connection-pool:
-#     enabled: true              # 是否启用连接池(默认 true;false = 短连接)
-#     idle-conn-timeout: "30s"   # 空闲连接存活时长(默认 30s,上限 210s)
-#     max-idle-conns-per-host: 2 # 每凭证每 host 最大空闲连接数(默认 2,上限 100)
 
 # Provider 定义
 # 校验:非 anthropic_official provider 的 key 必填且不能为空白;
@@ -97,20 +79,6 @@ providers:
     models:
       - name: gpt-5.6-terra
         alias: gpt-5.6-terra
-
-  # Cloud Code Assist(OAuth)。无需手配:启动时自动扫描上方 auth_dir,
-  # 为每份有效凭证注入一个 antigravity provider(模型列表自动拉取)。
-  # 凭证获取: ./ccextra antigravity-login → 写入 .cache/antigravity
-  # 也可显式声明(多 base_url 按序回退:网络/读错、429 切下一个):
-  # - name: antigravity
-  #   protocol: antigravity
-  #   base_url:
-  #     - "https://daily-cloudcode-pa.googleapis.com"
-  #     - "https://cloudcode-pa.googleapis.com"
-  #   key: "ya29.xxx"
-  #   models:
-  #     - name: gemini-3.7-flash-high
-  #       alias: gemini-3.7-flash-high
 
   # xAI Grok (OAuth)。无需手配:启动时自动扫描上方 xai_auth_dir,
   # 为每份有效凭证注入一个 xai provider(OpenAI Responses 协议)。

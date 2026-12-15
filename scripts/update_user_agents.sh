@@ -23,7 +23,6 @@ usage() {
   - claude_cli:            npm @anthropic-ai/claude-code
   - codex_tui:             npm @openai/codex
   - grok_version:          npm @xai-official/grok
-  - antigravity:           Google Antigravity Hub updater manifest
 
 选项:
   -c, --config <path>    指定配置文件路径 (默认: config.yaml)
@@ -153,15 +152,10 @@ if [[ -z "$LATEST_GROK_VER" ]]; then
     LATEST_GROK_VER="$(npm view @xai-official/grok version 2>/dev/null || true)"
 fi
 
-# 1.4 antigravity
-ANTIGRAVITY_MANIFEST="$(http_get "https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-arm64-mac.yml")"
-LATEST_ANTIGRAVITY_VER="$(echo "$ANTIGRAVITY_MANIFEST" | sed -n 's/^version:[[:space:]]*//p' | head -n 1 | tr -d '\r\n ')"
-
 # 2. 读取配置当前值
 CURRENT_CLAUDE="$(read_yaml_val "claude_cli" "user_agents")"
 CURRENT_CODEX="$(read_yaml_val "codex_tui" "user_agents")"
 CURRENT_GROK="$(read_yaml_val "grok_version" "user_agents")"
-CURRENT_ANTIGRAVITY="$(read_yaml_val "antigravity" "user_agents")"
 
 # 组装新目标值
 NEW_CLAUDE=""
@@ -196,13 +190,6 @@ if [[ -n "$LATEST_GROK_VER" ]]; then
     NEW_GROK="${LATEST_GROK_VER}"
 fi
 
-# 整串按官方 language_server 格式重写(manifest 为 latest-arm64-mac，os_type/arch 固定)，不保留旧后缀；
-# 有意省略 cl(changelist)：manifest 不含 cl，采集需下载官方二进制，成本高、影响小
-NEW_ANTIGRAVITY=""
-if [[ -n "$LATEST_ANTIGRAVITY_VER" ]]; then
-    NEW_ANTIGRAVITY="antigravity/hub/${LATEST_ANTIGRAVITY_VER} (aidev_client; os_type=darwin; arch=arm64)"
-fi
-
 # 3. 对比展示
 CHANGES=0
 
@@ -226,7 +213,6 @@ echo "📋 检查结果:"
 report_item "claude_cli" "$CURRENT_CLAUDE" "$NEW_CLAUDE"
 report_item "codex_tui" "$CURRENT_CODEX" "$NEW_CODEX"
 report_item "grok_version" "$CURRENT_GROK" "$NEW_GROK"
-report_item "antigravity" "$CURRENT_ANTIGRAVITY" "$NEW_ANTIGRAVITY"
 
 if [[ $CHANGES -eq 0 ]]; then
     echo "✅ 全部标头已是最新，无须更新。"
@@ -259,7 +245,6 @@ section_updates = {
         "claude_cli": (sys.argv[2], make_pattern("claude_cli")),
         "codex_tui": (sys.argv[3], make_pattern("codex_tui")),
         "grok_version": (sys.argv[4], make_pattern("grok_version")),
-        "antigravity": (sys.argv[5], make_pattern("antigravity")),
     },
 }
 top_updates = {}
@@ -312,6 +297,6 @@ except Exception:
     if os.path.exists(tmp_path):
         os.remove(tmp_path)
     raise
-' "$CONFIG_FILE" "$NEW_CLAUDE" "$NEW_CODEX" "$NEW_GROK" "$NEW_ANTIGRAVITY"
+' "$CONFIG_FILE" "$NEW_CLAUDE" "$NEW_CODEX" "$NEW_GROK"
 
 echo "✨ 已更新 $CHANGES 项到 $CONFIG_FILE"

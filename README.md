@@ -26,10 +26,10 @@ ccextra sits between Claude Code (or any Anthropic Messages client) and your mod
 
 | | |
 | :--- | :--- |
-| **Route by model** | Claude, OpenAI, Gemini and Antigravity upstreams share one port. The inbound `alias` is configured separately from the upstream model `name`. |
+| **Route by model** | Claude, OpenAI and Gemini upstreams share one port. The inbound `alias` is configured separately from the upstream model `name`. |
 | **Request stabilization** | Normalizes tools, schemas and history to reduce incidental drift between turns, which helps upstream prompt caching (the actual hit rate still depends on the upstream). |
 | **Capability adaptation** | Converts messages, tools and images per protocol; `models.json` clamps reasoning effort to what each model supports. |
-| **OAuth providers** | Antigravity, xAI Grok and Codex: credential login, loading, refresh and dynamic model lists. |
+| **OAuth providers** | xAI Grok and Codex: credential login, loading and refresh. |
 | **Claude fingerprint lane** | `protocol: claude` and `anthropic_official` go out through wreq/BoringSSL by default (Bun-aligned TLS ClientHello, HTTP/1.1). |
 | **Hot reload** | Saving `config.yaml` / `models.json`, or calling `POST /reload`, publishes a new config atomically. In-flight requests keep the old snapshot. |
 
@@ -41,7 +41,7 @@ flowchart LR
     P -->|claude| A["Anthropic Messages"]
     P -->|openai_chat| B["Chat Completions"]
     P -->|openai_responses| C["Responses"]
-    P -->|gemini / antigravity| D["Gemini GenerateContent"]
+    P -->|gemini| D["Gemini GenerateContent"]
 ```
 
 Inbound requests are always Anthropic-shaped, and every response is converted back to the Anthropic format. See [docs/design.md](docs/design.md) for the design and [docs/glossary.md](docs/glossary.md) for terms.
@@ -54,7 +54,6 @@ Inbound requests are always Anthropic-shaped, and every response is converted ba
 | `openai_chat` | Chat Completions | Messages, tools and images; Kimi thinking parameters and temperature constraints |
 | `openai_responses` | Responses | `instructions` + `input`; reasoning replay, search-domain filtering |
 | `gemini` | Gemini GenerateContent | Content blocks, tool results, schemas |
-| `antigravity` | Cloud Code Assist | Gemini wrapper; tool names and output caps; connection pool enabled by default |
 | `anthropic_official` | Anthropic Messages (official subscription) | Verbatim passthrough of the client's `Authorization` and request bytes; `alias == name`; no conversion, no rebuilt errors, no keepalive; `https://api.anthropic.com` only |
 
 > **OAuth-backed providers**: xAI Grok and Codex are exposed as `openai_responses` providers. Codex requests automatically carry `Chatgpt-Account-Id` and use zstd request bodies, matching the official CLI.
@@ -189,17 +188,15 @@ All fields are documented in [config.example.yaml](config.example.yaml). The mos
 | `prompt_cache_key` | Provider switch for `openai_chat` / `openai_responses`: injects the Claude Code session ID as `prompt_cache_key`; never overwrites a non-empty value |
 | `models_file` | Reasoning-level table, default `models.json` next to the config. Missing file = no clamping. |
 | `official_instance` | `on` / `off` (default `off`). Read only by `service.sh`; has no effect on the running process. Run `./service.sh start` or `restart` after changing it. |
-| `antigravity_models` | Antigravity model allowlist (glob or exact names); default = all |
-| `auth_dir` / `xai_auth_dir` / `codex_auth_dir` | OAuth credential directories; default `.cache/<provider>` next to the config file |
+| `xai_auth_dir` / `codex_auth_dir` | OAuth credential directories; default `.cache/<provider>` next to the config file |
 
 <details>
 <summary>Advanced options</summary>
 
-- `user_agents`: override the Claude CLI, Codex, Grok and Antigravity client identifiers.
+- `user_agents`: override the Claude CLI, Codex and Grok client identifiers.
 - `logging.request_body`: write diagnostic request dumps under `logs/` next to the config file.
 - Access log: one `INFO access …` line per `/v1/messages` request with `model`, `provider`, `protocol`, `upstream_model`, `stream`, `status`, `first_byte_ms` and `total_ms`. Headers, bodies and keys are never logged.
-- Hot reload watches `config.yaml` and the `models.json` pinned at startup (150 ms debounce plus content hash). A reload atomically publishes providers, payload, normalize, auth, proxy, user agents, the reasoning table and refresh settings. A failed load leaves the current snapshot unchanged. `logging.level` needs a restart.
-- `antigravity.connection-pool`: enabled by default (30s idle, 2 idle connections per host). Set `enabled: false` for short-lived connections, e.g. when rotating many credentials.
+- Hot reload watches `config.yaml` and the `models.json` pinned at startup (150 ms debounce plus content hash). A reload atomically publishes providers, payload, normalize, auth, proxy, user agents and the reasoning table, and rescans the OAuth credential directories. A failed load leaves the current snapshot unchanged. `logging.level` needs a restart.
 
 </details>
 
@@ -225,10 +222,10 @@ curl -X POST http://127.0.0.1:8222/reload
 
 Pipeline: auth → route → normalize → protocol conversion → payload override → upstream. `anthropic_official` is forwarded verbatim right after routing and skips the rest.
 
-- **Compatibility**: OpenAI paths strip `required: null`; Chat maps schema-position `true` to `{}`; Gemini/Antigravity fill in `type: object`; blocked-content codes map to `refusal`; Antigravity neutralizes Claude Code identity sentences and sanitizes non-standard session headers.
+- **Compatibility**: OpenAI paths strip `required: null`; Chat maps schema-position `true` to `{}`; Gemini fills in `type: object`; blocked-content codes map to `refusal`.
 - **Streaming**: Claude bodies are passed through; other protocols are converted to Anthropic SSE with a 10s `: keepalive`.
-- **Retries**: 429 / 5xx / network errors rotate through the configured `base_url`s; once exhausted, ccextra fails fast and passes `Retry-After` through (for Antigravity 429/503 without the header, it is filled from the body's RetryInfo). An error on the first streaming frame is retried once internally.
-- **Read limits**: success body 16 MiB, error body 256 KiB, 180s idle; OAuth / project / model-list reads have a 30s total timeout.
+- **Retries**: 429 / 5xx / network errors rotate through the configured `base_url`s; once exhausted, ccextra fails fast and passes `Retry-After` through. An error on the first streaming frame is retried once internally.
+- **Read limits**: success body 16 MiB, error body 256 KiB, 180s idle; OAuth control-plane requests have a 30s total timeout.
 - **Claude headers**: allowed identity headers are kept; `anthropic-beta` is passed through by default.
 
 </details>
@@ -236,16 +233,14 @@ Pipeline: auth → route → normalize → protocol conversion → payload overr
 ## OAuth providers
 
 ```bash
-./ccextra antigravity-login && ./ccextra antigravity-status
-./ccextra xai-login         && ./ccextra xai-status
-./ccextra codex-login       && ./ccextra codex-status
+./ccextra xai-login   && ./ccextra xai-status
+./ccextra codex-login && ./ccextra codex-status
 ```
 
-`*-login` commands accept `--auth-dir` and `--no-browser` (print the URL instead of opening a browser); Antigravity and Codex also accept `--callback-port`. `*-status` lists saved credentials without printing tokens.
+`*-login` commands accept `--auth-dir` and `--no-browser` (print the URL instead of opening a browser); Codex also accepts `--callback-port`. `*-status` lists saved credentials without printing tokens.
 
 | Provider | Login flow | Default credential dir | Refreshed | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| Antigravity | Browser OAuth (callback port 51121) | `.cache/antigravity` | 5 minutes before expiry | Model catalog refreshed in the background about every 3h |
 | xAI Grok | Device code | `.cache/xai` | 5 minutes before expiry | Picked up by the startup scan |
 | Codex | Browser PKCE (callback port 1455) | `.cache/codex` | 24 hours before expiry | ChatGPT subscription |
 
