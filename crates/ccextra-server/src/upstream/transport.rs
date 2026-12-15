@@ -2,6 +2,9 @@
 
 use std::time::Duration;
 
+use axum::http::HeaderMap;
+use axum::http::header::{ACCEPT, CONTENT_TYPE, HeaderValue, USER_AGENT};
+
 /// 上游请求结果(默认 reqwest 或 Claude Bun 指纹 wreq)。
 #[derive(Debug)]
 pub struct UpstreamResponse {
@@ -42,42 +45,33 @@ impl UpstreamBody {
     }
 }
 
-/// 出站头 scrub(wreq 指纹车道):与 `scrub_outbound_request_headers` 同语义。
+/// 出站头 scrub(两条车道共用):去掉 append 叠头/客户端默认多余头,保留鉴权与协议必需头。
 ///
-/// - `Content-Type`:折叠为单一 `application/json`(丢 charset 等)。
-/// - `Accept`:缺省或 `*/*` → `application/json`;多值保留首个。
-/// - 多值 `User-Agent`:保留首个。
-fn scrub_outbound_request_headers_wreq(req: &mut wreq::Request) {
-    use wreq::header::{ACCEPT, CONTENT_TYPE, HeaderValue, USER_AGENT};
-
-    if req.headers().contains_key(CONTENT_TYPE) {
+/// - `Content-Type`:请求构建是 append;透传+显式声明会双头,一律折叠为单一
+///   `application/json`(本路径 body 均为 JSON;有意丢掉 charset 等参数,与上游显式声明对齐)。
+/// - `Accept`:缺省或 `*/*` → `application/json`;SSE / 入站透传的非 `*/*` Accept 原样保留。
+/// - 多值 `Accept` / `User-Agent`:保留首个,去掉叠出来的重复项。
+fn scrub_outbound_headers(headers: &mut HeaderMap) {
+    if headers.contains_key(CONTENT_TYPE) {
         // 有意规范为裸 application/json(丢 charset 等),与显式声明一致
-        req.headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
 
-    let accept_count = req.headers().get_all(ACCEPT).iter().count();
+    let accept_count = headers.get_all(ACCEPT).iter().count();
     if accept_count == 0 {
-        req.headers_mut()
-            .insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
     } else if accept_count > 1 {
-        let first = req.headers().get(ACCEPT).expect("accept present").clone();
-        req.headers_mut().insert(ACCEPT, first);
+        let first = headers.get(ACCEPT).expect("accept present").clone();
+        headers.insert(ACCEPT, first);
     }
     // 单值或折叠后的首值若仍是 */*,视同缺省
-    if req.headers().get(ACCEPT).and_then(|v| v.to_str().ok()) == Some("*/*") {
-        req.headers_mut()
-            .insert(ACCEPT, HeaderValue::from_static("application/json"));
+    if headers.get(ACCEPT).and_then(|v| v.to_str().ok()) == Some("*/*") {
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
     }
 
-    let ua_count = req.headers().get_all(USER_AGENT).iter().count();
-    if ua_count > 1 {
-        let first = req
-            .headers()
-            .get(USER_AGENT)
-            .expect("user-agent present")
-            .clone();
-        req.headers_mut().insert(USER_AGENT, first);
+    if headers.get_all(USER_AGENT).iter().count() > 1 {
+        let first = headers.get(USER_AGENT).expect("user-agent present").clone();
+        headers.insert(USER_AGENT, first);
     }
 }
 
@@ -87,52 +81,11 @@ pub(crate) async fn send_with_timeout_wreq(
 ) -> anyhow::Result<wreq::Response> {
     let (client, built) = request.build_split();
     let mut built = built.map_err(|e| anyhow::anyhow!("构建 fingerprint 上游请求失败: {e}"))?;
-    scrub_outbound_request_headers_wreq(&mut built);
+    scrub_outbound_headers(built.headers_mut());
     match tokio::time::timeout(wait, client.execute(built)).await {
         Ok(Ok(resp)) => Ok(resp),
         Ok(Err(e)) => Err(e.into()),
         Err(_) => Err(anyhow::anyhow!("上游请求超时 ({}s)", wait.as_secs())),
-    }
-}
-
-/// 出站头 scrub:去掉 reqwest 叠头/默认多余头,保留鉴权与协议必需头。
-///
-/// - `Content-Type`:RequestBuilder::header 是 append;透传+显式声明会双头,
-///   一律折叠为单一 `application/json`(本路径 body 均为 JSON;有意丢掉
-///   charset 等参数,与上游显式声明对齐)。
-/// - `Accept`:缺省或 `*/*` → `application/json`;SSE / 入站透传的非 `*/*` Accept 原样保留。
-/// - 多值 `Accept` / `User-Agent`:保留首个,去掉叠出来的重复项。
-fn scrub_outbound_request_headers(req: &mut reqwest::Request) {
-    use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue, USER_AGENT};
-
-    if req.headers().contains_key(CONTENT_TYPE) {
-        // 有意规范为裸 application/json(丢 charset 等),与显式声明一致
-        req.headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    }
-
-    let accept_count = req.headers().get_all(ACCEPT).iter().count();
-    if accept_count == 0 {
-        req.headers_mut()
-            .insert(ACCEPT, HeaderValue::from_static("application/json"));
-    } else if accept_count > 1 {
-        let first = req.headers().get(ACCEPT).expect("accept present").clone();
-        req.headers_mut().insert(ACCEPT, first);
-    }
-    // 单值或折叠后的首值若仍是 */*,视同缺省
-    if req.headers().get(ACCEPT).and_then(|v| v.to_str().ok()) == Some("*/*") {
-        req.headers_mut()
-            .insert(ACCEPT, HeaderValue::from_static("application/json"));
-    }
-
-    let ua_count = req.headers().get_all(USER_AGENT).iter().count();
-    if ua_count > 1 {
-        let first = req
-            .headers()
-            .get(USER_AGENT)
-            .expect("user-agent present")
-            .clone();
-        req.headers_mut().insert(USER_AGENT, first);
     }
 }
 
@@ -145,7 +98,7 @@ pub(crate) async fn send_with_timeout(
 ) -> anyhow::Result<reqwest::Response> {
     let (client, built) = request.build_split();
     let mut built = built.map_err(|e| anyhow::anyhow!("构建上游请求失败: {e}"))?;
-    scrub_outbound_request_headers(&mut built);
+    scrub_outbound_headers(built.headers_mut());
     match tokio::time::timeout(wait, client.execute(built)).await {
         Ok(Ok(resp)) => Ok(resp),
         Ok(Err(e)) => Err(e.into()),
@@ -198,165 +151,66 @@ fn stale_by_classification(is_connect: bool, is_timeout: bool, err: &anyhow::Err
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::Client;
+    use axum::http::HeaderName;
+
+    fn headers(pairs: &[(HeaderName, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(name.clone(), HeaderValue::from_str(value).unwrap());
+        }
+        map
+    }
+
+    fn values<'a>(map: &'a HeaderMap, name: &HeaderName) -> Vec<&'a str> {
+        map.get_all(name)
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect()
+    }
 
     #[test]
     fn test_scrub_collapses_duplicate_content_type_and_default_accept() {
-        let client = Client::new();
-        let mut built = client
-            .post("http://example.com/v1/messages")
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/json; charset=utf-8",
-            )
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::USER_AGENT, "claude-cli/test")
-            .body("{}")
-            .build()
-            .unwrap();
-        assert_eq!(
-            built
-                .headers()
-                .get_all(reqwest::header::CONTENT_TYPE)
-                .iter()
-                .count(),
-            2
-        );
-        assert!(!built.headers().contains_key(reqwest::header::ACCEPT));
-        scrub_outbound_request_headers(&mut built);
-        let cts: Vec<_> = built
-            .headers()
-            .get_all(reqwest::header::CONTENT_TYPE)
-            .iter()
-            .map(|v| v.to_str().unwrap())
-            .collect();
-        assert_eq!(cts, vec!["application/json"]);
-        assert_eq!(
-            built
-                .headers()
-                .get(reqwest::header::ACCEPT)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/json")
-        );
+        let mut map = headers(&[
+            (CONTENT_TYPE, "application/json; charset=utf-8"),
+            (CONTENT_TYPE, "application/json"),
+            (USER_AGENT, "claude-cli/test"),
+        ]);
+        scrub_outbound_headers(&mut map);
+        assert_eq!(values(&map, &CONTENT_TYPE), ["application/json"]);
+        assert_eq!(values(&map, &ACCEPT), ["application/json"]);
+        assert_eq!(values(&map, &USER_AGENT), ["claude-cli/test"]);
     }
 
     #[test]
     fn test_scrub_preserves_intentional_accept() {
-        let client = Client::new();
-        let mut built = client
-            .post("http://example.com/chat/completions")
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body("{}")
-            .build()
-            .unwrap();
-        scrub_outbound_request_headers(&mut built);
-        assert_eq!(
-            built
-                .headers()
-                .get(reqwest::header::ACCEPT)
-                .and_then(|v| v.to_str().ok()),
-            Some("text/event-stream")
-        );
+        let mut map = headers(&[
+            (ACCEPT, "text/event-stream"),
+            (CONTENT_TYPE, "application/json"),
+        ]);
+        scrub_outbound_headers(&mut map);
+        assert_eq!(values(&map, &ACCEPT), ["text/event-stream"]);
     }
 
     #[test]
     fn test_scrub_replaces_star_accept() {
-        let client = Client::new();
-        let mut built = client
-            .post("http://example.com/v1/messages")
-            .header(reqwest::header::ACCEPT, "*/*")
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body("{}")
-            .build()
-            .unwrap();
-        scrub_outbound_request_headers(&mut built);
-        assert_eq!(
-            built
-                .headers()
-                .get(reqwest::header::ACCEPT)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/json")
-        );
+        let mut map = headers(&[(ACCEPT, "*/*"), (CONTENT_TYPE, "application/json")]);
+        scrub_outbound_headers(&mut map);
+        assert_eq!(values(&map, &ACCEPT), ["application/json"]);
     }
 
     #[test]
-    fn test_scrub_wreq_collapses_duplicate_content_type_and_default_accept() {
-        let client = wreq::Client::new();
-        let mut built = client
-            .post("http://example.com/v1/messages")
-            .header(
-                wreq::header::CONTENT_TYPE,
-                "application/json; charset=utf-8",
-            )
-            .header(wreq::header::CONTENT_TYPE, "application/json")
-            .header(wreq::header::USER_AGENT, "claude-cli/test")
-            .body("{}")
-            .build()
-            .unwrap();
-        assert_eq!(
-            built
-                .headers()
-                .get_all(wreq::header::CONTENT_TYPE)
-                .iter()
-                .count(),
-            2
-        );
-        scrub_outbound_request_headers_wreq(&mut built);
-        let cts: Vec<_> = built
-            .headers()
-            .get_all(wreq::header::CONTENT_TYPE)
-            .iter()
-            .map(|v| v.to_str().unwrap())
-            .collect();
-        assert_eq!(cts, vec!["application/json"]);
-        assert_eq!(
-            built
-                .headers()
-                .get(wreq::header::ACCEPT)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/json")
-        );
-    }
-
-    #[test]
-    fn test_scrub_wreq_preserves_intentional_accept() {
-        let client = wreq::Client::new();
-        let mut built = client
-            .post("http://example.com/v1/messages")
-            .header(wreq::header::ACCEPT, "text/event-stream")
-            .header(wreq::header::CONTENT_TYPE, "application/json")
-            .body("{}")
-            .build()
-            .unwrap();
-        scrub_outbound_request_headers_wreq(&mut built);
-        assert_eq!(
-            built
-                .headers()
-                .get(wreq::header::ACCEPT)
-                .and_then(|v| v.to_str().ok()),
-            Some("text/event-stream")
-        );
-    }
-
-    #[test]
-    fn test_scrub_wreq_replaces_star_accept() {
-        let client = wreq::Client::new();
-        let mut built = client
-            .post("http://example.com/v1/messages")
-            .header(wreq::header::ACCEPT, "*/*")
-            .header(wreq::header::CONTENT_TYPE, "application/json")
-            .body("{}")
-            .build()
-            .unwrap();
-        scrub_outbound_request_headers_wreq(&mut built);
-        assert_eq!(
-            built
-                .headers()
-                .get(wreq::header::ACCEPT)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/json")
-        );
+    fn test_scrub_keeps_first_of_duplicate_accept_and_user_agent() {
+        let mut map = headers(&[
+            (ACCEPT, "*/*"),
+            (ACCEPT, "text/event-stream"),
+            (USER_AGENT, "first/1"),
+            (USER_AGENT, "second/2"),
+        ]);
+        scrub_outbound_headers(&mut map);
+        // 首值 */* 折叠后仍视同缺省
+        assert_eq!(values(&map, &ACCEPT), ["application/json"]);
+        assert_eq!(values(&map, &USER_AGENT), ["first/1"]);
+        assert!(!map.contains_key(CONTENT_TYPE), "无 body 类型时不凭空补");
     }
 
     #[test]
