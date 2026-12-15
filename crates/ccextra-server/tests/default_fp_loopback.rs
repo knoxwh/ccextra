@@ -1,6 +1,6 @@
-//! 默认车道(reqwest + rustls)回环基线:真实 `build_default_client` 发出的 ClientHello
+//! 默认档位(reqwest + rustls)回环基线:真实 `build_default_client` 发出的 ClientHello
 //! 必须算出下面钉住的 JA4 与扩展排序后的 JA3。只读第一个 ClientHello 就断开,不做握手、不联网。
-//! reqwest / rustls 升级或默认车道构建改动导致 Hello 漂移时这里会红。
+//! reqwest / rustls 升级或默认档位构建改动导致 Hello 漂移时这里会红。
 //!
 //! rustls 每次握手随机打乱扩展顺序,原始 JA3 哈希不稳定;JA4 本身按排序算,
 //! JA3 这里比较扩展排序后的串(其余字段保持线上顺序)。

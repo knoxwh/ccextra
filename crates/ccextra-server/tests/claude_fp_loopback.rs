@@ -1,4 +1,4 @@
-//! Bun 车道回环回归：真实 `build_bun_client` 发出的 ClientHello
+//! Bun 档位回环回归：真实 `build_bun_client` 发出的 ClientHello
 //!（`protocol: claude` 与官方透传 `anthropic_official` 共用此构建）
 //! 必须算出 `TARGET_JA3_HASH` / `TARGET_JA4`。只读第一个 ClientHello 就断开，
 //! 不做握手、不联网。btls / wreq 升级导致 Hello 漂移时这里会红。

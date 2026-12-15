@@ -26,7 +26,7 @@ use transport::{is_stale_connection, send};
 
 /// 连接池空闲淘汰(短于常见 NAT/LB 静默掐线窗口;流 chunk idle 180s 不是池寿命)。
 pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-/// TCP keepalive 首探间隔:半开连接更快被内核发现(指纹 H1 无 h2 ping 时尤其有用)。
+/// TCP keepalive 首探间隔:半开连接更快被内核发现(Bun 档位仅 HTTP/1.1、无 h2 ping 时尤其有用)。
 pub(crate) const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 流式 / count_tokens 的 send() 上限(等到响应头)。60s:给 GPT max effort /
@@ -371,7 +371,7 @@ impl<'a> UpstreamRequest<'a> {
 #[derive(Clone)]
 pub struct UpstreamClient {
     global_proxy: Option<String>,
-    /// 全部出站 client(通用车道、count_tokens、官方透传),按 [`PoolKey`] 缓存
+    /// 全部出站 client(通用路径、count_tokens、官方透传),按 [`PoolKey`] 缓存
     clients: std::sync::Arc<Mutex<HashMap<PoolKey, HttpClient>>>,
     #[cfg(test)]
     pub(crate) attempts: std::sync::Arc<Mutex<Vec<String>>>,

@@ -1,4 +1,4 @@
-//! Bun 车道后端:wreq + BoringSSL,复刻 Claude Code (Bun) ClientHello,仅 HTTP/1.1。
+//! Bun 档位后端:wreq + BoringSSL,复刻 Claude Code (Bun) ClientHello,仅 HTTP/1.1。
 //! 指纹常量与采样基线在 `crate::claude_tls_fp`;wreq/btls 升级只改本文件 + profile + Cargo。
 //!
 //! Matches Claude Code 2.1.316 / Bun 1.4.4 local ClientHello sample (JA3/JA4 + HTTP/1.1);
@@ -12,7 +12,7 @@ use crate::upstream::{CONNECT_TIMEOUT, POOL_IDLE_TIMEOUT, TCP_KEEPALIVE};
 use wreq::Client;
 use wreq::tls::{AlpnProtocol, ExtensionType, KeyShare, TlsOptions, TlsVersion};
 
-/// Bun 车道 client:`(代理键, 是否禁 redirect)` → 新 client,不缓存。
+/// Bun 档位 client:`(代理键, 是否禁 redirect)` → 新 client,不缓存。
 /// `UpstreamClient` 按键缓存它;回环指纹测试(tests/claude_fp_loopback.rs)直接驱动它。
 pub fn build_bun_client(proxy_key: &str, no_redirect: bool) -> anyhow::Result<Client> {
     // gzip/br/deflate/zstd feature:自动解压 Content-Encoding,与 Claude AE 金样对齐

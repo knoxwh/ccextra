@@ -34,7 +34,7 @@ struct Captured {
     body: Bytes,
 }
 
-/// 官方透传只建一个池:(Bun, 代理, 禁 redirect),不碰通用车道。
+/// 官方透传只建一个池:(Bun, 代理, 禁 redirect),不建通用路径的池键。
 fn assert_only_official_pool(upstream: &crate::upstream::UpstreamClient) {
     assert_eq!(
         upstream.pooled_keys(),

@@ -1,4 +1,4 @@
-//! 默认车道后端:reqwest + rustls,ALPN 优先 h2、回落 HTTP/1.1。
+//! 默认档位后端:reqwest + rustls,ALPN 优先 h2、回落 HTTP/1.1。
 //! 另含 OAuth 控制面(codex / xai 登录、刷新、发现)用的 client 构建。
 
 use anyhow::Context;
@@ -6,7 +6,7 @@ use reqwest::Client;
 
 use crate::upstream::{CONNECT_TIMEOUT, POOL_IDLE_TIMEOUT, TCP_KEEPALIVE};
 
-/// 默认车道 client(reqwest + rustls):`(代理键, 是否禁 redirect)` → 新 client,不缓存。
+/// 默认档位 client(reqwest + rustls):`(代理键, 是否禁 redirect)` → 新 client,不缓存。
 /// `UpstreamClient` 按键缓存它;回环指纹测试(tests/default_fp_loopback.rs)直接驱动它。
 pub fn build_default_client(proxy_key: &str, no_redirect: bool) -> anyhow::Result<Client> {
     let mut builder = Client::builder()

@@ -14,7 +14,7 @@ pub(crate) enum HttpClient {
     Bun(wreq::Client),
 }
 
-/// 一次上游 POST:头按调用方给的原样发出(通用车道先经 [`send`] scrub)。
+/// 一次上游 POST:头按调用方给的原样发出(通用路径先经 [`send`] scrub;官方透传不 scrub)。
 pub(crate) struct OutboundRequest {
     pub url: String,
     pub headers: HeaderMap,
@@ -70,7 +70,7 @@ impl HttpClient {
     }
 }
 
-/// 通用车道发送:scrub 出站头(双 Content-Type / 默认 Accept: */* 等)后 execute。
+/// 通用路径发送:scrub 出站头(双 Content-Type / 默认 Accept: */* 等)后 execute。
 /// 等响应头上限 `wait`(流式 60s / 非流 600s,见 [`super::header_wait`]);超时文案
 /// 「上游请求超时」由 `AppError` 映射 408,且不进死连接重试。
 pub(crate) async fn send(
@@ -141,7 +141,7 @@ impl UpstreamBody {
     }
 }
 
-/// 出站头 scrub(两条车道共用):去掉 append 叠头/客户端默认多余头,保留鉴权与协议必需头。
+/// 出站头 scrub(两个档位共用;官方透传不经过):去掉 append 叠头/客户端默认多余头,保留鉴权与协议必需头。
 ///
 /// - `Content-Type`:请求构建是 append;透传+显式声明会双头,一律折叠为单一
 ///   `application/json`(本路径 body 均为 JSON;有意丢掉 charset 等参数,与上游显式声明对齐)。
