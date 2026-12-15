@@ -834,6 +834,28 @@ IMPORTANT: Assist with authorized security testing.
     }
 
     #[test]
+    fn test_keeps_trailing_model_turn_with_visible_text() {
+        // 含真实文本的 model turn 不剥,仍补空 user
+        let anthropic = json!({
+            "model": "m", "max_tokens": 100,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "reason"},
+                    {"type": "text", "text": "answer"}
+                ]}
+            ]
+        });
+        let (gemini, _) = convert_to_gemini(&anthropic, "gemini-3.8-flash-high");
+        let contents = gemini["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[1]["role"], "model");
+        let parts = contents[1]["parts"].as_array().unwrap();
+        assert!(parts.iter().any(|p| p["text"] == "answer"));
+        assert_eq!(contents[2]["role"], "user");
+    }
+
+    #[test]
     fn test_ensure_trailing_user_for_model_function_response_with_media() {
         // 对齐 CPA 15d2148b:model 角色 FR 嵌套媒体时仍补空 user
         let mut contents = vec![
