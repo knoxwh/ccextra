@@ -340,9 +340,9 @@ impl ResponsesRelay {
 
     /// 终态文本兜底(对齐 sub2api resToAnthRecoverTerminalText):部分上游不发任何
     /// output_text.delta,正文只出现在 response.completed 的 output[].message 里。
-    /// 仅在本次流从未发过文本时补发,避免重复。
+    /// 仅在本次流从未发过正文时补发,避免重复。
     pub(crate) fn recover_terminal_text(&mut self, response: Option<&Value>) -> Vec<Bytes> {
-        if self.has_text_delta {
+        if self.finished || self.has_text_output {
             return Vec::new();
         }
         let Some(output) = response
@@ -353,7 +353,9 @@ impl ResponsesRelay {
         };
         let mut text = String::new();
         for item in output {
-            if item.get("type").and_then(|v| v.as_str()) != Some("message") {
+            if item.get("type").and_then(|v| v.as_str()) != Some("message")
+                || item.get("phase").and_then(|v| v.as_str()) == Some("commentary")
+            {
                 continue;
             }
             text.push_str(&extract_output_text(item.get("content")));
@@ -369,14 +371,10 @@ impl ResponsesRelay {
     /// 补发文本块(与 output_item.done 的 message 兜底共用):
     /// 关思考块 → 开 text → delta → 关 text
     pub(crate) fn emit_recovered_text(&mut self, text: &str) -> Vec<Bytes> {
-        if self.has_text_delta {
-            return Vec::new();
-        }
         let mut out = self.finalize_thinking();
         out.extend(self.start_text());
         out.extend(self.text_delta(text));
         out.extend(self.stop_text());
-        self.has_text_delta = true;
         out
     }
 

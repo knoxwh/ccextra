@@ -338,6 +338,101 @@ fn test_terminal_text_recovered_from_completed_output() {
 }
 
 #[test]
+fn test_completed_does_not_repeat_message_text() {
+    for with_delta in [true, false] {
+        let mut r = ResponsesRelay::new(None, None);
+        let mut out = r.process(&created());
+        out.extend(r.process(&ev(
+            r#"{"type":"response.output_item.added","item":{"type":"message","id":"msg_1","content":[]}}"#,
+        )));
+        if with_delta {
+            out.extend(r.process(&ev(
+                r#"{"type":"response.output_text.delta","item_id":"msg_1","delta":"最终答案"}"#,
+            )));
+            out.extend(r.process(&ev(
+                r#"{"type":"response.content_part.done","part":{"type":"output_text","text":"最终答案"}}"#,
+            )));
+        }
+        let item = json!({
+            "type": "message", "id": "msg_1", "role": "assistant",
+            "content": [{"type": "output_text", "text": "最终答案"}],
+        });
+        out.extend(r.process(&ev(
+            &json!({"type": "response.output_item.done", "item": item}).to_string(),
+        )));
+        out.extend(
+            r.process(&ev(
+                &json!({"type": "response.completed", "response": {"id": "r1", "output": [item]}})
+                    .to_string(),
+            )),
+        );
+
+        let body = s(&out);
+        assert_eq!(body.matches("\"type\":\"text_delta\"").count(), 1, "{body}");
+        assert_eq!(body.matches("\"text\":\"最终答案\"").count(), 1, "{body}");
+        assert_eq!(
+            body.matches("event: content_block_start").count(),
+            1,
+            "{body}"
+        );
+        assert_eq!(body.matches("event: message_stop").count(), 1, "{body}");
+    }
+}
+
+#[test]
+fn test_completed_does_not_repeat_deferred_text() {
+    let mut r = ResponsesRelay::new(None, None);
+    r.process(&created());
+    r.process(&ev(
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"get_weather"}}"#,
+    ));
+    assert!(
+        r.process(&ev(
+            r#"{"type":"response.output_text.delta","output_index":1,"delta":"最终答案"}"#,
+        ))
+        .is_empty()
+    );
+
+    let out = r.process(&ev(
+        r#"{"type":"response.completed","response":{"id":"r1","output":[
+            {"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{}"},
+            {"type":"message","content":[{"type":"output_text","text":"最终答案"}]}
+        ]}}"#,
+    ));
+    let body = s(&out);
+    assert_eq!(body.matches("\"text\":\"最终答案\"").count(), 1, "{body}");
+    assert_eq!(body.matches("event: message_stop").count(), 1, "{body}");
+    let tool_stop = body
+        .find(r#""type":"content_block_stop","index":0"#)
+        .unwrap();
+    let text_start = body.find("event: content_block_start").unwrap();
+    assert!(tool_stop < text_start, "{body}");
+}
+
+#[test]
+fn test_terminal_text_recovery_does_not_replay_commentary() {
+    let mut r = ResponsesRelay::new(None, None);
+    r.process(&created());
+    let item = json!({
+        "type": "message", "phase": "commentary",
+        "content": [{"type": "output_text", "text": "preamble"}],
+    });
+    let done = json!({"type": "response.output_item.done", "item": item});
+    let out = r.process(&ev(&done.to_string()));
+    assert!(s(&out).contains(r#""thinking":"preamble""#));
+
+    let completed = json!({"type": "response.completed", "response": {"output": [
+        item,
+        {"type": "message", "phase": "final_answer",
+         "content": [{"type": "output_text", "text": "最终答案"}]},
+    ]}});
+    let out = r.process(&ev(&completed.to_string()));
+    let body = s(&out);
+    assert!(body.contains(r#""text":"最终答案""#), "{body}");
+    assert!(!body.contains("preamble"), "{body}");
+}
+
+#[test]
 fn test_thinking_only_turn_synthesizes_text_block() {
     let mut r = ResponsesRelay::new(None, None);
     r.process(&created());

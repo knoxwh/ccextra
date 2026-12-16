@@ -24,7 +24,10 @@ pub(crate) struct ResponsesRelay {
     // text 块
     pub(crate) text_open: bool,
     pub(crate) text_index: i64,
+    /// 当前 output item 是否已处理非空 `response.output_text.delta`。
     pub(crate) has_text_delta: bool,
+    /// 本轮是否已发出正文，供终态补发与空文本块兜底判断。
+    pub(crate) has_text_output: bool,
 
     // thinking 块(每个 reasoning item 一个,output_item.done 才关)
     pub(crate) thinking_open: bool,
@@ -83,6 +86,7 @@ impl ResponsesRelay {
             text_open: false,
             text_index: -1,
             has_text_delta: false,
+            has_text_output: false,
             thinking_open: false,
             thinking_index: -1,
             thinking_signature: String::new(),
@@ -415,10 +419,17 @@ impl ResponsesRelay {
                 let mut out = self.finalize_thinking();
                 out.extend(self.stop_text());
                 // 终态兜底:正文只在 completed 里时补发(对齐 sub2api,须在合成
-                // 空 text 块之前;发过 delta 或已合成则 no-op)
-                out.extend(self.recover_terminal_text(response));
+                // 空 text 块之前)。有活跃工具或暂存事件时，等工具关块、正文发出后再判断。
+                let recover_after_tools =
+                    self.active_function_call.is_some() || !self.deferred_stream_events.is_empty();
+                if !recover_after_tools {
+                    out.extend(self.recover_terminal_text(response));
+                }
                 out.extend(self.append_function_calls_from_terminal(response));
                 out.extend(self.append_deferred_events());
+                if recover_after_tools {
+                    out.extend(self.recover_terminal_text(response));
+                }
                 out.extend(self.finalize_thinking());
                 // finalize 内部负责 synthesize_empty_text_block + stop_text + message_delta
                 out.extend(self.finalize(response));
@@ -672,7 +683,8 @@ impl ResponsesRelay {
         vec![emit::content_block_stop(self.text_index)]
     }
 
-    pub(crate) fn text_delta(&self, text: &str) -> Vec<Bytes> {
+    pub(crate) fn text_delta(&mut self, text: &str) -> Vec<Bytes> {
+        self.has_text_output = true;
         vec![emit::content_block_delta_text(self.text_index, text)]
     }
     /// 重放 defer 的事件(对齐 appendDeferredCodexStreamEvents)
@@ -789,7 +801,7 @@ impl ResponsesRelay {
     /// (对齐 synthesizeCodexEmptyTextBlock:Claude 客户端遇零块消息报
     /// "Content block not found")
     pub(crate) fn synthesize_empty_text_block(&mut self) -> Vec<Bytes> {
-        if self.text_open || self.has_text_delta || self.has_emitted_tool_use || self.thinking_open
+        if self.text_open || self.has_text_output || self.has_emitted_tool_use || self.thinking_open
         {
             return Vec::new();
         }
