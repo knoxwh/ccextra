@@ -146,8 +146,10 @@ pub fn responses_to_anthropic(
                         item.get("phase").and_then(|v| v.as_str()) == Some("commentary");
                     if let Some(parts) = item.get("content").and_then(|v| v.as_array()) {
                         for part in parts {
-                            if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
-                                let t = part.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            // output_text / refusal(对齐 CPA ca459712c)
+                            if let Some(t) =
+                                crate::sse::responses::compensations::message_part_text(part)
+                            {
                                 if t.is_empty() {
                                     continue;
                                 }
@@ -591,6 +593,26 @@ fn push_text(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_responses_nonstream_refusal_part_as_text() {
+        // 对齐 CPA ca459712c:refusal part 取 refusal,空则回退 text
+        let body = json!({
+            "object": "response",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "content": [
+                    {"type": "refusal", "refusal": "no"},
+                    {"type": "refusal", "refusal": "", "text": "fallback"}
+                ]
+            }],
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        });
+        let out = responses_to_anthropic(&body, None).unwrap();
+        assert_eq!(out["content"][0]["text"], "no");
+        assert_eq!(out["content"][1]["text"], "fallback");
+    }
 
     #[test]
     fn test_responses_nonstream_rest_top_level() {

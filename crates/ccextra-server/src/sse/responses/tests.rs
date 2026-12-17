@@ -1286,3 +1286,52 @@ fn test_commentary_phase_maps_to_thinking_with_marker() {
         "preamble 应出现在 thinking,实际: {body}"
     );
 }
+
+#[test]
+fn test_refusal_stream_relayed_as_text() {
+    // 对齐 CPA ca459712c:refusal content part / response.refusal.delta 按正文下发
+    let mut r = ResponsesRelay::new(None, None);
+    r.process(&created());
+    let mut out = r.process(&ev(
+        r#"{"type":"response.content_part.added","part":{"type":"refusal","refusal":""}}"#,
+    ));
+    out.extend(r.process(&ev(
+        r#"{"type":"response.refusal.delta","delta":"I can't help with that."}"#,
+    )));
+    out.extend(r.process(&ev(
+        r#"{"type":"response.content_part.done","part":{"type":"refusal","refusal":"I can't help with that."}}"#,
+    )));
+    let text = s(&out);
+    assert!(text.contains("text_delta"), "{text}");
+    assert!(text.contains("I can't help with that."), "{text}");
+    assert_eq!(
+        text.matches("event: content_block_start").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("event: content_block_stop").count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn test_refusal_recovered_from_completed_output() {
+    // 无 delta、正文只在 response.completed 的 refusal part 里:按文本补发
+    let mut r = ResponsesRelay::new(None, None);
+    r.process(&created());
+    let out = r.process(&ev(
+        r#"{"type":"response.completed","response":{"id":"r1","output":[
+            {"type":"message","role":"assistant","content":[
+                {"type":"refusal","refusal":"拒绝原因"}
+            ]}],"usage":{"input_tokens":10,"output_tokens":5}}}"#,
+    ));
+    let text = s(&out);
+    assert!(text.contains("拒绝原因"), "{text}");
+    assert_eq!(
+        text.matches("event: content_block_start").count(),
+        1,
+        "{text}"
+    );
+}

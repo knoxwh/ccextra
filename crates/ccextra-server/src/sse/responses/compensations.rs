@@ -7,6 +7,7 @@ pub(crate) fn is_meaningful_output_delta(root: &Value, event_type: &str) -> bool
     let meaningful = matches!(
         event_type,
         "response.output_text.delta"
+            | "response.refusal.delta"
             | "response.reasoning_text.delta"
             | "response.reasoning_summary_text.delta"
             | "response.function_call_arguments.delta"
@@ -19,19 +20,35 @@ pub(crate) fn is_meaningful_output_delta(root: &Value, event_type: &str) -> bool
         .is_some_and(|s| !s.trim().is_empty())
 }
 
-/// message item content 数组里的 output_text 拼接(文本兜底共用)
+/// message item content 数组里的 output_text / refusal 拼接(文本兜底共用)
 pub(crate) fn extract_output_text(content: Option<&Value>) -> String {
     let mut text = String::new();
     if let Some(parts) = content.and_then(|v| v.as_array()) {
         for part in parts {
-            if part.get("type").and_then(|v| v.as_str()) == Some("output_text")
-                && let Some(t) = part.get("text").and_then(|v| v.as_str())
-            {
-                text.push_str(t);
-            }
+            text.push_str(message_part_text(part).unwrap_or(""));
         }
     }
     text
+}
+
+/// message content part 的可见文本:output_text 取 text;refusal 取 refusal,空则回退 text
+/// (对齐 CPA ca459712c codex_claude_response:refusal part 按文本下发)
+pub(crate) fn message_part_text(part: &Value) -> Option<&str> {
+    let text = || part.get("text").and_then(|v| v.as_str());
+    match part.get("type").and_then(|v| v.as_str())? {
+        "output_text" => text(),
+        "refusal" => part
+            .get("refusal")
+            .and_then(|v| v.as_str())
+            .filter(|r| !r.is_empty())
+            .or_else(text),
+        _ => None,
+    }
+}
+
+/// content_part 是否为文本类(output_text / refusal)
+pub(crate) fn is_text_part_type(part_type: Option<&str>) -> bool {
+    matches!(part_type, Some("output_text" | "refusal"))
 }
 
 /// 空 incomplete 终态(对齐 CPA IsCodexTerminalEmptyIncomplete):上游静默中止

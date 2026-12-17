@@ -244,7 +244,7 @@ impl ResponsesRelay {
                     self.thinking_summary_seen = true;
                     return out;
                 }
-                if part_type == Some("output_text") {
+                if super::compensations::is_text_part_type(part_type) {
                     // 对齐 CPA 376015c3:commentary message 的 output_text 进 thinking
                     if self.commentary_message_open {
                         return self.start_thinking();
@@ -255,7 +255,8 @@ impl ResponsesRelay {
                 }
                 self.finalize_thinking()
             }
-            "response.output_text.delta" => {
+            // refusal 与 output_text 同按正文下发(对齐 CPA ca459712c)
+            "response.output_text.delta" | "response.refusal.delta" => {
                 let delta = root.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                 if delta.is_empty() {
                     return Vec::new();
@@ -273,7 +274,9 @@ impl ResponsesRelay {
                 out
             }
             "response.content_part.done" => {
-                if root.pointer("/part/type").and_then(|v| v.as_str()) == Some("output_text") {
+                if super::compensations::is_text_part_type(
+                    root.pointer("/part/type").and_then(|v| v.as_str()),
+                ) {
                     if self.commentary_message_open {
                         self.finalize_commentary_block()
                     } else {
