@@ -1335,3 +1335,166 @@ fn test_refusal_recovered_from_completed_output() {
         "{text}"
     );
 }
+
+#[test]
+fn test_deferred_events_replay_immediately_when_tool_call_closes() {
+    // 工具调用关闭且队列无其他未关项时,被 defer 的文本事件应立即重放,不得卡到 completed
+    let mut r = ResponsesRelay::new(None, None);
+    r.process(&created());
+    r.process(&ev(
+        r#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"read","output_index":0}}"#,
+    ));
+    let deferred = r.process(&ev(
+        r#"{"type":"response.output_text.delta","delta":"after tool"}"#,
+    ));
+    assert!(deferred.is_empty(), "工具调用活跃期间文本应被 defer");
+
+    let on_done = r.process(&ev(
+        r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"read","arguments":"{}"}}"#,
+    ));
+    let text = s(&on_done);
+    assert!(text.contains("content_block_stop"), "{text}");
+    assert!(
+        text.contains("after tool"),
+        "工具块关闭后应立即重放 deferred 文本,实际: {text}"
+    );
+}
+
+#[test]
+fn test_deferred_events_wait_for_unnamed_queued_function_call() {
+    // 乱序 delta 创建了未命名的 call_2 时,call_1 关闭后 active_function_call 为 None,
+    // 但队列仍有未关闭项,deferred 文本须等到 call_2 也关闭后再重放
+    let mut r = ResponsesRelay::new(None, None);
+    r.process(&created());
+    r.process(&ev(
+        r#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_1","name":"tool_a","output_index":0}}"#,
+    ));
+    // call_2 的参数 delta 先于 output_item.added 到达
+    r.process(&ev(
+        r#"{"type":"response.function_call_arguments.delta","call_id":"call_2","output_index":1,"delta":"{\"k\":1}"}"#,
+    ));
+    let deferred = r.process(&ev(
+        r#"{"type":"response.output_text.delta","delta":"wait for both"}"#,
+    ));
+    assert!(deferred.is_empty());
+
+    let after_first = r.process(&ev(
+        r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_1","name":"tool_a","arguments":"{}","output_index":0}}"#,
+    ));
+    assert!(
+        !s(&after_first).contains("wait for both"),
+        "call_2 未关闭前不得提前重放 deferred 文本: {}",
+        s(&after_first)
+    );
+
+    r.process(&ev(
+        r#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"call_2","name":"tool_b","output_index":1}}"#,
+    ));
+    let after_second = r.process(&ev(
+        r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"call_2","name":"tool_b","arguments":"{\"k\":1}","output_index":1}}"#,
+    ));
+    let text = s(&after_second);
+    assert!(
+        text.contains("wait for both"),
+        "call_2 关闭后应重放: {text}"
+    );
+}
+
+#[test]
+fn test_ensure_started_before_blocks_without_response_created() {
+    // 缺 response.created 时,任意内容块启动前须先发 message_start
+    let cases = [
+        (
+            "text",
+            r#"{"type":"response.output_text.delta","delta":"hi"}"#,
+        ),
+        (
+            "thinking",
+            r#"{"type":"response.reasoning_summary_text.delta","delta":"hmm"}"#,
+        ),
+        (
+            "tool_use",
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","call_id":"c1","name":"read"}}"#,
+        ),
+        (
+            "web_search",
+            r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_1","action":{"query":"q","sources":[{"url":"https://example.com"}]}}}"#,
+        ),
+    ];
+    for (label, payload) in cases {
+        let mut r = ResponsesRelay::new(Some(42), Some("gpt-5"));
+        let out = r.process(&ev(payload));
+        assert!(
+            out.first()
+                .is_some_and(|b| b.starts_with(b"event: message_start")),
+            "case={label} 首帧应为 message_start,实际: {}",
+            s(&out)
+        );
+        assert!(
+            out.iter()
+                .any(|b| b.starts_with(b"event: content_block_start")),
+            "case={label} 应包含 content_block_start"
+        );
+        // 后续不再重复发 message_start
+        let done = r.process(&ev(
+            r#"{"type":"response.completed","response":{"id":"r1","output":[],"usage":{"input_tokens":42,"output_tokens":3}}}"#,
+        ));
+        assert!(
+            !done.iter().any(|b| b.starts_with(b"event: message_start")),
+            "case={label} 不得重复发 message_start"
+        );
+    }
+}
+
+#[test]
+fn test_web_search_action_sources_open_page_and_dedup() {
+    // 1. action.sources 提取(缺 title 回退 url)
+    let mut r = ResponsesRelay::new(None, None);
+    r.process(&created());
+    let out = r.process(&ev(
+        r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_src","action":{"type":"search","query":"tokio","sources":[{"url":"https://docs.rs/tokio","title":"Tokio"},{"url":"https://rust-lang.org"}]}}}"#,
+    ));
+    let text = s(&out);
+    assert!(text.contains("https://docs.rs/tokio"), "{text}");
+    assert!(text.contains("\"title\":\"Tokio\""), "{text}");
+    assert!(text.contains("https://rust-lang.org"), "{text}");
+    assert!(
+        text.contains("\"title\":\"https://rust-lang.org\""),
+        "{text}"
+    );
+
+    // 2. 重复收到同一 web_search_call done(含非空 query)不得向越界 block_index 发 delta
+    let dup = r.process(&ev(
+        r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_src","action":{"type":"search","query":"tokio","sources":[{"url":"https://docs.rs/tokio"}]}}}"#,
+    ));
+    assert!(
+        dup.is_empty(),
+        "重复 web_search_call 不得输出越界帧: {}",
+        s(&dup)
+    );
+
+    // 3. open_page action 提取单页 URL
+    let open = r.process(&ev(
+        r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_open","action":{"type":"open_page","url":"https://example.org/spec"}}}"#,
+    ));
+    let open_text = s(&open);
+    assert!(
+        open_text.contains("https://example.org/spec"),
+        "{open_text}"
+    );
+    assert!(open_text.contains("web_search_tool_result"), "{open_text}");
+
+    // 4. result 已记录但 server_tool_use 刚发出时不得丢弃 server_tool_use 帧
+    let mut r2 = ResponsesRelay::new(None, None);
+    r2.process(&created());
+    r2.web_search_tool_result_ids.insert("ws_pre".to_string());
+    let partial = r2.process(&ev(
+        r#"{"type":"response.output_item.done","item":{"type":"web_search_call","id":"ws_pre","action":{"query":"keep me"}}}"#,
+    ));
+    let partial_text = s(&partial);
+    assert!(
+        partial_text.contains("server_tool_use") && partial_text.contains("keep me"),
+        "result 已去重时不得丢弃刚生成的 server_tool_use: {partial_text}"
+    );
+    assert!(!partial_text.contains("web_search_tool_result"));
+}

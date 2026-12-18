@@ -253,6 +253,7 @@ impl ResponsesRelay {
                 return out;
             }
 
+            out.extend(self.ensure_started());
             let block_index = self.next_block_index;
             self.next_block_index += 1;
             let call_id = self.function_call_queue[idx].call_id.clone();

@@ -177,7 +177,7 @@ pub(crate) fn tool_addition_definitions(
 /// 直接丢弃(无 Chat Completions 等价,对齐 anthropicToolsToChatTools);
 /// responses 转换时映射为 {"type":"web_search"}。
 pub fn is_web_search_tool_type(tool_type: &str) -> bool {
-    matches!(tool_type, "web_search_20250305" | "web_search_20260209")
+    tool_type.starts_with("web_search")
 }
 
 /// 是否为 Anthropic 服务端工具(无法在客户端执行,Chat Completions 转换时必须丢弃;

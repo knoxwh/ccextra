@@ -125,6 +125,9 @@ pub fn convert_to_openai_responses_with(
                 }
                 continue;
             }
+            if super::is_anthropic_server_tool_type(tool_type) {
+                continue;
+            }
             if tool_type == "custom"
                 && let Some(n) = tool.get("name").and_then(|v| v.as_str())
                 && !n.is_empty()
@@ -149,7 +152,9 @@ pub fn convert_to_openai_responses_with(
             }
             for def in super::tool_addition_definitions(msg.get("content")) {
                 let tool_type = def.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if super::is_web_search_tool_type(tool_type) {
+                if super::is_web_search_tool_type(tool_type)
+                    || super::is_anthropic_server_tool_type(tool_type)
+                {
                     continue;
                 }
                 let name = def["name"].as_str().unwrap_or_default();
@@ -639,6 +644,12 @@ fn convert_tools(
     let mut has_web_search = false;
     let mut tool_items: Vec<Value> = Vec::new();
     for tool in tools {
+        let tool_type = tool.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if !super::is_web_search_tool_type(tool_type)
+            && super::is_anthropic_server_tool_type(tool_type)
+        {
+            continue;
+        }
         let (item, web_search) = convert_one_tool(tool, upstream_model, tool_name_map);
         has_web_search |= web_search;
         tool_items.push(item);
@@ -734,7 +745,9 @@ fn system_additional_tools(
     let mut items: Vec<Value> = Vec::new();
     for def in super::tool_addition_definitions(content) {
         let tool_type = def.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if super::is_web_search_tool_type(tool_type) {
+        if super::is_web_search_tool_type(tool_type)
+            || super::is_anthropic_server_tool_type(tool_type)
+        {
             continue;
         }
         let name = def["name"].as_str().unwrap_or_default();

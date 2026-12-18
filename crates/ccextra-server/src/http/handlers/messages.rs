@@ -281,6 +281,9 @@ pub(crate) struct PreparedMessageRequest {
     /// body_json 变更或 chatgpt-account-id 使 compress 翻转后须 reencode
     pub encoded_body: bytes::Bytes,
     pub is_stream: bool,
+    /// 出站到上游是否走流式(Codex OAuth 收到入站 stream=false 时强制 true,
+    /// 在 deliver_response 中聚合 SSE 终态再返回非流 JSON)
+    pub upstream_is_stream: bool,
     pub upstream_base_urls: Vec<String>,
     /// 本轮实际生效的 base_url(多 URL 轮转后记录;内部重试用它,不倒退回 `[0]`)
     pub active_base_url: Option<String>,
@@ -641,6 +644,16 @@ pub(crate) async fn prepare_message_request(
         ensure_oauth_credentials_fresh(oauth_target, upstream_proxy.as_deref(), &mut upstream_key)
             .await?;
 
+    // ChatGPT Codex OAuth 后端要求 stream=true(收到 stream=false 会 400):
+    // 对齐 CPA codex_claude_request / codex_executor_execute,出站强制流式,
+    // 客户端非流时在 deliver_response 中聚合 SSE 终态再转非流 Anthropic JSON。
+    let upstream_is_stream = is_stream
+        || (matches!(route.protocol, Protocol::OpenAiResponses)
+            && matches!(oauth_refresh, Some(OAuthRefreshTarget::Codex { .. })));
+    if upstream_is_stream && !is_stream {
+        body_json["stream"] = Value::Bool(true);
+    }
+
     // prompt_cache_key 注入
     if should_inject_prompt_cache_key(provider_prompt_cache_key, route.protocol, &outbound_model)
         && inject_prompt_cache_key(&mut body_json, cc_session.as_deref())
@@ -740,6 +753,7 @@ pub(crate) async fn prepare_message_request(
         body_json,
         encoded_body,
         is_stream,
+        upstream_is_stream,
         upstream_base_urls,
         active_base_url: None,
         upstream_key,
@@ -1217,18 +1231,63 @@ pub(crate) async fn deliver_response(
         let out = build_stream_relay(prepared, upstream);
         build_sse_response(status, out)
     } else {
-        let body_bytes = crate::limits::read_success_body_or_anthropic(upstream.body).await?;
-        // 成功 body 只解析一次,供 replay / Kimi / drift / 协议转换复用
-        let parsed: Option<Value> = serde_json::from_slice(&body_bytes).ok();
-        if let Some(ref v) = parsed {
-            observe_non_stream_success(prepared, v);
-        }
-        let converted = match parsed {
-            Some(v) => {
-                record_non_stream_input_tokens(state, prepared, &v);
-                convert_non_stream_success(prepared, &v)
+        let (converted, raw_body_bytes) = if prepared.upstream_is_stream
+            && matches!(prepared.route.protocol, Protocol::OpenAiResponses)
+        {
+            use crate::sse::non_stream::{
+                CollectedResponsesSse, SseCollectError, collect_responses_sse_terminal,
+            };
+            match collect_responses_sse_terminal(upstream.body.bytes_stream()).await {
+                Ok(CollectedResponsesSse::Terminal(terminal)) => {
+                    let converted = convert_non_stream_success(prepared, &terminal);
+                    if converted.as_ref().is_some_and(|out| {
+                        out.get("type").and_then(|t| t.as_str()) != Some("error")
+                    }) {
+                        observe_non_stream_success(prepared, &terminal);
+                        record_non_stream_input_tokens(state, prepared, &terminal);
+                    }
+                    let fallback = if converted.is_none() {
+                        Bytes::from(terminal.to_string())
+                    } else {
+                        Bytes::new()
+                    };
+                    (converted, fallback)
+                }
+                Ok(CollectedResponsesSse::Error(err_json)) => (Some(err_json), Bytes::new()),
+                Err(SseCollectError::Idle(msg)) => {
+                    return Err(AppError::with_status(
+                        axum::http::StatusCode::GATEWAY_TIMEOUT,
+                        format!("上游响应读取停顿: {msg}"),
+                    ));
+                }
+                Err(SseCollectError::Transport(e)) => {
+                    return Err(AppError::with_status(
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        format!("读上游 Responses SSE 失败: {e}"),
+                    ));
+                }
+                Err(SseCollectError::IncompleteEof) => {
+                    return Err(AppError::with_status(
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        "上游 Responses SSE 流在终态前中断".to_string(),
+                    ));
+                }
             }
-            None => None,
+        } else {
+            let body_bytes = crate::limits::read_success_body_or_anthropic(upstream.body).await?;
+            // 成功 body 只解析一次,供 replay / Kimi / drift / 协议转换复用
+            let parsed: Option<Value> = serde_json::from_slice(&body_bytes).ok();
+            if let Some(ref v) = parsed {
+                observe_non_stream_success(prepared, v);
+            }
+            let converted = match parsed {
+                Some(v) => {
+                    record_non_stream_input_tokens(state, prepared, &v);
+                    convert_non_stream_success(prepared, &v)
+                }
+                None => None,
+            };
+            (converted, body_bytes)
         };
         // 对齐 CPA 7f2f17d7:转换层产出的 Claude api_error(如 MALFORMED)抬 502 供客户端重试
         if let Some(out) = converted.as_ref()
@@ -1259,7 +1318,8 @@ pub(crate) async fn deliver_response(
             match converted.and_then(|out| serde_json::to_vec(&out).ok()) {
                 Some(bytes) => Bytes::from(bytes),
                 None => {
-                    let preview = String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(200)]);
+                    let preview =
+                        String::from_utf8_lossy(&raw_body_bytes[..raw_body_bytes.len().min(200)]);
                     return Err(AppError::with_status(
                         axum::http::StatusCode::BAD_GATEWAY,
                         format!(
@@ -1272,7 +1332,7 @@ pub(crate) async fn deliver_response(
             converted
                 .and_then(|out| serde_json::to_vec(&out).ok())
                 .map(Bytes::from)
-                .unwrap_or(body_bytes)
+                .unwrap_or(raw_body_bytes)
         };
         Ok(Response::builder()
             .status(status)
@@ -1329,7 +1389,7 @@ impl PreparedMessageRequest {
             provider_proxy: self.upstream_proxy.as_deref(),
             body_bytes: self.encoded_body.clone(),
             body: &self.body_json,
-            is_stream: self.is_stream,
+            is_stream: self.upstream_is_stream,
             session_id: self.session_id.as_deref(),
             thread_id: self.thread_id.as_deref(),
             extra_headers: &self.extra_headers,
@@ -1477,9 +1537,30 @@ pub async fn handle_messages(
     }
 }
 
+/// Responses 响应既可能是 REST 顶层对象(`object=="response"`),也可能是 SSE 终态信封
+/// (`type=="response.completed"|"response.incomplete"`,内嵌 `response`):统一解包取 usage 所在节点。
+fn responses_usage_root(v: &Value) -> &Value {
+    if matches!(
+        v.get("type").and_then(|t| t.as_str()),
+        Some("response.completed" | "response.incomplete")
+    ) && let Some(resp) = v.get("response")
+    {
+        resp
+    } else {
+        v
+    }
+}
+
 /// 非流成功旁路:Responses/Kimi replay 落账与 drift cache usage 观测(只读响应)。
 fn observe_non_stream_success(prepared: &PreparedMessageRequest, v: &Value) {
     match &prepared.replay {
+        ReplayScope::Responses {
+            cache,
+            key,
+            fingerprint,
+        } if v.get("type").and_then(|t| t.as_str()) == Some("response.completed") => {
+            cache.store_from_completed(key, v, fingerprint);
+        }
         ReplayScope::Responses {
             cache,
             key,
@@ -1512,15 +1593,18 @@ fn observe_non_stream_success(prepared: &PreparedMessageRequest, v: &Value) {
                     .and_then(|t| t.as_i64())
                     .unwrap_or(0),
             ),
-            Protocol::OpenAiResponses => (
-                v.pointer("/usage/input_tokens_details/cached_tokens")
-                    .and_then(|t| t.as_i64())
-                    .unwrap_or(0),
-                v.pointer("/usage/input_tokens_details/cache_write_tokens")
-                    .or_else(|| v.pointer("/usage/input_tokens_details/cache_creation_tokens"))
-                    .and_then(|t| t.as_i64())
-                    .unwrap_or(0),
-            ),
+            Protocol::OpenAiResponses => {
+                let r = responses_usage_root(v);
+                (
+                    r.pointer("/usage/input_tokens_details/cached_tokens")
+                        .and_then(|t| t.as_i64())
+                        .unwrap_or(0),
+                    r.pointer("/usage/input_tokens_details/cache_write_tokens")
+                        .or_else(|| r.pointer("/usage/input_tokens_details/cache_creation_tokens"))
+                        .and_then(|t| t.as_i64())
+                        .unwrap_or(0),
+                )
+            }
             _ => (0, 0),
         };
         if matches!(
@@ -1537,7 +1621,9 @@ fn record_non_stream_input_tokens(state: &AppState, prepared: &PreparedMessageRe
     if let Some(sid) = prepared.session_id.as_deref() {
         let input_tokens = match prepared.route.protocol {
             Protocol::OpenAiChat => v.pointer("/usage/prompt_tokens").and_then(|t| t.as_i64()),
-            Protocol::OpenAiResponses => v.pointer("/usage/input_tokens").and_then(|t| t.as_i64()),
+            Protocol::OpenAiResponses => responses_usage_root(v)
+                .pointer("/usage/input_tokens")
+                .and_then(|t| t.as_i64()),
             Protocol::Gemini => v
                 .pointer("/usageMetadata/promptTokenCount")
                 .and_then(|t| t.as_i64()),
@@ -1748,6 +1834,7 @@ mod tests {
             body_json,
             encoded_body: Bytes::new(),
             is_stream: false,
+            upstream_is_stream: false,
             upstream_base_urls: vec!["https://example.invalid".into()],
             active_base_url: None,
             upstream_key: "tok".into(),

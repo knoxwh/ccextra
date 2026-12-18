@@ -347,7 +347,7 @@ impl ResponsesRelay {
                             }
                         }
                         out.extend(self.append_function_call_queue());
-                        if self.function_call_queue.is_empty() {
+                        if !self.has_open_function_calls() {
                             out.extend(self.append_deferred_events());
                         }
                         out
@@ -618,7 +618,7 @@ impl ResponsesRelay {
                     call.done = true;
                 }
                 out.extend(self.append_function_call_queue());
-                if self.function_call_queue.is_empty() {
+                if !self.has_open_function_calls() {
                     out.extend(self.append_deferred_events());
                 }
                 out
@@ -672,10 +672,12 @@ impl ResponsesRelay {
         if self.text_open {
             return Vec::new();
         }
+        let mut out = self.ensure_started();
         self.text_index = self.next_block_index;
         self.next_block_index += 1;
         self.text_open = true;
-        vec![emit::content_block_start_text(self.text_index)]
+        out.push(emit::content_block_start_text(self.text_index));
+        out
     }
 
     pub(crate) fn stop_text(&mut self) -> Vec<Bytes> {
@@ -690,6 +692,13 @@ impl ResponsesRelay {
         self.has_text_output = true;
         vec![emit::content_block_delta_text(self.text_index, text)]
     }
+    /// 队列中是否仍有未关闭的函数调用(不能用 `function_call_queue.is_empty()`,
+    /// 因为已关闭项保留在队列中保持索引稳定;也不能仅看 `active_function_call.is_none()`,
+    /// 因为乱序无名项等待 `output_item.added` 时 `active_function_call` 也为 None)。
+    fn has_open_function_calls(&self) -> bool {
+        self.function_call_queue.iter().any(|c| !c.closed)
+    }
+
     /// 重放 defer 的事件(对齐 appendDeferredCodexStreamEvents)
     fn append_deferred_events(&mut self) -> Vec<Bytes> {
         if self.deferred_stream_events.is_empty() {
@@ -715,7 +724,7 @@ impl ResponsesRelay {
         out.extend(self.append_web_search_server_tool_use(root, item));
 
         if self.web_search_tool_result_ids.contains(&tool_use_id) {
-            return vec![];
+            return out;
         }
         let query = web_search_query(root, item);
         let result_content = web_search_result_content(root, item);
@@ -729,6 +738,7 @@ impl ResponsesRelay {
         } else {
             Value::Array(result_content)
         };
+        out.extend(self.ensure_started());
         out.push(emit::content_block_start_web_search_result(
             self.next_block_index,
             &tool_use_id,
@@ -743,40 +753,29 @@ impl ResponsesRelay {
         out
     }
 
-    /// server_tool_use 块(去重;query 走 input_json_delta)
+    /// server_tool_use 块(去重;query 走 input_json_delta;首发即关块,重复 id 不再追加 delta)
     fn append_web_search_server_tool_use(&mut self, root: &Value, item: &Value) -> Vec<Bytes> {
         let tool_use_id = self.web_search_tool_use_id(root, item);
-        if tool_use_id.is_empty() {
+        if tool_use_id.is_empty() || self.web_search_tool_use_ids.contains(&tool_use_id) {
             return Vec::new();
         }
         let query = web_search_query(root, item);
-        let already_started = self.web_search_tool_use_ids.contains(&tool_use_id);
-        if already_started && query.is_empty() {
-            return Vec::new();
-        }
-
-        let mut out = Vec::new();
-        if !already_started {
-            out.extend(self.stop_text());
-            out.extend(self.finalize_thinking());
-            out.push(emit::content_block_start_server_tool_use(
-                self.next_block_index,
-                &tool_use_id,
-                "web_search",
-            ));
-        }
+        let mut out = self.ensure_started();
+        out.extend(self.stop_text());
+        out.extend(self.finalize_thinking());
+        let block_index = self.next_block_index;
+        out.push(emit::content_block_start_server_tool_use(
+            block_index,
+            &tool_use_id,
+            "web_search",
+        ));
         if !query.is_empty() {
             let partial_json = serde_json::to_string(&json!({"query": query})).unwrap_or_default();
-            out.push(function_call_argument_delta(
-                &partial_json,
-                self.next_block_index,
-            ));
+            out.push(function_call_argument_delta(&partial_json, block_index));
         }
-        if !already_started {
-            out.push(content_block_stop(self.next_block_index));
-            self.web_search_tool_use_ids.insert(tool_use_id);
-            self.next_block_index += 1;
-        }
+        out.push(content_block_stop(block_index));
+        self.web_search_tool_use_ids.insert(tool_use_id);
+        self.next_block_index += 1;
         out
     }
 

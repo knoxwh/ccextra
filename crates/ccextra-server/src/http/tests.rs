@@ -2992,24 +2992,65 @@ async fn stream_header_wait_times_out_at_send_timeout() {
     );
 }
 
-#[tokio::test]
-async fn test_codex_provider_sends_account_id_header() {
-    let (server, captured) = spawn_captured_server(
-        "/responses",
-        StatusCode::OK,
+async fn spawn_captured_sse_server(
+    route: &str,
+    status: StatusCode,
+    sse_body: impl Into<bytes::Bytes>,
+) -> (
+    crate::test_support::TestServer,
+    crate::test_support::CapturedUpstream,
+) {
+    let captured = crate::test_support::CapturedUpstream::default();
+    let cap = captured.clone();
+    let sse_body = sse_body.into();
+    let router = axum::Router::new().route(
+        route,
+        axum::routing::post(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap, body: bytes::Bytes| {
+                let cap = cap.clone();
+                let sse_body = sse_body.clone();
+                async move {
+                    cap.record_uri(&uri);
+                    cap.record(headers, body);
+                    (
+                        status,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse_body,
+                    )
+                }
+            },
+        ),
+    );
+    (
+        crate::test_support::TestServer::spawn(router).await,
+        captured,
+    )
+}
+
+fn codex_sse_completed(id: &str, text: &str, input_tokens: u64) -> String {
+    format!(
+        "event: response.completed\ndata: {}\n\n",
         json!({
             "type": "response.completed",
             "response": {
-                "id": "resp_codex",
+                "id": id,
                 "model": "gpt-5.6-terra",
                 "output": [{
                     "type": "message",
-                    "content": [{"type": "output_text", "text": "ok"}]
+                    "content": [{"type": "output_text", "text": text}]
                 }],
-                "usage": {"input_tokens": 1, "output_tokens": 1}
+                "usage": {"input_tokens": input_tokens, "output_tokens": 1}
             }
         })
-        .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn test_codex_provider_sends_account_id_header() {
+    let (server, captured) = spawn_captured_sse_server(
+        "/responses",
+        StatusCode::OK,
+        codex_sse_completed("resp_codex", "ok", 1),
     )
     .await;
 
@@ -3074,6 +3115,10 @@ async fn test_codex_provider_sends_account_id_header() {
     let response = app.oneshot(request).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        captured.header("accept").as_deref(),
+        Some("text/event-stream")
+    );
     assert_eq!(
         captured.header("chatgpt-account-id").as_deref(),
         Some("acct-123")
@@ -3146,22 +3191,10 @@ async fn test_responses_payload_tier_is_serialized_before_input() {
 
 #[tokio::test]
 async fn test_codex_provider_compresses_request_body() {
-    let (server, captured) = spawn_captured_server(
+    let (server, captured) = spawn_captured_sse_server(
         "/responses",
         StatusCode::OK,
-        json!({
-            "type": "response.completed",
-            "response": {
-                "id": "resp_codex_zstd",
-                "model": "gpt-5.6-terra",
-                "output": [{
-                    "type": "message",
-                    "content": [{"type": "output_text", "text": "ok"}]
-                }],
-                "usage": {"input_tokens": 1, "output_tokens": 1}
-            }
-        })
-        .to_string(),
+        codex_sse_completed("resp_codex_zstd", "ok", 1),
     )
     .await;
 
@@ -3242,6 +3275,8 @@ async fn test_codex_provider_compresses_request_body() {
     let decompressed = zstd::stream::decode_all(&raw[..]).unwrap();
     let body: serde_json::Value = serde_json::from_slice(&decompressed).unwrap();
     assert_eq!(body["model"], "gpt-5.6-terra");
+    // Codex OAuth 非流入站强制出站 stream=true
+    assert_eq!(body["stream"], true);
     // GPT 上游首条消息转 developer 适配块;解压后结构完整即证明压缩无损
     assert_eq!(body["input"][0]["role"], "developer");
 }
@@ -3312,4 +3347,180 @@ models:
         captured.header("authorization").as_deref(),
         Some("Bearer sk-static")
     );
+}
+
+async fn setup_codex_oauth_state(upstream_url: String) -> (AppState, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let cred = crate::codex::CodexCredential {
+        r#type: "codex".to_string(),
+        id_token: String::new(),
+        access_token: "codex-access-token".to_string(),
+        refresh_token: "codex-refresh-token".to_string(),
+        account_id: "acct-123".to_string(),
+        last_refresh: String::new(),
+        email: "user@example.com".to_string(),
+        plan_type: "pro".to_string(),
+        expired: "2999-01-01T00:00:00Z".to_string(),
+        disabled: false,
+    };
+    let cred_path = crate::codex::store::save(dir.path(), &cred).unwrap();
+    let state = mock_state();
+    let mut metadata = std::collections::HashMap::new();
+    metadata.insert(
+        "credential_path".to_string(),
+        cred_path.to_string_lossy().to_string(),
+    );
+    metadata.insert("provider_type".to_string(), "codex".to_string());
+    let provider = ProviderConfig::new(
+        "codex-user".to_string(),
+        Protocol::OpenAiResponses,
+        vec![upstream_url],
+        "stale-key".to_string(),
+        Some("direct".to_string()),
+        false,
+        vec![ccextra_core::route::ModelConfig {
+            name: "gpt-5.6-terra".to_string(),
+            alias: "codex-test".to_string(),
+            max_input_tokens: None,
+            max_tokens: None,
+        }],
+    )
+    .with_metadata(metadata);
+    Arc::make_mut(&mut *state.config.write().await)
+        .providers
+        .push(provider);
+    (state, dir)
+}
+
+#[tokio::test]
+async fn test_codex_non_stream_aggregates_sse_and_updates_caches() {
+    let sig = "gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let sse = format!(
+        concat!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_agg\",\"model\":\"gpt-5.6-terra\"}}}}\n\n",
+            "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"reasoning\",\"encrypted_content\":\"{sig}\"}}}}\n\n",
+            "event: response.output_item.done\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{{\"type\":\"message\",\"content\":[{{\"type\":\"output_text\",\"text\":\"hello from sse\"}}]}}}}\n\n",
+            "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_agg\",\"model\":\"gpt-5.6-terra\",\"output\":[],\"usage\":{{\"input_tokens\":321,\"output_tokens\":9}}}}}}\n\n"
+        ),
+        sig = sig
+    );
+    let (server, captured) = spawn_captured_sse_server("/responses", StatusCode::OK, sse).await;
+    let (state, _dir) = setup_codex_oauth_state(server.url.clone()).await;
+
+    let req = Request::builder()
+        .uri("/v1/messages")
+        .method("POST")
+        .header("content-type", "application/json")
+        .header("x-claude-code-session-id", "sess-agg-1")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "model": "codex-test",
+                "max_tokens": 64,
+                "stream": false,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let resp = app(state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        captured.header("accept").as_deref(),
+        Some("text/event-stream")
+    );
+    let raw = captured.raw_body.lock().unwrap().clone().unwrap();
+    let outbound: serde_json::Value =
+        serde_json::from_slice(&zstd::stream::decode_all(&raw[..]).unwrap()).unwrap();
+    assert_eq!(outbound["stream"], true);
+
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(v["type"], "message");
+    assert_eq!(v["id"], "resp_agg");
+    assert_eq!(v["content"][0]["type"], "thinking");
+    assert_eq!(v["content"][0]["signature"], sig);
+    assert_eq!(v["content"][1]["type"], "text");
+    assert_eq!(v["content"][1]["text"], "hello from sse");
+    assert_eq!(v["usage"]["input_tokens"], 321);
+    assert_eq!(v["usage"]["output_tokens"], 9);
+
+    // last_input_tokens 与 replay_cache 均被写入
+    let cached_tokens = state.last_input_tokens.lock().unwrap().get("sess-agg-1");
+    assert_eq!(cached_tokens, Some(321));
+    let mut replay_probe = json!({"input": [{"type": "message", "role": "user", "content": "hi"}]});
+    assert!(
+        state
+            .replay_cache
+            .apply_to_body("gpt-5.6-terra:sess-agg-1", &mut replay_probe, false)
+    );
+}
+
+#[tokio::test]
+async fn test_codex_non_stream_sse_errors_and_truncated_eof_map_to_502() {
+    let cases = [
+        (
+            "response.failed",
+            "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"type\":\"server_error\",\"message\":\"upstream boom\"}}}\n\n",
+            "upstream boom",
+        ),
+        (
+            "stream error event",
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request\",\"code\":\"cyber_policy\",\"message\":\"policy blocked\"}}\n\n",
+            "policy blocked",
+        ),
+        (
+            "0-token empty incomplete",
+            "event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r_inc\",\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+            "incomplete empty response",
+        ),
+        (
+            "truncated EOF without terminal",
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r_eof\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+            "终态前中断",
+        ),
+    ];
+
+    for (name, sse, expected_substr) in cases {
+        let (server, _captured) =
+            spawn_captured_sse_server("/responses", StatusCode::OK, sse).await;
+        let (state, _dir) = setup_codex_oauth_state(server.url.clone()).await;
+        let req = Request::builder()
+            .uri("/v1/messages")
+            .method("POST")
+            .header("content-type", "application/json")
+            .header("x-claude-code-session-id", "sess-err")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "model": "codex-test",
+                    "max_tokens": 64,
+                    "stream": false,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "case={name} 应返回 502"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["type"], "error", "case={name} body={v}");
+        let msg = v["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(expected_substr),
+            "case={name} expected {expected_substr:?} in {msg:?}"
+        );
+        assert_eq!(
+            state.last_input_tokens.lock().unwrap().get("sess-err"),
+            None,
+            "case={name} 错误路径不得污染会话缓存"
+        );
+    }
 }

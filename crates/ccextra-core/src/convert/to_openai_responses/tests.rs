@@ -2896,3 +2896,70 @@ fn test_tool_addition_schema_normalized() {
     assert!(mode.get("anyOf").is_none());
     assert_eq!(mode["enum"].as_array().unwrap().len(), 8);
 }
+
+#[test]
+fn test_responses_excludes_non_web_search_anthropic_server_tools() {
+    let mut body = json!({
+        "model": "test",
+        "tools": [
+            {"type": "web_search_20250305", "name": "web_search"},
+            {"type": "web_search_20260999", "name": "web_search_vnext"},
+            {"type": "code_execution_20250522", "name": "code_execution"},
+            {"type": "web_fetch_20260318", "name": "web_fetch"},
+            {"type": "advisor_20260301", "name": "advisor"},
+            {"type": "tool_search_tool_regex_20251119", "name": "tool_search_regex"},
+            {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_bm25"},
+            {"name": "Read", "input_schema": {"type": "object", "properties": {}}}
+        ],
+        "tool_choice": {"type": "tool", "name": "code_execution"},
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": [{
+                "type": "tool_addition",
+                "tool": {
+                    "type": "tool_definition",
+                    "definition": {"type": "web_fetch_20250910", "name": "web_fetch_added"}
+                }
+            }]}
+        ]
+    });
+    let reverse = convert_to_openai_responses(&mut body, "gpt-5.5").unwrap();
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 3, "只应保留两个 web_search 与 Read: {tools:?}");
+    assert_eq!(tools[0]["type"], "web_search");
+    assert_eq!(tools[1]["type"], "web_search");
+    assert_eq!(tools[2]["type"], "function");
+    assert_eq!(tools[2]["name"], "Read");
+    // 指向已过滤服务端工具的 tool_choice 降级为 auto
+    assert_eq!(body["tool_choice"], "auto");
+    assert!(
+        !reverse
+            .values()
+            .any(|v| v == "code_execution" || v == "web_fetch")
+    );
+    assert!(additional_tools_items(&body).is_empty());
+    // include 仍包含 web_search_call.action.sources
+    let include = body["include"].as_array().unwrap();
+    assert!(
+        include
+            .iter()
+            .any(|v| v == "web_search_call.action.sources")
+    );
+}
+
+#[test]
+fn test_responses_all_server_tools_filtered_strips_tool_controls() {
+    let mut body = json!({
+        "model": "test",
+        "tools": [
+            {"type": "code_execution_20260521", "name": "code_execution"},
+            {"type": "web_fetch_20260209", "name": "web_fetch"}
+        ],
+        "tool_choice": {"type": "any"},
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    convert_to_openai_responses(&mut body, "gpt-5.5").unwrap();
+    assert!(body.get("tools").is_none());
+    assert!(body.get("tool_choice").is_none());
+    assert!(body.get("parallel_tool_calls").is_none());
+}

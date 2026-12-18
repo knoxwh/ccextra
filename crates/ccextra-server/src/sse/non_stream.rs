@@ -7,12 +7,18 @@
 //
 // claude 直通协议上游返回的已是 Anthropic 形状,不经过本模块。
 
+use bytes::Bytes;
+use futures::Stream;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
 use super::chat::map_finish_reason;
+use super::parser::{SseEvent, SseParser};
+use super::replay_cache::ResponsesTerminalAccumulator;
+use super::responses::compensations::{is_meaningful_output_delta, stream_error_value};
 use super::responses::{
-    codex_stop_reason, map_stop_reason, sanitize_tool_id, stop_sequence, web_search_result_content,
+    codex_stop_reason, is_terminal_empty_incomplete, map_stop_reason, sanitize_tool_id,
+    stop_sequence, web_search_result_content,
 };
 use ccextra_core::convert::{
     CODEX_COMMENTARY_SIGNATURE_MARKER, fix_json_quotes, is_valid_gpt_reasoning_signature,
@@ -284,6 +290,133 @@ fn terminal_doom_loop_error(response: &Value) -> Option<Value> {
         tracing::warn!(trigger = raw, "doom loop 非置信信号(非流),warn-only");
     }
     None
+}
+
+/// 非流入口聚合上游 Responses SSE 的结果(Codex OAuth 强制 stream=true 场景)。
+#[derive(Debug)]
+pub(crate) enum CollectedResponsesSse {
+    /// 已拿到补齐 output 后的 response.completed / response.incomplete 事件 JSON
+    Terminal(Value),
+    /// 流内 error / response.failed / 0-token 空 incomplete(直接映射 502,不落账)
+    Error(Value),
+}
+
+/// 非流聚合 Responses SSE 的传输/中断错误。
+#[derive(Debug)]
+pub(crate) enum SseCollectError {
+    Idle(&'static str),
+    Transport(std::io::Error),
+    IncompleteEof,
+}
+
+/// 消费上游 Responses SSE 流直到终态或错误事件(对齐 CPA codex_executor_execute 非流聚合)。
+/// 收到 response.completed / response.incomplete / error / response.failed 后立即返回,
+/// 不空等上游 EOF;EOF 前未见终态返回 `IncompleteEof`。
+pub(crate) async fn collect_responses_sse_terminal<S>(
+    stream: S,
+) -> Result<CollectedResponsesSse, SseCollectError>
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    let mut stream = Box::pin(stream);
+    let mut parser = SseParser::new();
+    let mut acc = ResponsesTerminalAccumulator::default();
+    let mut saw_output_delta = false;
+    let mut output_items_seen = 0usize;
+
+    loop {
+        let chunk = match super::next_upstream_chunk(&mut stream).await {
+            Ok(Some(Ok(c))) => c,
+            Ok(Some(Err(e))) => return Err(SseCollectError::Transport(e)),
+            Ok(None) => break,
+            Err(msg) => return Err(SseCollectError::Idle(msg)),
+        };
+        for ev in parser.push(&chunk) {
+            if let Some(done) = process_non_stream_sse_event(
+                &mut acc,
+                &mut saw_output_delta,
+                &mut output_items_seen,
+                &ev,
+            ) {
+                return Ok(done);
+            }
+        }
+    }
+    for ev in parser.finish() {
+        if let Some(done) = process_non_stream_sse_event(
+            &mut acc,
+            &mut saw_output_delta,
+            &mut output_items_seen,
+            &ev,
+        ) {
+            return Ok(done);
+        }
+    }
+    Err(SseCollectError::IncompleteEof)
+}
+
+fn process_non_stream_sse_event(
+    acc: &mut ResponsesTerminalAccumulator,
+    saw_output_delta: &mut bool,
+    output_items_seen: &mut usize,
+    ev: &SseEvent,
+) -> Option<CollectedResponsesSse> {
+    let mut root: Value = serde_json::from_str(&ev.data).ok()?;
+    let event_type = match root.get("type").and_then(|v| v.as_str()) {
+        Some(ty) => ty.to_string(),
+        None => {
+            let ty = ev.event.as_deref().unwrap_or("").to_string();
+            if !ty.is_empty()
+                && let Some(obj) = root.as_object_mut()
+            {
+                obj.insert("type".to_string(), Value::String(ty.clone()));
+            }
+            ty
+        }
+    };
+    if is_meaningful_output_delta(&root, &event_type) {
+        *saw_output_delta = true;
+    }
+    match event_type.as_str() {
+        "error" => Some(CollectedResponsesSse::Error(stream_error_value(&root))),
+        "response.failed" => {
+            let mut failed_root = root.clone();
+            if failed_root.get("error").is_none()
+                && let Some(err) = failed_root.pointer("/response/error")
+            {
+                failed_root["error"] = err.clone();
+            }
+            Some(CollectedResponsesSse::Error(stream_error_value(
+                &failed_root,
+            )))
+        }
+        "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+            acc.collect_reasoning_delta(&root);
+            None
+        }
+        "response.output_item.done" => {
+            if acc.collect_output_item_done(&root) {
+                *output_items_seen += 1;
+            }
+            None
+        }
+        "response.completed" | "response.incomplete" => {
+            if is_terminal_empty_incomplete(&root, *saw_output_delta, *output_items_seen) {
+                tracing::warn!("responses 非流聚合收到 0 token 空 incomplete,返回错误触发 CC 重试");
+                return Some(CollectedResponsesSse::Error(json!({
+                    "type": "error",
+                    "error": {
+                        "type": "api_error",
+                        "message": "upstream terminated with incomplete empty response (0 tokens)"
+                    }
+                })));
+            }
+            Some(CollectedResponsesSse::Terminal(
+                acc.patch_terminal_output(root),
+            ))
+        }
+        _ => None,
+    }
 }
 
 /// OpenAI chat 非流式 body → Anthropic messages body
@@ -1266,5 +1399,44 @@ mod tests {
         assert_eq!(blocks3[0]["thinking"], "a b");
         assert_eq!(blocks3[1]["type"], "text");
         assert_eq!(blocks3[1]["text"], "Hi");
+    }
+
+    #[test]
+    fn responses_non_stream_web_search_reads_action_sources_and_open_page() {
+        let body = json!({
+            "id": "resp_ws",
+            "object": "response",
+            "model": "gpt-5",
+            "output": [
+                {
+                    "type": "web_search_call",
+                    "id": "ws_1",
+                    "action": {
+                        "type": "search",
+                        "query": "rust",
+                        "sources": [{"url": "https://www.rust-lang.org"}]
+                    }
+                },
+                {
+                    "type": "web_search_call",
+                    "id": "ws_2",
+                    "action": {
+                        "type": "open_page",
+                        "url": "https://doc.rust-lang.org/std/"
+                    }
+                }
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let out = responses_to_anthropic(&body, None).unwrap();
+        let content = out["content"].as_array().unwrap();
+        assert_eq!(content.len(), 4, "out={out}");
+        assert_eq!(content[1]["type"], "web_search_tool_result");
+        assert_eq!(content[1]["content"][0]["url"], "https://www.rust-lang.org");
+        assert_eq!(content[3]["type"], "web_search_tool_result");
+        assert_eq!(
+            content[3]["content"][0]["url"],
+            "https://doc.rust-lang.org/std/"
+        );
     }
 }

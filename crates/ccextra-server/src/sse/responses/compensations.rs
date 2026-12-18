@@ -1,6 +1,6 @@
 use crate::sse::emit;
 use bytes::Bytes;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// 工具参数 delta 非空才算产出;custom_tool_call_input 不计入
 pub(crate) fn is_meaningful_output_delta(root: &Value, event_type: &str) -> bool {
@@ -79,8 +79,8 @@ pub fn is_terminal_empty_incomplete(
     tokens.as_i64() == Some(0) && tokens == &serde_json::Value::from(0)
 }
 
-/// 流内 error 事件 → anthropic error(对齐 codexStreamErrorToClaudeError)
-pub(crate) fn stream_error_frame(root: &Value) -> Bytes {
+/// 流内 error / response.failed 事件 → (err_type, message)(对齐 codexStreamErrorToClaudeError)
+pub(crate) fn stream_error_parts(root: &Value) -> (String, String) {
     let error = root.get("error");
     let mut err_type = error
         .and_then(|e| e.get("type"))
@@ -128,6 +128,24 @@ pub(crate) fn stream_error_frame(root: &Value) -> Bytes {
     if code == "cyber_policy" || err_type == "invalid_request" {
         err_type = "invalid_request_error".to_string();
     }
+    (err_type, message)
+}
+
+/// 流内 error 事件 → Anthropic error JSON(非流聚合 SSE 遇 error/response.failed 复用)
+pub(crate) fn stream_error_value(root: &Value) -> Value {
+    let (err_type, message) = stream_error_parts(root);
+    json!({
+        "type": "error",
+        "error": {
+            "type": err_type,
+            "message": message
+        }
+    })
+}
+
+/// 流内 error 事件 → anthropic error(对齐 codexStreamErrorToClaudeError)
+pub(crate) fn stream_error_frame(root: &Value) -> Bytes {
+    let (err_type, message) = stream_error_parts(root);
     emit::error_event_typed(&err_type, &message)
 }
 

@@ -16,14 +16,11 @@ use std::time::Duration;
 use super::parser::SseParser;
 use super::ttl_lru::TtlLru;
 
-/// 每流一个的 SSE 提取器:累积解析本流 chunk,收集 output_item.done,
-/// 命中 response.completed 补空 output 后写入缓存(对齐 CPA 流式路径的
-/// 局部收集 + xaiPatchCompletedOutput,流结束随闭包释放)。
-pub struct StreamReplayExtractor {
-    cache: ReplayCache,
-    session_key: String,
-    request_fingerprint: String,
-    parser: SseParser,
+/// Responses SSE 流内增量累积器:收集 output_item.done 与 reasoning delta,
+/// 在 response.completed / response.incomplete 缺失 output 或 reasoning 摘要时补齐。
+/// StreamReplayExtractor 与非流式 Codex SSE 聚合共用。
+#[derive(Default)]
+pub(crate) struct ResponsesTerminalAccumulator {
     /// 带 output_index 的 done 项(对齐 outputItemsByIndex)
     items_by_index: HashMap<i64, Value>,
     /// 无 output_index 的 done 项(对齐 outputItemsFallback)
@@ -33,82 +30,27 @@ pub struct StreamReplayExtractor {
     reasoning_acc: String,
 }
 
-impl StreamReplayExtractor {
-    pub fn new(cache: ReplayCache, session_key: String, request_fingerprint: String) -> Self {
-        Self {
-            cache,
-            session_key,
-            request_fingerprint,
-            parser: SseParser::new(),
-            items_by_index: HashMap::new(),
-            items_fallback: Vec::new(),
-            reasoning_acc: String::new(),
-        }
-    }
-
-    /// 喂入上游 chunk,收集 output_item.done + reasoning_text.delta,
-    /// 遇 completed 补空 output 后缓存(对齐 grok-build stream/responses.rs
-    /// reasoning_acc 累积 + 结束时 inject_streaming_reasoning_fallback)
-    pub fn push(&mut self, bytes: &[u8]) {
-        for event in self.parser.push(bytes) {
-            let value: Value = match serde_json::from_str(&event.data) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let event_type = event
-                .event
-                .as_deref()
-                .or_else(|| value.get("type").and_then(|v| v.as_str()));
-            match event_type {
-                // 上游真实事件名带 response. 前缀(见 sse/responses/state_machine.rs 的
-                // event_type 判别,data.type 同为全名)
-                Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
-                    self.collect_reasoning_delta(&value);
-                }
-                Some("response.output_item.done") => {
-                    self.collect_output_item_done(&value);
-                }
-                Some("response.completed") => {
-                    let patched = self.patch_completed_output(value);
-                    self.cache.store_from_completed(
-                        &self.session_key,
-                        &patched,
-                        &self.request_fingerprint,
-                    );
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// 收集 reasoning_text.delta(对齐 grok-build reasoning_acc.push_str,
-    /// 官方不分 output_index 单一累积)
-    fn collect_reasoning_delta(&mut self, event_data: &Value) {
+impl ResponsesTerminalAccumulator {
+    pub(crate) fn collect_reasoning_delta(&mut self, event_data: &Value) {
         let Some(delta) = event_data.get("delta").and_then(|v| v.as_str()) else {
             return;
         };
         self.reasoning_acc.push_str(delta);
     }
 
-    /// 收集 output_item.done 的 item 字段(对齐 xaiCollectOutputItemDone,
-    /// 原样存 item,不做 per-item 兜底——reasoning 缺失文本统一由
-    /// completed 时的 merge_streamed_reasoning_summaries 处理,对齐
-    /// grok-build 只在最终 response 上 inject_streaming_reasoning_fallback)
-    fn collect_output_item_done(&mut self, event_data: &Value) {
+    pub(crate) fn collect_output_item_done(&mut self, event_data: &Value) -> bool {
         let Some(item) = event_data.get("item").cloned() else {
-            return;
+            return false;
         };
         if let Some(idx) = event_data.get("output_index").and_then(|v| v.as_i64()) {
             self.items_by_index.insert(idx, item);
         } else {
             self.items_fallback.push(item);
         }
+        true
     }
 
-    /// completed 若无 output,用收集的 items 补上(对齐 xaiPatchCompletedOutput);
-    /// 之后统一注入流式 reasoning 兜底(对齐 grok-build 流式路径在最终
-    /// response 上调用 inject_streaming_reasoning_fallback)
-    fn patch_completed_output(&self, mut completed: Value) -> Value {
+    pub(crate) fn patch_terminal_output(&self, mut completed: Value) -> Value {
         let has_output = completed
             .pointer("/response/output")
             .and_then(|v| v.as_array())
@@ -133,12 +75,6 @@ impl StreamReplayExtractor {
         completed
     }
 
-    /// 流式 reasoning 兜底注入(对齐 grok-build
-    /// conversation.rs inject_streaming_reasoning_fallback):
-    /// - 无累积文本 → 不动
-    /// - output 任一 reasoning 已带 summary 文本 → 不动
-    /// - 有 reasoning 无文本 → 把累积文本 push 进第一个的 summary(不覆盖)
-    /// - 无 reasoning → 在尾 assistant 前插入合成 reasoning 项
     fn merge_streamed_reasoning_summaries(&self, completed: &mut Value) {
         if self.reasoning_acc.is_empty() {
             return;
@@ -179,9 +115,6 @@ impl StreamReplayExtractor {
             }
             return;
         }
-        // 无 reasoning:在尾 assistant 组首项前插入合成项(对齐官方
-        // rposition(Assistant);转入 output 形状,assistant 组由 message/
-        // function_call 折叠而成,首项即组起点)
         let pos = output
             .iter()
             .position(|i| {
@@ -197,6 +130,64 @@ impl StreamReplayExtractor {
                 {"type": "summary_text", "text": self.reasoning_acc}
             ]}),
         );
+    }
+}
+
+/// 每流一个的 SSE 提取器:累积解析本流 chunk,收集 output_item.done,
+/// 命中 response.completed 补空 output 后写入缓存(对齐 CPA 流式路径的
+/// 局部收集 + xaiPatchCompletedOutput,流结束随闭包释放)。
+pub struct StreamReplayExtractor {
+    cache: ReplayCache,
+    session_key: String,
+    request_fingerprint: String,
+    parser: SseParser,
+    acc: ResponsesTerminalAccumulator,
+}
+
+impl StreamReplayExtractor {
+    pub fn new(cache: ReplayCache, session_key: String, request_fingerprint: String) -> Self {
+        Self {
+            cache,
+            session_key,
+            request_fingerprint,
+            parser: SseParser::new(),
+            acc: ResponsesTerminalAccumulator::default(),
+        }
+    }
+
+    /// 喂入上游 chunk,收集 output_item.done + reasoning_text.delta,
+    /// 遇 completed 补空 output 后缓存(对齐 grok-build stream/responses.rs
+    /// reasoning_acc 累积 + 结束时 inject_streaming_reasoning_fallback)
+    pub fn push(&mut self, bytes: &[u8]) {
+        for event in self.parser.push(bytes) {
+            let value: Value = match serde_json::from_str(&event.data) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let event_type = event
+                .event
+                .as_deref()
+                .or_else(|| value.get("type").and_then(|v| v.as_str()));
+            match event_type {
+                // 上游真实事件名带 response. 前缀(见 sse/responses/state_machine.rs 的
+                // event_type 判别,data.type 同为全名)
+                Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+                    self.acc.collect_reasoning_delta(&value);
+                }
+                Some("response.output_item.done") => {
+                    self.acc.collect_output_item_done(&value);
+                }
+                Some("response.completed") => {
+                    let patched = self.acc.patch_terminal_output(value);
+                    self.cache.store_from_completed(
+                        &self.session_key,
+                        &patched,
+                        &self.request_fingerprint,
+                    );
+                }
+                _ => {}
+            }
+        }
     }
 }
 

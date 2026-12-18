@@ -12,10 +12,12 @@ impl ResponsesRelay {
         if self.thinking_open {
             return Vec::new();
         }
+        let mut out = self.ensure_started();
         self.thinking_index = self.next_block_index;
         self.next_block_index += 1;
         self.thinking_open = true;
-        vec![emit::content_block_start_thinking(self.thinking_index)]
+        out.push(emit::content_block_start_thinking(self.thinking_index));
+        out
     }
 
     pub(crate) fn thinking_delta(&self, text: &str) -> Vec<Bytes> {
@@ -113,11 +115,13 @@ impl ResponsesRelay {
         if self.thinking_open {
             return Vec::new();
         }
+        let mut out = self.ensure_started();
         self.thinking_index = self.next_block_index;
         self.next_block_index += 1;
         self.thinking_open = true;
-        vec![emit::content_block_start_redacted_thinking(
+        out.push(emit::content_block_start_redacted_thinking(
             self.thinking_index,
-        )]
+        ));
+        out
     }
 }
