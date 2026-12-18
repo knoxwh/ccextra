@@ -49,6 +49,53 @@ const SUMMARY_PART_SEPARATOR: &str = "\n\n";
 /// 该前缀对任何提供商都不是合法签名，外部上游会丢弃而非回放无效值。
 const CLAUDE_RESPONSES_REDACTED_THINKING_PREFIX: &str = "claude-redacted-thinking:";
 
+/// Responses SSE 流内旁路观察者集合:与状态机共享单次 SSE 分帧与单次 JSON 解析,
+/// 避免在流外部套多层 `SseParser` / `serde_json::from_str`。
+#[derive(Default)]
+pub(crate) struct ResponsesStreamObservers {
+    token_scope: Option<crate::http::session_tokens::TokenCacheScope>,
+    drift_usage_scope: Option<crate::http::session_tokens::DriftUsageScope>,
+    replay: Option<crate::sse::replay_cache::ResponsesReplayObserver>,
+    drift_done: bool,
+}
+
+impl ResponsesStreamObservers {
+    pub(crate) fn new(
+        token_scope: Option<crate::http::session_tokens::TokenCacheScope>,
+        drift_usage_scope: Option<crate::http::session_tokens::DriftUsageScope>,
+        replay: Option<crate::sse::replay_cache::ResponsesReplayObserver>,
+    ) -> Self {
+        Self {
+            token_scope,
+            drift_usage_scope,
+            replay,
+            drift_done: false,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, event_name: Option<&str>, root: &serde_json::Value) {
+        if let Some(scope) = self.token_scope.as_ref() {
+            crate::http::session_tokens::record_responses_input_tokens(scope, root);
+        }
+        if !self.drift_done
+            && let Some((drift, parent)) = self.drift_usage_scope.as_ref()
+            && let Some((cache_read, cache_creation)) =
+                crate::http::session_tokens::extract_responses_cache_usage(root)
+        {
+            ccextra_core::cache_stabilization::observe_cache_usage(
+                drift,
+                parent,
+                cache_read,
+                cache_creation,
+            );
+            self.drift_done = true;
+        }
+        if let Some(replay) = self.replay.as_mut() {
+            replay.observe(event_name, root);
+        }
+    }
+}
+
 /// OpenAI responses → Anthropic SSE 状态机(realtime)
 ///
 /// `inbound_model`: 客户端请求的 model 别名(如 gpt-6.1-sol),预填 message_start;
@@ -58,6 +105,26 @@ pub fn relay_responses_to_anthropic<S>(
     estimated_input_tokens: Option<usize>,
     tool_names: Option<Arc<HashMap<String, String>>>,
     inbound_model: Option<&str>,
+) -> SseStreamPin
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    relay_responses_to_anthropic_with_observers(
+        stream,
+        estimated_input_tokens,
+        tool_names,
+        inbound_model,
+        ResponsesStreamObservers::default(),
+    )
+}
+
+/// OpenAI responses → Anthropic SSE 状态机(单次 SSE + 单次 JSON 解析,同时驱动旁路观察者)。
+pub(crate) fn relay_responses_to_anthropic_with_observers<S>(
+    stream: S,
+    estimated_input_tokens: Option<usize>,
+    tool_names: Option<Arc<HashMap<String, String>>>,
+    inbound_model: Option<&str>,
+    mut observers: ResponsesStreamObservers,
 ) -> SseStreamPin
 where
     S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
@@ -86,8 +153,21 @@ where
                 }
             };
             for ev in parser.push(&chunk) {
-                for out in relay.process(&ev) {
+                if relay.finished {
+                    break;
+                }
+                let Ok(root) = serde_json::from_str::<serde_json::Value>(&ev.data) else {
+                    continue;
+                };
+                let outs = relay.process_parsed(&ev, &root);
+                if !outs.iter().any(|f| f.starts_with(b"event: error\n")) {
+                    observers.observe(ev.event.as_deref(), &root);
+                }
+                for out in outs {
                     yield Ok(out);
+                }
+                if relay.finished {
+                    break;
                 }
             }
             // 终态事件已完整下发后不再等上游 EOF(对齐 sub2api 277aa1411:
@@ -98,8 +178,21 @@ where
             }
         }
         for ev in parser.finish() {
-            for out in relay.process(&ev) {
+            if relay.finished {
+                break;
+            }
+            let Ok(root) = serde_json::from_str::<serde_json::Value>(&ev.data) else {
+                continue;
+            };
+            let outs = relay.process_parsed(&ev, &root);
+            if !outs.iter().any(|f| f.starts_with(b"event: error\n")) {
+                observers.observe(ev.event.as_deref(), &root);
+            }
+            for out in outs {
                 yield Ok(out);
+            }
+            if relay.finished {
+                break;
             }
         }
         // EOF 兜底:未见 Responses 终态的残缺流由状态机转 error。

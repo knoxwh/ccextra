@@ -53,14 +53,20 @@ where
                             continue;
                         };
                         let tokens = match protocol {
-                            Protocol::OpenAiChat => value.pointer("/usage/prompt_tokens")
-                                .or_else(|| value.pointer("/choices/0/usage/prompt_tokens")),
-                            Protocol::OpenAiResponses => value.pointer("/response/usage/input_tokens"),
-                            Protocol::Gemini => value.pointer("/usageMetadata/promptTokenCount"),
+                            Protocol::OpenAiChat => value
+                                .pointer("/usage/prompt_tokens")
+                                .or_else(|| value.pointer("/choices/0/usage/prompt_tokens"))
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|tokens| usize::try_from(tokens).ok())
+                                .filter(|tokens| *tokens > 0),
+                            Protocol::OpenAiResponses => extract_responses_input_tokens(&value),
+                            Protocol::Gemini => value
+                                .pointer("/usageMetadata/promptTokenCount")
+                                .and_then(serde_json::Value::as_u64)
+                                .and_then(|tokens| usize::try_from(tokens).ok())
+                                .filter(|tokens| *tokens > 0),
                             Protocol::Claude | Protocol::AnthropicOfficial => None,
-                        }.and_then(serde_json::Value::as_u64)
-                            .and_then(|tokens| usize::try_from(tokens).ok())
-                            .filter(|tokens| *tokens > 0);
+                        };
                         if let Some(tokens) = tokens
                             && let Ok(mut cache) = cache.lock() {
                                 cache.insert(session.clone(), tokens);
@@ -172,27 +178,47 @@ fn extract_cache_usage_tokens(
             // Chat 流尾才有 usage；有 usage 对象即关联
             Some((cache_read, cache_creation))
         }
-        Protocol::OpenAiResponses => {
-            let usage = value
-                .pointer("/response/usage")
-                .or_else(|| value.get("usage"))?;
-            let cache_read = usage
-                .pointer("/input_tokens_details/cached_tokens")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let cache_creation = usage
-                .pointer("/input_tokens_details/cache_write_tokens")
-                .or_else(|| usage.pointer("/input_tokens_details/cache_creation_tokens"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            Some((cache_read, cache_creation))
-        }
+        Protocol::OpenAiResponses => extract_responses_cache_usage(value),
         Protocol::Gemini => None,
         Protocol::AnthropicOfficial => {
             tracing::error!("AnthropicOfficial 不应进入 extract_cache_usage_tokens");
             None
         }
     }
+}
+
+pub(crate) fn extract_responses_input_tokens(value: &serde_json::Value) -> Option<usize> {
+    value
+        .pointer("/response/usage/input_tokens")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|tokens| usize::try_from(tokens).ok())
+        .filter(|tokens| *tokens > 0)
+}
+
+/// 从已解析的 Responses SSE 事件 JSON 记录真实 input tokens(供单次解析 SSE 路径复用)。
+pub(crate) fn record_responses_input_tokens(scope: &TokenCacheScope, value: &serde_json::Value) {
+    if let Some(tokens) = extract_responses_input_tokens(value)
+        && let Ok(mut cache) = scope.0.lock()
+    {
+        cache.insert(scope.1.clone(), tokens);
+    }
+}
+
+/// 从已解析的 Responses SSE 事件 JSON 提取 cache usage(供单次解析 SSE 路径复用)。
+pub(crate) fn extract_responses_cache_usage(value: &serde_json::Value) -> Option<(i64, i64)> {
+    let usage = value
+        .pointer("/response/usage")
+        .or_else(|| value.get("usage"))?;
+    let cache_read = usage
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let cache_creation = usage
+        .pointer("/input_tokens_details/cache_write_tokens")
+        .or_else(|| usage.pointer("/input_tokens_details/cache_creation_tokens"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    Some((cache_read, cache_creation))
 }
 
 pub struct SessionTokenCache {

@@ -138,17 +138,25 @@ impl ResponsesRelay {
             Ok(v) => v,
             Err(_) => return Vec::new(),
         };
+        self.process_parsed(ev, &root)
+    }
+
+    /// 处理已解析 JSON 的 SSE 事件(供流式转发层与旁路观察者复用单次 JSON 解析)。
+    pub(crate) fn process_parsed(&mut self, ev: &SseEvent, root: &Value) -> Vec<Bytes> {
+        if self.finished {
+            return Vec::new();
+        }
         let event_type = root.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
         // 有效输出 delta 记账(对齐 CPA HasMeaningfulCodexOutputDelta:非空
         // 文本/推理/工具参数 delta 均算产出;在 defer 之前,计账不受影响)
-        if is_meaningful_output_delta(&root, event_type) {
+        if is_meaningful_output_delta(root, event_type) {
             self.saw_output_delta = true;
         }
 
         // 函数调用进行中,非关键事件 defer(对齐 shouldDeferCodexStreamEvent):
         // 避免流式 function_call 的 start/delta 与文本/思考块交错
-        if self.active_function_call.is_some() && should_defer_stream_event(&root, event_type) {
+        if self.active_function_call.is_some() && should_defer_stream_event(root, event_type) {
             self.deferred_stream_events.push(ev.clone());
             return Vec::new();
         }
@@ -156,11 +164,11 @@ impl ResponsesRelay {
         match event_type {
             "error" => {
                 self.finished = true;
-                vec![stream_error_frame(&root)]
+                vec![stream_error_frame(root)]
             }
             // Grok doom loop 检测事件(对齐 grok-build DoomLoopSignalCollector):
             // 吞掉不转发(非标准事件),置信信号立即中断流,CC 自动重试即重采样
-            "response.doom_loop_check" => self.process_doom_loop_check(&root),
+            "response.doom_loop_check" => self.process_doom_loop_check(root),
             // OpenAI Responses 终态错误事件:error 嵌在 response.error,提升为顶层复用映射
             "response.failed" => {
                 self.finished = true;
@@ -195,7 +203,7 @@ impl ResponsesRelay {
                 self.thinking_summary_seen = true;
                 out
             }
-            "response.reasoning_summary_text.delta" => self.plaintext_reasoning_delta(&root),
+            "response.reasoning_summary_text.delta" => self.plaintext_reasoning_delta(root),
             "response.reasoning_summary_text.done" => {
                 // 对齐 CPA codex_openai_response.go:
                 // reasoning_summary_text.done 发 "\n\n" 分隔 summary 与后续内容
@@ -214,7 +222,7 @@ impl ResponsesRelay {
             // 明文 reasoning 事件兜底(对齐 CPA xaiNormalizeReasoningSummaryData:
             // reasoning_text.delta 归一到 summary 语义,不得静默丢弃)。xAI/OpenAI
             // 明文推理流都可走这里,完整推理内容同 summary 进 thinking 块。
-            "response.reasoning_text.delta" => self.plaintext_reasoning_delta(&root),
+            "response.reasoning_text.delta" => self.plaintext_reasoning_delta(root),
             "response.reasoning_text.done" => {
                 // 对齐 CPA:reasoning_text.done 同样发 "\n\n" 分隔
                 self.thinking_summary_seen = true;
@@ -329,9 +337,9 @@ impl ResponsesRelay {
                         let mut out = self.finalize_thinking();
                         out.extend(self.stop_text());
                         self.commentary_message_open = false;
-                        let idx = self.record_function_call(item, Some(&root));
+                        let idx = self.record_function_call(item, Some(root));
                         if let Some(i) = idx {
-                            self.update_function_call_identity(i, item, Some(&root));
+                            self.update_function_call_identity(i, item, Some(root));
                             self.function_call_queue[i].is_custom = is_custom;
                             // custom 工具 input 可能是字符串,包成 {"input": str} 回放
                             if is_custom
@@ -356,9 +364,9 @@ impl ResponsesRelay {
                     _ => Vec::new(),
                 }
             }
-            "response.output_item.done" => self.output_item_done(&root),
+            "response.output_item.done" => self.output_item_done(root),
             "response.function_call_arguments.delta" => {
-                let idx = self.record_function_call(None, Some(&root));
+                let idx = self.record_function_call(None, Some(root));
                 if let Some(i) = idx {
                     let delta = root.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                     self.function_call_queue[i].arguments.push_str(delta);
@@ -367,7 +375,7 @@ impl ResponsesRelay {
                 self.append_buffered_arguments()
             }
             "response.function_call_arguments.done" => {
-                let idx = self.record_function_call(None, Some(&root));
+                let idx = self.record_function_call(None, Some(root));
                 if let Some(i) = idx {
                     let args = root.get("arguments").and_then(|v| v.as_str()).unwrap_or("");
                     let call = &mut self.function_call_queue[i];
@@ -379,7 +387,7 @@ impl ResponsesRelay {
             }
             // custom 工具 input 流(custom_tool_call_input delta/done)
             "response.custom_tool_call_input.delta" => {
-                let idx = self.record_function_call(None, Some(&root));
+                let idx = self.record_function_call(None, Some(root));
                 if let Some(i) = idx {
                     let delta = root.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                     let call = &mut self.function_call_queue[i];
@@ -390,7 +398,7 @@ impl ResponsesRelay {
                 self.append_buffered_arguments()
             }
             "response.custom_tool_call_input.done" => {
-                let idx = self.record_function_call(None, Some(&root));
+                let idx = self.record_function_call(None, Some(root));
                 if let Some(i) = idx {
                     let input = root.get("input").and_then(|v| v.as_str()).unwrap_or("");
                     let call = &mut self.function_call_queue[i];
@@ -404,11 +412,8 @@ impl ResponsesRelay {
             "response.completed" | "response.incomplete" => {
                 // 上游静默中止(0 token 空 incomplete):报错触发 CC 自动重试,
                 // 而非伪造成功空消息(对齐 CPA IsCodexTerminalEmptyIncomplete → 502)
-                if is_terminal_empty_incomplete(
-                    &root,
-                    self.saw_output_delta,
-                    self.output_items_seen,
-                ) {
+                if is_terminal_empty_incomplete(root, self.saw_output_delta, self.output_items_seen)
+                {
                     return self.stream_error(
                         "upstream terminated with incomplete empty response (0 tokens)",
                     );

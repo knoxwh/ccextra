@@ -416,11 +416,11 @@ fn convert_messages_to_input(
             continue;
         }
 
-        // user 消息按 preceding tool_use_ids 对齐 tool_result
+        // user 消息按 preceding tool_use_ids 对齐 tool_result(无需重排时零克隆借用)
         let content = if role == "user" && !pending_tool_use_ids.is_empty() {
             super::message_convert::align_tool_results(raw_content, &pending_tool_use_ids)
         } else {
-            raw_content.clone()
+            std::borrow::Cow::Borrowed(raw_content)
         };
         pending_tool_use_ids.clear();
 
@@ -688,50 +688,50 @@ fn convert_one_tool(
         return (ws, true);
     }
 
-    let mut t = tool.clone();
+    // 直接构造目标 Map,跳过待剥离字段,避免把大体积 input_schema 先深克隆再删除
+    let Some(src) = tool.as_object() else {
+        return (tool.clone(), false);
+    };
+    let mut obj = serde_json::Map::new();
+    for (k, v) in src {
+        if matches!(
+            k.as_str(),
+            "input_schema" | "cache_control" | "defer_loading"
+        ) {
+            continue;
+        }
+        obj.insert(k.clone(), v.clone());
+    }
     if tool_type == "custom" {
         // custom 工具保留 type,不套 input_schema(对齐转换 custom 分支)
-        if let Some(obj) = t.as_object_mut() {
-            obj.remove("input_schema");
-            obj.remove("cache_control");
-            obj.remove("defer_loading");
-        }
-        return (t, false);
+        return (Value::Object(obj), false);
     }
-    if t.get("type").and_then(|v| v.as_str()) != Some("function") {
-        t["type"] = json!("function");
+    if obj.get("type").and_then(|v| v.as_str()) != Some("function") {
+        obj.insert("type".to_string(), json!("function"));
     }
     // 名称缩短
-    if let Some(orig) = t.get("name").and_then(|v| v.as_str()) {
+    if let Some(orig) = tool.get("name").and_then(|v| v.as_str()) {
         let short = if let Some(s) = tool_name_map.get(orig) {
             s.clone()
         } else {
             shorten_name_if_needed(orig)
         };
         if short != orig {
-            t["name"] = json!(short);
+            obj.insert("name".to_string(), json!(short));
         }
     }
-    // input_schema → parameters
-    let schema = tool.get("input_schema").cloned().unwrap_or(json!(null));
-    let mut params = normalize_tool_parameters(&schema);
+    // input_schema → parameters(直接借用原 schema,免外层克隆)
+    let schema = tool.get("input_schema").unwrap_or(&Value::Null);
+    let mut params = normalize_tool_parameters(schema);
     simplify_pure_const_unions(&mut params);
-    t["parameters"] = params;
-    // 剥 codex 不认的字段(一致)
-    if let Some(obj) = t.as_object_mut() {
-        obj.remove("input_schema");
-        obj.remove("cache_control");
-        obj.remove("defer_loading");
-        if let Some(p) = obj.get_mut("parameters")
-            && let Some(po) = p.as_object_mut()
-        {
-            po.remove("$schema");
-        }
+    if let Some(po) = params.as_object_mut() {
+        po.remove("$schema");
     }
-    if t.get("strict") != Some(&json!(false)) {
-        t["strict"] = json!(false);
+    obj.insert("parameters".to_string(), params);
+    if obj.get("strict") != Some(&json!(false)) {
+        obj.insert("strict".to_string(), json!(false));
     }
-    (t, false)
+    (Value::Object(obj), false)
 }
 
 /// role=system 内 tool_addition 定义 → additional_tools.tools(同 convert_one_tool 转换;

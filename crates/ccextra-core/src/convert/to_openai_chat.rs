@@ -196,7 +196,7 @@ pub fn convert_to_openai_chat_with(
             let content = if role == "user" && !pending_tool_use_ids.is_empty() {
                 super::message_convert::align_tool_results(&content, &pending_tool_use_ids)
             } else {
-                content
+                std::borrow::Cow::Borrowed(&content)
             };
             let preceding_tool_calls_pending = !pending_tool_use_ids.is_empty();
             pending_tool_use_ids.clear();

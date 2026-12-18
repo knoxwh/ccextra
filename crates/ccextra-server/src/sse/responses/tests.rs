@@ -1498,3 +1498,92 @@ fn test_web_search_action_sources_open_page_and_dedup() {
     );
     assert!(!partial_text.contains("web_search_tool_result"));
 }
+
+#[tokio::test]
+async fn test_relay_responses_with_observers_single_parse_updates_caches_and_stops_on_error() {
+    use crate::http::session_tokens::SessionTokenCache;
+    use crate::sse::replay_cache::{ReplayCache, ResponsesReplayObserver};
+    use crate::sse::responses::{
+        ResponsesStreamObservers, relay_responses_to_anthropic_with_observers,
+    };
+    use futures::StreamExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // 1. 正常流:单次解析同时填充 last_input_tokens、replay_cache(补齐空 completed.output)
+    let token_cache = Arc::new(Mutex::new(SessionTokenCache::new()));
+    let replay_cache = ReplayCache::new(Duration::from_secs(60), 64);
+    let observers = ResponsesStreamObservers::new(
+        Some((Arc::clone(&token_cache), "sess-single".to_string())),
+        None,
+        Some(ResponsesReplayObserver::new(
+            replay_cache.clone(),
+            "gpt-5:sess-single".to_string(),
+            String::new(),
+        )),
+    );
+    let chunks = vec![Ok(Bytes::from(concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5\"}}\n\n",
+        "event: response.reasoning_summary_text.delta\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"plan\"}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"gAAA\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":321,\"output_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":21}}}}\n\n",
+    )))];
+    let mut out_stream = relay_responses_to_anthropic_with_observers(
+        futures::stream::iter(chunks),
+        Some(10),
+        None,
+        Some("gpt-5"),
+        observers,
+    );
+    let mut collected = String::new();
+    while let Some(frame) = out_stream.next().await {
+        collected.push_str(&String::from_utf8_lossy(&frame.unwrap()));
+    }
+    assert!(collected.contains("\"text\":\"done\""), "{collected}");
+    assert!(collected.contains("event: message_stop"), "{collected}");
+    assert_eq!(token_cache.lock().unwrap().get("sess-single"), Some(321));
+    let mut next_body = serde_json::json!({"input": []});
+    assert!(replay_cache.apply_to_body("gpt-5:sess-single", &mut next_body, false));
+    let input = next_body["input"].as_array().unwrap();
+    assert!(input.iter().any(|i| i["encrypted_content"] == "gAAA"));
+
+    // 2. 同 chunk 内 error 之后紧跟伪造 response.completed:遇到 error 立即截断,不污染缓存
+    let err_token_cache = Arc::new(Mutex::new(SessionTokenCache::new()));
+    let err_replay_cache = ReplayCache::new(Duration::from_secs(60), 64);
+    let err_observers = ResponsesStreamObservers::new(
+        Some((Arc::clone(&err_token_cache), "sess-err".to_string())),
+        None,
+        Some(ResponsesReplayObserver::new(
+            err_replay_cache.clone(),
+            "gpt-5:sess-err".to_string(),
+            String::new(),
+        )),
+    );
+    let err_chunks = vec![Ok(Bytes::from(concat!(
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"boom\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bad\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"gBAD\"}],\"usage\":{\"input_tokens\":999,\"output_tokens\":1}}}\n\n",
+    )))];
+    let mut err_stream = relay_responses_to_anthropic_with_observers(
+        futures::stream::iter(err_chunks),
+        None,
+        None,
+        Some("gpt-5"),
+        err_observers,
+    );
+    let mut err_out = String::new();
+    while let Some(frame) = err_stream.next().await {
+        err_out.push_str(&String::from_utf8_lossy(&frame.unwrap()));
+    }
+    assert!(err_out.contains("event: error"), "{err_out}");
+    assert_eq!(err_token_cache.lock().unwrap().get("sess-err"), None);
+    let mut err_body = serde_json::json!({"input": []});
+    assert!(!err_replay_cache.apply_to_body("gpt-5:sess-err", &mut err_body, false));
+}

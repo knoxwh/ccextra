@@ -1,6 +1,7 @@
 // Anthropic messages → Gemini contents 转换(对齐 CLIProxyAPI convertClaudeRequestToGemini)
 
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::signature::{
@@ -169,13 +170,16 @@ fn reorder_gemini_user_parts(parts: &mut Vec<Value>) {
 }
 
 /// 按 preceding tool_use 顺序排列 tool_result;非结果块保留在原索引位置。
-/// 数量或 ID 无法一一匹配时保持原始顺序,避免破坏不完整历史(对齐 CPA AlignClaudeToolResults)。
-pub(crate) fn align_tool_results(content: &Value, preceding_tool_use_ids: &[String]) -> Value {
+/// 数量或 ID 无法一一匹配、或本身已对齐时零克隆借用原值(对齐 CPA AlignClaudeToolResults)。
+pub(crate) fn align_tool_results<'a>(
+    content: &'a Value,
+    preceding_tool_use_ids: &[String],
+) -> Cow<'a, Value> {
     let Some(blocks) = content.as_array() else {
-        return content.clone();
+        return Cow::Borrowed(content);
     };
     if preceding_tool_use_ids.is_empty() {
-        return content.clone();
+        return Cow::Borrowed(content);
     }
 
     let mut tool_results = Vec::new();
@@ -187,29 +191,36 @@ pub(crate) fn align_tool_results(content: &Value, preceding_tool_use_ids: &[Stri
         }
     }
     if tool_results.len() != preceding_tool_use_ids.len() {
-        return content.clone();
+        return Cow::Borrowed(content);
     }
 
-    let mut reordered = Vec::with_capacity(tool_results.len());
+    let mut reordered_indices = Vec::with_capacity(tool_results.len());
     let mut used = vec![false; tool_results.len()];
-    for tool_use_id in preceding_tool_use_ids {
+    let mut already_aligned = true;
+    for (pos, tool_use_id) in preceding_tool_use_ids.iter().enumerate() {
         let Some(index) = tool_results.iter().enumerate().find_map(|(index, result)| {
             (!used[index]
                 && !tool_use_id.is_empty()
                 && result.get("tool_use_id").and_then(|id| id.as_str()) == Some(tool_use_id))
             .then_some(index)
         }) else {
-            return content.clone();
+            return Cow::Borrowed(content);
         };
         used[index] = true;
-        reordered.push(tool_results[index].clone());
+        if index != pos {
+            already_aligned = false;
+        }
+        reordered_indices.push(index);
+    }
+    if already_aligned {
+        return Cow::Borrowed(content);
     }
 
     let mut ordered = blocks.clone();
-    for (slot, result) in tool_result_slots.into_iter().zip(reordered) {
-        ordered[slot] = result;
+    for (slot, src_idx) in tool_result_slots.into_iter().zip(reordered_indices) {
+        ordered[slot] = tool_results[src_idx].clone();
     }
-    Value::Array(ordered)
+    Cow::Owned(Value::Array(ordered))
 }
 
 /// 转换 content 为 Gemini parts
@@ -1038,10 +1049,19 @@ mod tests {
             {"type": "tool_result", "tool_use_id": "call_1", "content": "one"}
         ]);
         let aligned = align_tool_results(&leading, &["call_1".into(), "call_2".into()]);
+        assert!(matches!(aligned, Cow::Owned(_)));
         let parts = aligned.as_array().unwrap();
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[0]["text"], "leading text");
         assert_eq!(parts[1]["tool_use_id"], "call_1");
         assert_eq!(parts[2]["tool_use_id"], "call_2");
+
+        // 本身已对齐时不深克隆
+        let in_order = json!([
+            {"type": "tool_result", "tool_use_id": "call_1", "content": "one"},
+            {"type": "tool_result", "tool_use_id": "call_2", "content": "two"}
+        ]);
+        let borrowed = align_tool_results(&in_order, &["call_1".into(), "call_2".into()]);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
     }
 }

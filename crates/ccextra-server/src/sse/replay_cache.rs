@@ -133,25 +133,86 @@ impl ResponsesTerminalAccumulator {
     }
 }
 
+/// Responses SSE 事件是否可能影响 replay 提取(供独立 `StreamReplayExtractor`
+/// 在反序列化 JSON 前预过滤,跳过高频 text/tool 参数 delta)。
+pub(crate) fn is_replay_relevant_event(event_name: Option<&str>, data: &str) -> bool {
+    if let Some(name) = event_name.filter(|s| !s.is_empty()) {
+        return matches!(
+            name,
+            "response.reasoning_text.delta"
+                | "response.reasoning_summary_text.delta"
+                | "response.output_item.done"
+                | "response.completed"
+        );
+    }
+    data.contains("response.reasoning_text.delta")
+        || data.contains("response.reasoning_summary_text.delta")
+        || data.contains("response.output_item.done")
+        || data.contains("response.completed")
+}
+
+/// 复用已解析 JSON 帧的 Responses replay 观察者(供单次解析 SSE 转发路径与
+/// `StreamReplayExtractor` 共用,避免重复 SSE 分帧与 JSON 解析)。
+pub(crate) struct ResponsesReplayObserver {
+    cache: ReplayCache,
+    session_key: String,
+    request_fingerprint: String,
+    acc: ResponsesTerminalAccumulator,
+}
+
+impl ResponsesReplayObserver {
+    pub(crate) fn new(
+        cache: ReplayCache,
+        session_key: String,
+        request_fingerprint: String,
+    ) -> Self {
+        Self {
+            cache,
+            session_key,
+            request_fingerprint,
+            acc: ResponsesTerminalAccumulator::default(),
+        }
+    }
+
+    pub(crate) fn observe(&mut self, event_name: Option<&str>, value: &Value) {
+        let event_type = event_name
+            .filter(|s| !s.is_empty())
+            .or_else(|| value.get("type").and_then(|v| v.as_str()));
+        match event_type {
+            // 上游真实事件名带 response. 前缀(见 sse/responses/state_machine.rs 的
+            // event_type 判别,data.type 同为全名)
+            Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+                self.acc.collect_reasoning_delta(value);
+            }
+            Some("response.output_item.done") => {
+                self.acc.collect_output_item_done(value);
+            }
+            Some("response.completed") => {
+                let patched = self.acc.patch_terminal_output(value.clone());
+                self.cache.store_from_completed(
+                    &self.session_key,
+                    &patched,
+                    &self.request_fingerprint,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 /// 每流一个的 SSE 提取器:累积解析本流 chunk,收集 output_item.done,
 /// 命中 response.completed 补空 output 后写入缓存(对齐 CPA 流式路径的
 /// 局部收集 + xaiPatchCompletedOutput,流结束随闭包释放)。
 pub struct StreamReplayExtractor {
-    cache: ReplayCache,
-    session_key: String,
-    request_fingerprint: String,
     parser: SseParser,
-    acc: ResponsesTerminalAccumulator,
+    observer: ResponsesReplayObserver,
 }
 
 impl StreamReplayExtractor {
     pub fn new(cache: ReplayCache, session_key: String, request_fingerprint: String) -> Self {
         Self {
-            cache,
-            session_key,
-            request_fingerprint,
             parser: SseParser::new(),
-            acc: ResponsesTerminalAccumulator::default(),
+            observer: ResponsesReplayObserver::new(cache, session_key, request_fingerprint),
         }
     }
 
@@ -160,33 +221,14 @@ impl StreamReplayExtractor {
     /// reasoning_acc 累积 + 结束时 inject_streaming_reasoning_fallback)
     pub fn push(&mut self, bytes: &[u8]) {
         for event in self.parser.push(bytes) {
+            if !is_replay_relevant_event(event.event.as_deref(), &event.data) {
+                continue;
+            }
             let value: Value = match serde_json::from_str(&event.data) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let event_type = event
-                .event
-                .as_deref()
-                .or_else(|| value.get("type").and_then(|v| v.as_str()));
-            match event_type {
-                // 上游真实事件名带 response. 前缀(见 sse/responses/state_machine.rs 的
-                // event_type 判别,data.type 同为全名)
-                Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
-                    self.acc.collect_reasoning_delta(&value);
-                }
-                Some("response.output_item.done") => {
-                    self.acc.collect_output_item_done(&value);
-                }
-                Some("response.completed") => {
-                    let patched = self.acc.patch_terminal_output(value);
-                    self.cache.store_from_completed(
-                        &self.session_key,
-                        &patched,
-                        &self.request_fingerprint,
-                    );
-                }
-                _ => {}
-            }
+            self.observer.observe(event.event.as_deref(), &value);
         }
     }
 }
@@ -606,5 +648,52 @@ mod tests {
         assert!(cache.apply_to_body("sess-199", &mut body199, false));
         let mut body200 = json!({"input": []});
         assert!(cache.apply_to_body("sess-200", &mut body200, false));
+    }
+
+    #[test]
+    fn test_is_replay_relevant_event_prefilter() {
+        // 带 event 头的事件直接按事件名过滤
+        assert!(!is_replay_relevant_event(
+            Some("response.output_text.delta"),
+            r#"{"type":"response.output_text.delta","delta":"hi"}"#
+        ));
+        assert!(!is_replay_relevant_event(
+            Some("response.function_call_arguments.delta"),
+            r#"{"type":"response.function_call_arguments.delta","delta":"{}"}"#
+        ));
+        assert!(is_replay_relevant_event(
+            Some("response.output_item.done"),
+            r#"{"item":{"type":"reasoning"}}"#
+        ));
+        assert!(is_replay_relevant_event(
+            Some("response.completed"),
+            r#"{"response":{}}"#
+        ));
+        assert!(is_replay_relevant_event(
+            Some("response.reasoning_text.delta"),
+            r#"{"delta":"x"}"#
+        ));
+        assert!(is_replay_relevant_event(
+            Some("response.reasoning_summary_text.delta"),
+            r#"{"delta":"x"}"#
+        ));
+
+        // 无 event 头(或空 event 头)按 data 子串预过滤
+        assert!(!is_replay_relevant_event(
+            None,
+            r#"{"type":"response.output_text.delta","delta":"hello"}"#
+        ));
+        assert!(!is_replay_relevant_event(
+            Some(""),
+            r#"{"type":"response.created","response":{"id":"r1"}}"#
+        ));
+        assert!(is_replay_relevant_event(
+            None,
+            r#"{"type":"response.completed","response":{"id":"r1"}}"#
+        ));
+        assert!(is_replay_relevant_event(
+            Some(""),
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning"}}"#
+        ));
     }
 }

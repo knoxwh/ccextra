@@ -188,11 +188,38 @@ struct RelayParams {
     drift_usage_scope: Option<crate::http::session_tokens::DriftUsageScope>,
 }
 
-/// 按协议旁路提取 replay：Responses 用 StreamReplayExtractor；Kimi 用 KimiStreamReplayExtractor。
+/// 按协议旁路提取 replay：Responses 走单次 SSE + 单次 JSON 解析合流路径；
+/// 其他协议沿用外层 tap 包装。
 fn relay_with_replay_tap<S>(stream: S, params: RelayParams) -> SseStreamPin
 where
     S: futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
 {
+    if matches!(params.protocol, Protocol::OpenAiResponses) {
+        let replay = match params.replay_tap {
+            ReplayTap::Responses(cache, key, request_fingerprint) => {
+                Some(crate::sse::replay_cache::ResponsesReplayObserver::new(
+                    cache,
+                    key,
+                    request_fingerprint,
+                ))
+            }
+            ReplayTap::None | ReplayTap::Kimi(..) => None,
+        };
+        let observers = crate::sse::responses::ResponsesStreamObservers::new(
+            params.token_scope,
+            params.drift_usage_scope,
+            replay,
+        );
+        return crate::sse::with_idle_keepalive(
+            crate::sse::responses::relay_responses_to_anthropic_with_observers(
+                stream,
+                params.estimated_input_tokens,
+                params.tool_names,
+                params.inbound_model.as_deref(),
+                observers,
+            ),
+        );
+    }
     let stream =
         crate::http::session_tokens::tap_input_tokens(stream, params.protocol, params.token_scope);
     let stream = crate::http::session_tokens::tap_drift_cache_usage(
