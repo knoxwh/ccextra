@@ -968,12 +968,12 @@ fn document_to_openai_file(part: &Value) -> Option<Value> {
 /// tool_choice 映射:auto→auto, any→required, tool→specific function
 /// 命名 choice(tool)只有在指向已声明工具时保留,否则丢弃
 /// (对齐 sub2api convertAnthropicToolChoiceToChat 的 tool 分支)。
-/// 单个 Claude 工具 → Chat function 工具;web 服务端工具返回 None
-/// (无 Chat Completions 等价,对齐 anthropicToolsToChatTools)。
+/// 单个 Claude 工具 → Chat function 工具;Anthropic 服务端工具返回 None
+/// (无法在客户端执行,对齐 sub2api 826ff2a70 anthropicToolsToChatTools)。
 fn convert_chat_tool(tool: &Value) -> Option<Value> {
     let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let tool_type = tool.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if super::is_web_search_tool_type(tool_type) {
+    if super::is_anthropic_server_tool_type(tool_type) {
         return None;
     }
     let description = tool
@@ -1347,6 +1347,43 @@ IMPORTANT: Assist with authorized security testing.
         convert_to_openai_chat(&mut body, "gpt").unwrap();
         assert_eq!(body["messages"], json!([]));
         assert!(body.get("tools").is_none());
+    }
+
+    #[test]
+    fn test_anthropic_server_tools_excluded_from_chat_functions() {
+        // 对齐 sub2api 826ff2a70:排除全部 Anthropic 服务端工具,
+        // 但保留 computer use 等同样无 input_schema 的客户端工具
+        let mut body = json!({
+            "model": "test",
+            "messages": [],
+            "tools": [
+                {"type": "web_search_20250305", "name": "web_search"},
+                {"type": "web_search_20260999", "name": "web_search_future"},
+                {"type": "code_execution_20250522", "name": "code_exec_1"},
+                {"type": "code_execution_20250825", "name": "code_exec_2"},
+                {"type": "code_execution_20260120", "name": "code_exec_3"},
+                {"type": "code_execution_20260521", "name": "code_exec_4"},
+                {"type": "web_fetch_20250910", "name": "web_fetch_1"},
+                {"type": "web_fetch_20260209", "name": "web_fetch_2"},
+                {"type": "web_fetch_20260309", "name": "web_fetch_3"},
+                {"type": "web_fetch_20260318", "name": "web_fetch_4"},
+                {"type": "advisor_20260301", "name": "advisor"},
+                {"type": "tool_search_tool_regex_20251119", "name": "tool_search_regex"},
+                {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_bm25"},
+                {"type": "computer_20250124", "name": "computer"},
+                {"name": "regular", "input_schema": {"type": "object"}}
+            ],
+            "tool_choice": {"type": "tool", "name": "advisor"}
+        });
+        convert_to_openai_chat(&mut body, "gpt").unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["computer", "regular"]);
+        // 被丢弃的服务端工具不能残留在 tool_choice 里
+        assert!(body.get("tool_choice").is_none());
     }
 
     #[test]

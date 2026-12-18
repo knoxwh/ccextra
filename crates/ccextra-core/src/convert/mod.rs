@@ -180,6 +180,27 @@ pub fn is_web_search_tool_type(tool_type: &str) -> bool {
     matches!(tool_type, "web_search_20250305" | "web_search_20260209")
 }
 
+/// 是否为 Anthropic 服务端工具(无法在客户端执行,Chat Completions 转换时必须丢弃;
+/// 对齐 sub2api 826ff2a70 anthropicToolsToChatTools)。
+/// 按 type 识别而非 input_schema 缺省,以免误伤 computer use 等客户端工具。
+pub fn is_anthropic_server_tool_type(tool_type: &str) -> bool {
+    tool_type.starts_with("web_search")
+        || matches!(
+            tool_type,
+            "code_execution_20250522"
+                | "code_execution_20250825"
+                | "code_execution_20260120"
+                | "code_execution_20260521"
+                | "web_fetch_20250910"
+                | "web_fetch_20260209"
+                | "web_fetch_20260309"
+                | "web_fetch_20260318"
+                | "advisor_20260301"
+                | "tool_search_tool_regex_20251119"
+                | "tool_search_tool_bm25_20251119"
+        )
+}
+
 /// object 节点补 properties:{}；schema true 转 {}，保留 false 和布尔 additionalProperties。
 pub fn normalize_object_schema_properties(schema: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
