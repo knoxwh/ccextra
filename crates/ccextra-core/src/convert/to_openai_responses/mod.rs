@@ -426,9 +426,9 @@ fn convert_messages_to_input(
 
         let mut content_items: Vec<Value> = Vec::new();
         let mut out_items: Vec<Value> = Vec::new();
-        // tool_result 抽出的图片 parts(对齐 sub2api toolResultImageParts,
+        // tool_result 抽出的图片/文档 parts(对齐 sub2api toolResultImageParts,
         // 追加成该消息末尾的独立 user message)
-        let mut result_image_parts: Vec<Value> = Vec::new();
+        let mut result_media_parts: Vec<Value> = Vec::new();
         let flush_message = |content_items: &mut Vec<Value>, out_items: &mut Vec<Value>| {
             if !content_items.is_empty() {
                 out_items.push(json!({
@@ -564,9 +564,10 @@ fn convert_messages_to_input(
                         }));
                     } else {
                         let args = match part.get("input") {
+                            Some(Value::Null) | None => "{}".to_string(),
                             Some(Value::String(s)) if s.trim().is_empty() => "{}".to_string(),
+                            Some(Value::String(s)) => s.clone(),
                             Some(input) => input.to_string(),
-                            None => "{}".to_string(),
                         };
                         out_items.push(json!({
                             "type": "function_call",
@@ -581,9 +582,9 @@ fn convert_messages_to_input(
                         .get("tool_use_id")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let (output, images) =
+                    let (output, media) =
                         tool_result_output(part.get("content").unwrap_or(&json!("")));
-                    result_image_parts.extend(images);
+                    result_media_parts.extend(media);
                     let short_id = shorten_call_id(call_id);
                     if custom_call_ids.contains(&short_id) {
                         tool_result_items.push(json!({
@@ -609,12 +610,12 @@ fn convert_messages_to_input(
             }
         }
         flush_message(&mut content_items, &mut out_items);
-        // 抽出的 tool_result 图片 → 该消息末尾独立 user message
-        if !result_image_parts.is_empty() {
+        // 抽出的 tool_result 图片/文档 → 该消息末尾独立 user message
+        if !result_media_parts.is_empty() {
             out_items.push(json!({
                 "type": "message",
                 "role": "user",
-                "content": result_image_parts
+                "content": result_media_parts
             }));
         }
 
@@ -702,14 +703,7 @@ fn convert_one_tool(
         }
         obj.insert(k.clone(), v.clone());
     }
-    if tool_type == "custom" {
-        // custom 工具保留 type,不套 input_schema(对齐转换 custom 分支)
-        return (Value::Object(obj), false);
-    }
-    if obj.get("type").and_then(|v| v.as_str()) != Some("function") {
-        obj.insert("type".to_string(), json!("function"));
-    }
-    // 名称缩短
+    // 名称缩短(custom 与 function 共用,与 custom_tool_call / tool_choice 保持一致)
     if let Some(orig) = tool.get("name").and_then(|v| v.as_str()) {
         let short = if let Some(s) = tool_name_map.get(orig) {
             s.clone()
@@ -719,6 +713,13 @@ fn convert_one_tool(
         if short != orig {
             obj.insert("name".to_string(), json!(short));
         }
+    }
+    if tool_type == "custom" {
+        // custom 工具保留 type,不套 input_schema(对齐转换 custom 分支)
+        return (Value::Object(obj), false);
+    }
+    if obj.get("type").and_then(|v| v.as_str()) != Some("function") {
+        obj.insert("type".to_string(), json!("function"));
     }
     // input_schema → parameters(直接借用原 schema,免外层克隆)
     let schema = tool.get("input_schema").unwrap_or(&Value::Null);

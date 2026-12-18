@@ -138,7 +138,7 @@ pub fn content_block_start_tool_use(index: i64, id: &str, name: &str) -> Bytes {
         &json!({
             "type": "content_block_start",
             "index": index,
-            "content_block": {"type": "tool_use", "id": id, "name": name}
+            "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}
         }),
     )
 }

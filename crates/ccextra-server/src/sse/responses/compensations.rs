@@ -53,26 +53,39 @@ pub(crate) fn is_text_part_type(part_type: Option<&str>) -> bool {
 
 /// 空 incomplete 终态(对齐 CPA IsCodexTerminalEmptyIncomplete):上游静默中止
 /// ——无任何输出 delta、无已完成 output item、response.output 空,且
-/// output_tokens 为显式整数 0(缺失/null/浮点/非零一律不算)
+/// output_tokens 为显式整数 0(缺失/null/浮点/非零一律不算)。
+/// 同时支持 SSE 包装 `{"type":"response.incomplete","response":{...}}` 与
+/// REST 顶层 `{"object":"response","status":"incomplete",...}`。
 pub fn is_terminal_empty_incomplete(
     root: &Value,
     saw_output_delta: bool,
     output_items_seen: usize,
 ) -> bool {
-    if root.get("type").and_then(|v| v.as_str()) != Some("response.incomplete") {
+    let ty = root.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let response = if ty == "response.incomplete" {
+        let Some(r) = root.get("response") else {
+            return false;
+        };
+        r
+    } else if ty.is_empty()
+        && root.get("object").and_then(|v| v.as_str()) == Some("response")
+        && root.get("status").and_then(|v| v.as_str()) == Some("incomplete")
+    {
+        root
+    } else {
         return false;
-    }
+    };
     if saw_output_delta || output_items_seen > 0 {
         return false;
     }
-    let has_output_items = root
-        .pointer("/response/output")
+    let has_output_items = response
+        .get("output")
         .and_then(|v| v.as_array())
         .is_some_and(|arr| !arr.is_empty());
     if has_output_items {
         return false;
     }
-    let Some(tokens) = root.pointer("/response/usage/output_tokens") else {
+    let Some(tokens) = response.pointer("/usage/output_tokens") else {
         return false;
     };
     // 显式整数 0(缺失/null/浮点/非零一律不算;与 as_i64 联合排除 0.0)

@@ -2963,3 +2963,149 @@ fn test_responses_all_server_tools_filtered_strips_tool_controls() {
     assert!(body.get("tool_choice").is_none());
     assert!(body.get("parallel_tool_calls").is_none());
 }
+
+#[test]
+fn test_tool_result_embedded_pdf_and_url_file_images() {
+    let mut body = json!({
+        "model": "test",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "call_pdf", "name": "Read", "input": {"path": "a.pdf"}},
+                    {"type": "tool_use", "id": "call_img", "name": "Fetch", "input": {"url": "x"}}
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_pdf",
+                        "content": [{
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": "JVBERi0xLjQ="
+                            }
+                        }]
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_img",
+                        "content": [
+                            {"type": "text", "text": "fetched"},
+                            {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
+                            {"type": "image", "source": {"type": "file", "file_id": "file-123"}}
+                        ]
+                    }
+                ]
+            }
+        ]
+    });
+    convert_to_openai_responses(&mut body, "gpt-5.5").unwrap();
+    let input = body["input"].as_array().unwrap();
+    let pdf_out = input
+        .iter()
+        .find(|i| i["type"] == "function_call_output" && i["call_id"] == "call_pdf")
+        .unwrap();
+    // 不得把 base64 PDF 原样 JSON 倾倒为文本 output
+    assert_eq!(pdf_out["output"], "(no output)");
+    let img_out = input
+        .iter()
+        .find(|i| i["type"] == "function_call_output" && i["call_id"] == "call_img")
+        .unwrap();
+    assert_eq!(img_out["output"], "fetched");
+
+    // 抽出的 input_file + url/file input_image 落在随后的 user message 中
+    let media_msg = input
+        .iter()
+        .rev()
+        .find(|i| i["type"] == "message" && i["role"] == "user")
+        .unwrap();
+    let parts = media_msg["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 3, "parts={parts:?}");
+    assert_eq!(parts[0]["type"], "input_file");
+    assert_eq!(
+        parts[0]["file_data"],
+        "data:application/pdf;base64,JVBERi0xLjQ="
+    );
+    assert_eq!(parts[1]["type"], "input_image");
+    assert_eq!(parts[1]["image_url"], "https://example.com/a.png");
+    assert_eq!(parts[2]["type"], "input_image");
+    assert_eq!(parts[2]["file_id"], "file-123");
+}
+
+#[test]
+fn test_custom_tool_long_name_shortened_consistently() {
+    let long_name = format!(
+        "mcp__very_long_namespace__{}",
+        "custom_patch_tool_".repeat(4)
+    );
+    assert!(long_name.len() > 64);
+    let mut body = json!({
+        "model": "test",
+        "tools": [
+            {"type": "custom", "name": long_name, "description": "freeform patch"}
+        ],
+        "tool_choice": {"type": "tool", "name": long_name},
+        "messages": [
+            {"role": "user", "content": "patch it"},
+            {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "call_custom_1",
+                    "name": long_name,
+                    "input": {"input": "*** Begin Patch"}
+                }]
+            }
+        ]
+    });
+    let reverse = convert_to_openai_responses(&mut body, "gpt-5.5").unwrap();
+    let tool_name = body["tools"][0]["name"].as_str().unwrap();
+    assert!(tool_name.len() <= 64, "tool_name={tool_name}");
+    assert_eq!(body["tools"][0]["type"], "custom");
+    assert_eq!(body["tool_choice"]["type"], "custom");
+    assert_eq!(body["tool_choice"]["name"], tool_name);
+    let call = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "custom_tool_call")
+        .unwrap();
+    assert_eq!(call["name"], tool_name);
+    assert_eq!(
+        reverse.get(tool_name).map(String::as_str),
+        Some(long_name.as_str())
+    );
+}
+
+#[test]
+fn test_tool_use_input_null_and_string_arguments() {
+    let mut body = json!({
+        "model": "test",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "c_null", "name": "t1", "input": null},
+                    {"type": "tool_use", "id": "c_str", "name": "t2", "input": "{\"k\":1}"},
+                    {"type": "tool_use", "id": "c_blank", "name": "t3", "input": "   "}
+                ]
+            }
+        ]
+    });
+    convert_to_openai_responses(&mut body, "gpt-5.5").unwrap();
+    let calls: Vec<&Value> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["type"] == "function_call")
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["arguments"], "{}");
+    assert_eq!(calls[1]["arguments"], "{\"k\":1}");
+    assert_eq!(calls[2]["arguments"], "{}");
+}

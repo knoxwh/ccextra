@@ -204,18 +204,9 @@ impl ResponsesRelay {
                 out
             }
             "response.reasoning_summary_text.delta" => self.plaintext_reasoning_delta(root),
-            "response.reasoning_summary_text.done" => {
-                // 对齐 CPA codex_openai_response.go:
-                // reasoning_summary_text.done 发 "\n\n" 分隔 summary 与后续内容
-                self.thinking_summary_seen = true;
-                if self.thinking_open {
-                    self.thinking_delta(SUMMARY_PART_SEPARATOR)
-                } else {
-                    Vec::new()
-                }
-            }
-            // 不关 thinking 块:等 output_item.done 带最终 encrypted_content
-            "response.reasoning_summary_part.done" => {
+            // 分隔符由后续 reasoning_summary_part.added / content_part.added 发出;
+            // text.done 不再重复补 "\n\n",避免段间四换行与末尾悬空空行。
+            "response.reasoning_summary_text.done" | "response.reasoning_summary_part.done" => {
                 self.thinking_summary_seen = true;
                 Vec::new()
             }
@@ -224,13 +215,8 @@ impl ResponsesRelay {
             // 明文推理流都可走这里,完整推理内容同 summary 进 thinking 块。
             "response.reasoning_text.delta" => self.plaintext_reasoning_delta(root),
             "response.reasoning_text.done" => {
-                // 对齐 CPA:reasoning_text.done 同样发 "\n\n" 分隔
                 self.thinking_summary_seen = true;
-                if self.thinking_open {
-                    self.thinking_delta(SUMMARY_PART_SEPARATOR)
-                } else {
-                    Vec::new()
-                }
+                Vec::new()
             }
             "response.content_part.added" => {
                 // 明文 reasoning part(part.type = reasoning,对齐 OpenAI Responses

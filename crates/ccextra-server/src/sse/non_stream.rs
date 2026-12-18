@@ -57,10 +57,8 @@ pub fn responses_to_anthropic(
     }
 
     // 上游静默中止(0 token 空 incomplete):返回错误而非伪成功空消息
-    // (对齐 CPA IsCodexTerminalEmptyIncomplete;JSON body 无逐项 delta 事件,
-    // 只能凭 output 空与显式 0 token 判定)
-    if ty == "response.incomplete" && super::responses::is_terminal_empty_incomplete(body, false, 0)
-    {
+    // (对齐 CPA IsCodexTerminalEmptyIncomplete;覆盖 SSE 包装与 REST 顶层 Response)
+    if is_terminal_empty_incomplete(body, false, 0) {
         tracing::warn!("responses 非流收到 0 token 空 incomplete,返回错误触发 CC 重试");
         return Some(json!({
             "type": "error",
@@ -80,16 +78,17 @@ pub fn responses_to_anthropic(
                 "reasoning" => {
                     // summary + content 拼接(对齐 CPA codex_openai_response.go)
                     let mut text = String::new();
-                    // summary:仅取首个 summary_text 的 text
+                    // summary:拼接全部非空 summary_text,多段以 "\n\n" 分隔(对齐流式分隔符)
                     if let Some(summary) = item.get("summary").and_then(|v| v.as_array()) {
                         for part in summary {
-                            if part.get("type").and_then(|t| t.as_str()) == Some("summary_text") {
-                                if let Some(t) = part.get("text").and_then(|v| v.as_str())
-                                    && !t.is_empty()
-                                {
-                                    text.push_str(t);
+                            if part.get("type").and_then(|t| t.as_str()) == Some("summary_text")
+                                && let Some(t) = part.get("text").and_then(|v| v.as_str())
+                                && !t.is_empty()
+                            {
+                                if !text.is_empty() {
+                                    text.push_str("\n\n");
                                 }
-                                break; // 首个 summary_text 后 break
+                                text.push_str(t);
                             }
                         }
                     }
@@ -875,7 +874,7 @@ mod tests {
 
     #[test]
     fn test_responses_nonstream_reasoning() {
-        // 对齐 CPA:summary 只取首个 summary_text(后续忽略),content 全部拼接
+        // summary_text 与 content reasoning_text 拼接
         let body = json!({
             "type": "response.completed",
             "response": {
@@ -1438,5 +1437,60 @@ mod tests {
             content[3]["content"][0]["url"],
             "https://doc.rust-lang.org/std/"
         );
+    }
+
+    #[test]
+    fn responses_non_stream_joins_multiple_summary_text_parts() {
+        let body = json!({
+            "id": "resp_sum",
+            "object": "response",
+            "model": "gpt-5",
+            "output": [{
+                "type": "reasoning",
+                "summary": [
+                    {"type": "summary_text", "text": "Part 1"},
+                    {"type": "summary_text", "text": ""},
+                    {"type": "summary_text", "text": "Part 2"}
+                ]
+            }],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let out = responses_to_anthropic(&body, None).unwrap();
+        assert_eq!(out["content"][0]["type"], "thinking");
+        assert_eq!(out["content"][0]["thinking"], "Part 1\n\nPart 2");
+    }
+
+    #[test]
+    fn responses_non_stream_rest_empty_incomplete_returns_error() {
+        let empty_incomplete = json!({
+            "id": "resp_empty_inc",
+            "object": "response",
+            "status": "incomplete",
+            "model": "gpt-5",
+            "output": [],
+            "usage": {"input_tokens": 10, "output_tokens": 0}
+        });
+        let err = responses_to_anthropic(&empty_incomplete, None).unwrap();
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["error"]["type"], "api_error");
+
+        // 已有产出项的 REST incomplete 仍正常转换,不误判
+        let non_empty_incomplete = json!({
+            "id": "resp_ok_inc",
+            "object": "response",
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "model": "gpt-5",
+            "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "partial"}]
+            }],
+            "usage": {"input_tokens": 10, "output_tokens": 12}
+        });
+        let ok = responses_to_anthropic(&non_empty_incomplete, None).unwrap();
+        assert_eq!(ok["type"], "message");
+        assert_eq!(ok["stop_reason"], "max_tokens");
+        assert_eq!(ok["content"][0]["text"], "partial");
     }
 }

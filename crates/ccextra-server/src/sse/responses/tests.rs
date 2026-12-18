@@ -165,12 +165,11 @@ fn test_reasoning_plaintext_delta() {
     assert!(so.contains("content_block_start"));
     assert!(so.contains("thinking_delta"));
     assert!(so.contains("明文推理"));
-    // done 发分隔符(对齐 CPA "\n\n");text 到来时正常收尾
+    // done 不再重复发 "\n\n"(避免段间四换行与末尾悬空空行);text 到来时正常收尾
     let done = r.process(&ev(
         r#"{"type":"response.reasoning_text.done","item":{"type":"reasoning"}}"#,
     ));
-    let sd = s(&done);
-    assert!(sd.contains("thinking_delta"), "done 应发分隔 delta");
+    assert!(done.is_empty(), "done 不应重复发分隔 delta: {}", s(&done));
     let text = r.process(&ev(
         r#"{"type":"response.output_text.delta","delta":"答案"}"#,
     ));
@@ -223,16 +222,41 @@ fn test_content_part_added_reasoning_plaintext() {
 fn test_reasoning_summary_parts_separated() {
     let mut r = ResponsesRelay::new(None, None);
     r.process(&created());
-    r.process(&ev(r#"{"type":"response.reasoning_summary_part.added"}"#));
-    r.process(&ev(
+    let mut frames = Vec::new();
+    frames.extend(r.process(&ev(r#"{"type":"response.reasoning_summary_part.added"}"#)));
+    frames.extend(r.process(&ev(
         r#"{"type":"response.reasoning_summary_text.delta","delta":"A"}"#,
-    ));
+    )));
+    frames.extend(r.process(&ev(r#"{"type":"response.reasoning_summary_text.done"}"#)));
+    frames.extend(r.process(&ev(r#"{"type":"response.reasoning_summary_part.done"}"#)));
     let out = r.process(&ev(r#"{"type":"response.reasoning_summary_part.added"}"#));
-    // 第二个 part:块保持打开,发空行分隔而非新块
-    let bufs = out.concat();
-    let s = String::from_utf8_lossy(&bufs);
-    assert!(s.contains("thinking_delta"));
-    assert!(!s.contains("content_block_start"));
+    // 第二个 part:块保持打开,发单次空行分隔而非新块
+    let s2 = s(&out);
+    assert!(s2.contains("thinking_delta"));
+    assert!(!s2.contains("content_block_start"));
+    frames.extend(out);
+    frames.extend(r.process(&ev(
+        r#"{"type":"response.reasoning_summary_text.delta","delta":"B"}"#,
+    )));
+    frames.extend(r.process(&ev(r#"{"type":"response.reasoning_summary_text.done"}"#)));
+    frames.extend(r.process(&ev(r#"{"type":"response.reasoning_summary_part.done"}"#)));
+
+    let thinking: String = frames
+        .iter()
+        .filter(|b| b.starts_with(b"event: content_block_delta"))
+        .map(frame_data)
+        .filter_map(|v| {
+            (v.pointer("/delta/type").and_then(|t| t.as_str()) == Some("thinking_delta")).then(
+                || {
+                    v.pointer("/delta/thinking")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                },
+            )
+        })
+        .collect();
+    assert_eq!(thinking, "A\n\nB");
 }
 
 #[test]
@@ -1211,7 +1235,7 @@ fn test_golden_sse_typical_flows_byte_invariance() {
             fc_stream,
             concat!(
                 "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"resp_3\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"gpt-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}}\n\n",
-                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"tool_a\"}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"tool_a\",\"input\":{}}}\n\n",
                 "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}}\n\n",
                 "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"x\\\":1}\"}}\n\n",
                 "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",

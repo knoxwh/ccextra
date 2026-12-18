@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 
-/// tool_result content → responses output 与图片 parts 元组(对齐 convertToolResultOutput)。
-/// function_call_output.output 只接受文本,内嵌 image 抽出为元组第二项,
-/// 由调用方追加成随后的 user message(input_image parts)。
+/// tool_result content → responses output 与媒体 parts 元组(对齐 convertToolResultOutput)。
+/// function_call_output.output 只接受文本,内嵌 image / document 抽出为元组第二项,
+/// 由调用方追加成随后的 user message(input_image / input_file parts)。
 /// 孤儿 tool_result 的 content → 独立 user text 输入项
 /// (对齐 CPA 8c984672 buildOpenAIResponsesStandaloneToolOutputTextParts:
 /// 每个非空文本一个 input_text part;空白/无文本丢弃)
@@ -36,27 +36,17 @@ pub(crate) fn tool_result_output(content: &Value) -> (Value, Vec<Value>) {
     match content {
         Value::Array(items) => {
             let mut texts: Vec<String> = Vec::new();
-            let mut images: Vec<Value> = Vec::new();
+            let mut media_parts: Vec<Value> = Vec::new();
             for item in items {
                 match item.get("type").and_then(|v| v.as_str()) {
                     Some("image") => {
-                        let data = item
-                            .pointer("/source/data")
-                            .and_then(|v| v.as_str())
-                            .or_else(|| item.pointer("/source/base64").and_then(|v| v.as_str()))
-                            .unwrap_or("");
-                        if !data.is_empty() {
-                            let media = item
-                                .pointer("/source/media_type")
-                                .and_then(|v| v.as_str())
-                                .or_else(|| {
-                                    item.pointer("/source/mime_type").and_then(|v| v.as_str())
-                                })
-                                .unwrap_or("application/octet-stream");
-                            images.push(json!({
-                                "type": "input_image",
-                                "image_url": format!("data:{media};base64,{data}")
-                            }));
+                        if let Some(img) = image_to_input_image(item) {
+                            media_parts.push(img);
+                        }
+                    }
+                    Some("document" | "container_upload") => {
+                        if let Some(doc) = document_to_input_file(item) {
+                            media_parts.push(doc);
                         }
                     }
                     Some("text") => {
@@ -68,15 +58,15 @@ pub(crate) fn tool_result_output(content: &Value) -> (Value, Vec<Value>) {
                 }
             }
             if texts.is_empty() {
-                // 无文本可留:抽取过图片用占位(对齐 sub2api "(empty)"),
+                // 无文本可留:抽取过图片/文档用占位(对齐 sub2api "(empty)"),
                 // 否则维持原样序列化,未识别结构不丢信息
-                if images.is_empty() {
-                    (Value::String(content.to_string()), images)
+                if media_parts.is_empty() {
+                    (Value::String(content.to_string()), media_parts)
                 } else {
-                    (Value::String("(no output)".to_string()), images)
+                    (Value::String("(no output)".to_string()), media_parts)
                 }
             } else {
-                (Value::String(texts.join("\n")), images)
+                (Value::String(texts.join("\n")), media_parts)
             }
         }
         Value::String(_) => (content.clone(), Vec::new()),
