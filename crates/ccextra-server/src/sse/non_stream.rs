@@ -26,9 +26,6 @@ use ccextra_core::convert::{
 };
 use ccextra_core::doom_loop::{is_confident, parse_trigger};
 
-/// redacted_thinking 前缀(对齐 sse/responses/thinking.rs)
-const CLAUDE_RESPONSES_REDACTED_THINKING_PREFIX: &str = "claude-redacted-thinking:";
-
 /// OpenAI responses 非流式 body → Anthropic messages body
 ///
 /// `tool_names`:short→original 工具名还原表(请求转换侧产出;无则原样)
@@ -106,43 +103,22 @@ pub fn responses_to_anthropic(
                     let signature = item
                         .get("encrypted_content")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    // redacted_thinking 直接通过,普通签名验证 GPT Fernet 或 Grok 格式
-                    let is_redacted =
-                        signature.starts_with(CLAUDE_RESPONSES_REDACTED_THINKING_PREFIX);
+                        .unwrap_or("");
                     let valid_signature = if !signature.is_empty()
-                        && (is_redacted
-                            || is_valid_gpt_reasoning_signature(&signature)
-                            || is_valid_grok_encrypted_content(&signature))
+                        && (is_valid_gpt_reasoning_signature(signature)
+                            || is_valid_grok_encrypted_content(signature))
                     {
                         signature
                     } else {
-                        String::new()
+                        ""
                     };
                     if !text.is_empty() || !valid_signature.is_empty() {
-                        let block_type = if is_redacted {
-                            "redacted_thinking"
-                        } else {
-                            "thinking"
-                        };
-                        let mut block = json!({"type": block_type, block_type: text});
-                        if is_redacted {
-                            if !valid_signature.is_empty() {
-                                block["redacted_thinking_data"] =
-                                    json!(valid_signature.trim_start_matches(
-                                        CLAUDE_RESPONSES_REDACTED_THINKING_PREFIX
-                                    ));
-                            }
-                        } else {
-                            // thinking 块必须包含 signature 字段（对齐 sub2api 412718edf）
-                            block["signature"] = if !valid_signature.is_empty() {
-                                json!(valid_signature)
-                            } else {
-                                json!("")
-                            };
-                        }
-                        content.push(block);
+                        // thinking 块必须包含 signature 字段（对齐 sub2api 412718edf）
+                        content.push(json!({
+                            "type": "thinking",
+                            "thinking": text,
+                            "signature": valid_signature,
+                        }));
                     }
                 }
                 "message" => {

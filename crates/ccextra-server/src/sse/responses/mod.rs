@@ -41,13 +41,6 @@ pub use web_search::web_search_result_content;
 const FALLBACK_MODEL: &str = "claude-opus-4-1-20250805";
 /// 同一 reasoning item 多个 summary part 的分隔符(对齐 codexThinkingSummaryPartSeparator)
 const SUMMARY_PART_SEPARATOR: &str = "\n\n";
-/// Responses reasoning item 携带 Claude redacted_thinking 载荷的前缀
-/// (对齐 ClaudeResponsesRedactedThinkingPrefix)
-///
-/// Responses 无 redacted reasoning 类型，Anthropic 要求 redacted_thinking 必须原样回放，
-/// 故 redacted_thinking.data 骑在 encrypted_content 后带此前缀，回程侧还原。
-/// 该前缀对任何提供商都不是合法签名，外部上游会丢弃而非回放无效值。
-const CLAUDE_RESPONSES_REDACTED_THINKING_PREFIX: &str = "claude-redacted-thinking:";
 
 /// Responses SSE 流内旁路观察者集合:与状态机共享单次 SSE 分帧与单次 JSON 解析,
 /// 避免在流外部套多层 `SseParser` / `serde_json::from_str`。

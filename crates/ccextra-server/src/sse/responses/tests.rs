@@ -977,59 +977,8 @@ fn test_web_search_call_streaming() {
 }
 
 #[test]
-fn test_redacted_thinking_restores_from_encrypted_content() {
-    // encrypted_content 带前缀 "claude-redacted-thinking:" 应还原为 redacted_thinking 块
-    let mut r = ResponsesRelay::new(None, None);
-    r.process(&created());
-    r.process(&ev(
-        r#"{"type":"response.output_item.added","item":{"type":"reasoning"}}"#,
-    ));
-    let out = r.process(&ev(
-        r#"{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"claude-redacted-thinking:opaque_data_xyz"}}"#,
-    ));
-    let bufs = out.concat();
-    let s = String::from_utf8_lossy(&bufs);
-    // 应发 redacted_thinking 块，不是 thinking 块
-    assert!(
-        s.contains("\"type\":\"redacted_thinking\""),
-        "应发 redacted_thinking 块,实际: {s}"
-    );
-    assert!(
-        s.contains("redacted_thinking_data"),
-        "应发 redacted_thinking_data delta,实际: {s}"
-    );
-    assert!(s.contains("opaque_data_xyz"), "应包含 data 载荷,实际: {s}");
-    assert!(
-        !s.contains("signature_delta"),
-        "redacted_thinking 不应发 signature_delta,实际: {s}"
-    );
-    assert!(s.contains("content_block_stop"));
-}
-
-#[test]
-fn test_redacted_thinking_with_summary_seen() {
-    // 带 summary 的 redacted_thinking: summary 可见 + 最后发 data
-    let mut r = ResponsesRelay::new(None, None);
-    r.process(&created());
-    r.process(&ev(
-        r#"{"type":"response.reasoning_summary_text.delta","delta":"thinking process"}"#,
-    ));
-    let out = r.process(&ev(
-        r#"{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"claude-redacted-thinking:data123"}}"#,
-    ));
-    let bufs = out.concat();
-    let s = String::from_utf8_lossy(&bufs);
-    assert!(
-        s.contains("\"type\":\"redacted_thinking\""),
-        "应为 redacted_thinking 块"
-    );
-    assert!(s.contains("redacted_thinking_data"));
-    assert!(s.contains("data123"));
-}
-
-#[test]
 fn test_normal_thinking_signature_not_affected() {
-    // 无前缀的普通 signature 应继续正常处理（不误判为 redacted_thinking）
+    // 合法 GPT encrypted_content 正常作为 thinking signature_delta 下发
     let mut r = ResponsesRelay::new(None, None);
     r.process(&created());
     let out1 = r.process(&ev(
@@ -1056,27 +1005,8 @@ fn test_normal_thinking_signature_not_affected() {
     assert!(combined.contains("gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
     assert!(
         !combined.contains("redacted_thinking"),
-        "不应误判为 redacted_thinking"
+        "不应产出 redacted_thinking"
     );
-}
-
-#[test]
-fn test_redacted_thinking_signature_only() {
-    // 无 summary 只有 encrypted_content 的 redacted_thinking
-    let mut r = ResponsesRelay::new(None, None);
-    r.process(&created());
-    r.process(&ev(
-        r#"{"type":"response.output_item.added","item":{"type":"reasoning","encrypted_content":"claude-redacted-thinking:sig_only"}}"#,
-    ));
-    let out = r.process(&ev(
-        r#"{"type":"response.output_item.done","item":{"type":"reasoning","encrypted_content":"claude-redacted-thinking:sig_only"}}"#,
-    ));
-    let bufs = out.concat();
-    let s = String::from_utf8_lossy(&bufs);
-    assert!(s.contains("\"type\":\"redacted_thinking\""));
-    assert!(s.contains("redacted_thinking_data"));
-    assert!(s.contains("sig_only"));
-    assert!(s.contains("content_block_stop"));
 }
 
 #[test]

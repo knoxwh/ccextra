@@ -12,7 +12,7 @@ use ccextra_core::doom_loop::{is_confident, parse_trigger};
 use super::compensations::*;
 use super::function_call::*;
 use super::web_search::*;
-use super::{CLAUDE_RESPONSES_REDACTED_THINKING_PREFIX, FALLBACK_MODEL, SUMMARY_PART_SEPARATOR};
+use super::{FALLBACK_MODEL, SUMMARY_PART_SEPARATOR};
 
 pub(crate) struct ResponsesRelay {
     pub(crate) message_started: bool,
@@ -35,8 +35,6 @@ pub(crate) struct ResponsesRelay {
     /// 待收尾的 encrypted_content(signature_delta 用)
     pub(crate) thinking_signature: String,
     pub(crate) thinking_summary_seen: bool,
-    /// 当前 reasoning item 是否为 redacted_thinking(根据 encrypted_content 前缀判定)
-    pub(crate) thinking_is_redacted: bool,
     /// 对齐 CPA `CommentaryMessageOpen`(`376015c3`/`531721bf`):
     /// 当前 message output item 带 `phase:commentary` 时,其文本进 thinking 块。
     pub(crate) commentary_message_open: bool,
@@ -91,7 +89,6 @@ impl ResponsesRelay {
             thinking_index: -1,
             thinking_signature: String::new(),
             thinking_summary_seen: false,
-            thinking_is_redacted: false,
             commentary_message_open: false,
             function_calls: HashMap::new(),
             function_call_queue: Vec::new(),
@@ -193,12 +190,7 @@ impl ResponsesRelay {
                 if self.thinking_open {
                     out.extend(self.thinking_delta(SUMMARY_PART_SEPARATOR));
                 } else {
-                    // 根据 thinking_is_redacted 标志打开对应类型的块
-                    if self.thinking_is_redacted {
-                        out.extend(self.start_redacted_thinking());
-                    } else {
-                        out.extend(self.start_thinking());
-                    }
+                    out.extend(self.start_thinking());
                 }
                 self.thinking_summary_seen = true;
                 out
@@ -228,12 +220,7 @@ impl ResponsesRelay {
                     if self.thinking_open {
                         out.extend(self.thinking_delta(SUMMARY_PART_SEPARATOR));
                     } else {
-                        // 根据 thinking_is_redacted 标志打开对应类型的块
-                        if self.thinking_is_redacted {
-                            out.extend(self.start_redacted_thinking());
-                        } else {
-                            out.extend(self.start_thinking());
-                        }
+                        out.extend(self.start_thinking());
                     }
                     self.thinking_summary_seen = true;
                     return out;
@@ -304,16 +291,16 @@ impl ResponsesRelay {
                         self.commentary_message_open = false;
                         out.extend(self.finalize_thinking());
                         self.thinking_summary_seen = false;
-                        // 兜底快照:仅当 output_item.done 不带 encrypted_content 时用
+                        // 兜底快照:仅当 output_item.done 不带 encrypted_content 时用(同样须通过签名校验)
                         self.thinking_signature = item
                             .and_then(|i| i.get("encrypted_content"))
                             .and_then(|v| v.as_str())
+                            .filter(|sig| {
+                                is_valid_gpt_reasoning_signature(sig)
+                                    || is_valid_grok_encrypted_content(sig)
+                            })
                             .unwrap_or("")
                             .to_string();
-                        // 检测是否 redacted_thinking(根据 encrypted_content 前缀)
-                        self.thinking_is_redacted = self
-                            .thinking_signature
-                            .starts_with(CLAUDE_RESPONSES_REDACTED_THINKING_PREFIX);
                         out
                     }
                     "function_call" | "custom_tool_call" => {
@@ -539,38 +526,12 @@ impl ResponsesRelay {
                 let mut out = self.stop_text();
                 out.extend(self.finalize_commentary_block());
                 self.commentary_message_open = false;
-                if let Some(sig) = item.get("encrypted_content").and_then(|v| v.as_str()) {
-                    if sig.is_empty() {
-                        // 空签名跳过
-                    } else {
-                        // 检测是否 redacted_thinking(根据 encrypted_content 前缀)
-                        let is_redacted =
-                            sig.starts_with(CLAUDE_RESPONSES_REDACTED_THINKING_PREFIX);
-
-                        // redacted_thinking 直接通过,普通签名验证 GPT Fernet 或 Grok 格式
-                        let valid = is_redacted
-                            || is_valid_gpt_reasoning_signature(sig)
-                            || is_valid_grok_encrypted_content(sig);
-
-                        if valid {
-                            self.thinking_signature = sig.to_string();
-
-                            // 如果块已打开且类型不匹配，关闭旧块并用正确类型重开
-                            // (防御性处理：summary delta 先于 output_item 到达的边缘情况)
-                            if self.thinking_open && is_redacted != self.thinking_is_redacted {
-                                out.push(emit::content_block_stop(self.thinking_index));
-                                self.thinking_open = false;
-                                self.thinking_index += 1;
-                                if is_redacted {
-                                    out.extend(self.start_redacted_thinking());
-                                } else {
-                                    out.extend(self.start_thinking());
-                                }
-                            }
-
-                            self.thinking_is_redacted = is_redacted;
-                        }
-                    }
+                if let Some(sig) = item.get("encrypted_content").and_then(|v| v.as_str())
+                    && !sig.is_empty()
+                    && (is_valid_gpt_reasoning_signature(sig)
+                        || is_valid_grok_encrypted_content(sig))
+                {
+                    self.thinking_signature = sig.to_string();
                 }
                 if self.thinking_summary_seen {
                     out.extend(self.finalize_thinking());
@@ -579,7 +540,6 @@ impl ResponsesRelay {
                 }
                 self.thinking_signature.clear();
                 self.thinking_summary_seen = false;
-                self.thinking_is_redacted = false;
                 out
             }
             "function_call" | "custom_tool_call" => {
