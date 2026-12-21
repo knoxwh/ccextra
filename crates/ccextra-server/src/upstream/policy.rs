@@ -5,21 +5,19 @@
 use axum::http::Uri;
 use ccextra_core::route::{Protocol, TlsProfile};
 
-/// 自动走 Bun 档位的官方主机;与官方透传 base_url 校验接受的主机一致
+/// 自动走 Bun 档位的官方主机
 const ANTHROPIC_OFFICIAL_HOST: &str = "api.anthropic.com";
 
 /// 选出站档位:
-/// 1. `anthropic_official` 固定 Bun(配置校验已拒绝 `tls_profile: default`)
-/// 2. 其余协议显式 `tls_profile` 优先
-/// 3. `protocol: claude` 且 URL 指向官方主机 → Bun
-/// 4. 其余(含第三方 Claude 中转)→ Default
+/// 1. 显式 `tls_profile` 优先
+/// 2. `protocol: claude` 且 URL 指向官方主机 → Bun
+/// 3. 其余(含第三方 Claude 中转)→ Default
 pub(crate) fn select_tls_profile(
     protocol: Protocol,
     explicit: Option<TlsProfile>,
     url: &str,
 ) -> TlsProfile {
     match (protocol, explicit) {
-        (Protocol::AnthropicOfficial, _) => TlsProfile::Bun,
         (_, Some(profile)) => profile,
         (Protocol::Claude, None) if is_anthropic_official_url(url) => TlsProfile::Bun,
         _ => TlsProfile::Default,
@@ -49,12 +47,11 @@ fn is_anthropic_official_url(url: &str) -> bool {
 mod tests {
     use super::*;
 
-    const ALL_PROTOCOLS: [Protocol; 5] = [
+    const ALL_PROTOCOLS: [Protocol; 4] = [
         Protocol::Claude,
         Protocol::OpenAiChat,
         Protocol::OpenAiResponses,
         Protocol::Gemini,
-        Protocol::AnthropicOfficial,
     ];
 
     #[test]
@@ -119,23 +116,8 @@ mod tests {
     }
 
     #[test]
-    fn official_protocol_is_always_bun() {
-        for explicit in [None, Some(TlsProfile::Bun), Some(TlsProfile::Default)] {
-            for url in ["https://api.anthropic.com", "http://127.0.0.1:1"] {
-                assert_eq!(
-                    select_tls_profile(Protocol::AnthropicOfficial, explicit, url),
-                    TlsProfile::Bun
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn explicit_profile_wins_for_non_official_protocols() {
-        for protocol in ALL_PROTOCOLS
-            .into_iter()
-            .filter(|p| *p != Protocol::AnthropicOfficial)
-        {
+    fn explicit_profile_wins_for_all_protocols() {
+        for protocol in ALL_PROTOCOLS {
             for url in ["https://api.anthropic.com", "https://relay.example/claude"] {
                 for profile in [TlsProfile::Bun, TlsProfile::Default] {
                     assert_eq!(
@@ -152,7 +134,7 @@ mod tests {
     fn only_claude_protocol_auto_selects_bun_on_official_host() {
         for protocol in ALL_PROTOCOLS {
             let expected = match protocol {
-                Protocol::Claude | Protocol::AnthropicOfficial => TlsProfile::Bun,
+                Protocol::Claude => TlsProfile::Bun,
                 _ => TlsProfile::Default,
             };
             assert_eq!(

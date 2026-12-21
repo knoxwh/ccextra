@@ -19,18 +19,14 @@ where
 {
     use ccextra_core::route::Protocol;
     use futures::StreamExt;
-    // Claude 与官方透传不提取 input tokens(下方 match 恒 None),整体跳过解析;
+    // Claude 不提取 input tokens(下方 match 恒 None),整体跳过解析;
     // scope 缺失同样零成本透传。
-    let active =
-        scope.is_some() && !matches!(protocol, Protocol::Claude | Protocol::AnthropicOfficial);
+    let active = scope.is_some() && !matches!(protocol, Protocol::Claude);
     // 预过滤关键词按协议选:Gemini 的 usageMetadata 无小写 "usage" 子串,
     // 其取值路径均含 promptTokenCount。
     let usage_keyword = match protocol {
         Protocol::Gemini => "promptTokenCount",
-        Protocol::Claude
-        | Protocol::AnthropicOfficial
-        | Protocol::OpenAiChat
-        | Protocol::OpenAiResponses => "usage",
+        Protocol::Claude | Protocol::OpenAiChat | Protocol::OpenAiResponses => "usage",
     };
     let mut parser = crate::sse::parser::SseParser::new();
     async_stream::stream! {
@@ -65,7 +61,7 @@ where
                                 .and_then(serde_json::Value::as_u64)
                                 .and_then(|tokens| usize::try_from(tokens).ok())
                                 .filter(|tokens| *tokens > 0),
-                            Protocol::Claude | Protocol::AnthropicOfficial => None,
+                            Protocol::Claude => None,
                         };
                         if let Some(tokens) = tokens
                             && let Ok(mut cache) = cache.lock() {
@@ -180,10 +176,6 @@ fn extract_cache_usage_tokens(
         }
         Protocol::OpenAiResponses => extract_responses_cache_usage(value),
         Protocol::Gemini => None,
-        Protocol::AnthropicOfficial => {
-            tracing::error!("AnthropicOfficial 不应进入 extract_cache_usage_tokens");
-            None
-        }
     }
 }
 

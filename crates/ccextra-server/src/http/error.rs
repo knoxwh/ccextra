@@ -89,11 +89,6 @@ impl From<RouteError> for AppError {
             RouteError::AliasConflict(_)
             | RouteError::EmptyBaseUrl(_)
             | RouteError::EmptyKey(_)
-            | RouteError::OfficialNonEmptyKey(_)
-            | RouteError::InvalidOfficialBaseUrl(..)
-            | RouteError::OfficialMetadataNotAllowed(_)
-            | RouteError::OfficialTlsProfileNotBun(_)
-            | RouteError::OfficialAliasMismatch(..)
             | RouteError::InvalidWildcardModel(..)
             | RouteError::InvalidProxy(..) => Self::new(err),
         }

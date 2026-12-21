@@ -19,8 +19,7 @@ mod transport;
 
 pub(crate) use backend::build_control_plane_client;
 pub use backend::{build_bun_client, build_default_client};
-pub(crate) use policy::select_tls_profile;
-pub(crate) use transport::{ExecuteError, HttpClient, OutboundRequest};
+pub(crate) use transport::{HttpClient, OutboundRequest};
 pub use transport::{UpstreamBody, UpstreamResponse};
 use transport::{is_stale_connection, send};
 
@@ -157,10 +156,6 @@ pub(crate) async fn encode_request_body(
 fn endpoint_path(protocol: Protocol, is_stream: bool) -> String {
     match protocol {
         Protocol::Claude => "/v1/messages".to_string(),
-        Protocol::AnthropicOfficial => {
-            tracing::error!("AnthropicOfficial 不应进入通用 endpoint_path");
-            "/v1/messages".to_string()
-        }
         Protocol::OpenAiChat => "/chat/completions".to_string(),
         Protocol::OpenAiResponses => "/responses".to_string(),
         Protocol::Gemini => {
@@ -263,11 +258,6 @@ fn user_agent(
     user_agents: &crate::http::UserAgentSet,
     inbound_user_agent: Option<&str>,
 ) -> String {
-    if matches!(protocol, Protocol::AnthropicOfficial) {
-        debug_assert!(false, "AnthropicOfficial 不应调用 user_agent");
-        tracing::error!("AnthropicOfficial 不应调用 user_agent");
-        return String::new();
-    }
     if matches!(protocol, Protocol::Claude) {
         if let Some(value) = inbound_user_agent.filter(|value| !value.is_empty()) {
             return value.to_string();
@@ -293,7 +283,7 @@ fn user_agent(
 
 /// 连接池键:同一 (TLS 档位, 最终代理, 是否禁 redirect) 共用一个 client。
 ///
-/// `no_redirect`:Codex 订阅请求(带 chatgpt-account-id 头)与官方透传禁跟随 redirect。
+/// `no_redirect`:Codex 订阅请求(带 chatgpt-account-id 头)禁跟随 redirect。
 /// 跨 host redirect 只剥 Authorization/Cookie 类敏感头,自定义身份头
 /// (chatgpt-account-id / Session-Id / Originator)会原样转发到重定向目标,
 /// 泄漏订阅身份。对齐 codex CLI:带账号路由头的请求 redirect Policy::none()。
@@ -371,7 +361,7 @@ impl<'a> UpstreamRequest<'a> {
 #[derive(Clone)]
 pub struct UpstreamClient {
     global_proxy: Option<String>,
-    /// 全部出站 client(通用路径、count_tokens、官方透传),按 [`PoolKey`] 缓存
+    /// 全部出站 client(通用路径、count_tokens),按 [`PoolKey`] 缓存
     clients: std::sync::Arc<Mutex<HashMap<PoolKey, HttpClient>>>,
     #[cfg(test)]
     pub(crate) attempts: std::sync::Arc<Mutex<Vec<String>>>,
@@ -575,10 +565,6 @@ impl UpstreamClient {
         } = *params;
         #[cfg(test)]
         self.attempts.lock().unwrap().push(base_url.to_owned());
-        if matches!(protocol, Protocol::AnthropicOfficial) {
-            tracing::error!("AnthropicOfficial 不应进入通用 request_once");
-            anyhow::bail!("内部错误: AnthropicOfficial 不应进入通用 request_once");
-        }
         let key = self.pool_key(params)?;
         let client = self.client(&key)?;
         // chatgpt-account-id 仅 Codex OAuth 订阅请求携带:禁 redirect(见 pool_key)+ zstd 压缩标记

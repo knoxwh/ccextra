@@ -409,7 +409,6 @@ dependencies = [
  "bcrypt",
  "bytes",
  "ccextra-core",
- "flate2",
  "fslock",
  "futures",
  "getrandom 0.4.3",

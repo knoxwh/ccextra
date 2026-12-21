@@ -84,9 +84,6 @@ pub(crate) fn apply_payload_overrides(
     protocol: Protocol,
     rules: &[PayloadRule],
 ) {
-    if matches!(protocol, Protocol::AnthropicOfficial) {
-        return;
-    }
     for rule in rules {
         if matches!(protocol, Protocol::Claude) && rule.protocol.is_none() {
             continue;
@@ -427,10 +424,9 @@ pub(crate) async fn prepare_message_request(
     let route = resolve_route(&model, providers)?;
     let payload_rules = &config_snapshot.payload_rules;
 
-    // 3. 归一化第一遍(按协议:claude 直通全量 / 官方透传跳过 / 其他转换前精简)
+    // 3. 归一化第一遍(按协议:claude 直通全量 / 其他转换前精简)
     if normalize_enabled {
         match route.protocol {
-            Protocol::AnthropicOfficial => {}
             Protocol::Claude => {
                 let counts = normalize_anthropic_full(&mut body_json, request_id);
                 tracing::debug!(?counts, "normalize_anthropic_full");
@@ -455,11 +451,7 @@ pub(crate) async fn prepare_message_request(
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string);
 
-    let estimated_input_tokens = if !is_stream
-        || matches!(
-            route.protocol,
-            Protocol::Claude | Protocol::AnthropicOfficial
-        ) {
+    let estimated_input_tokens = if !is_stream || matches!(route.protocol, Protocol::Claude) {
         None
     } else {
         cc_session
@@ -474,12 +466,6 @@ pub(crate) async fn prepare_message_request(
     let mut kimi_replay_applied = false;
 
     match route.protocol {
-        Protocol::AnthropicOfficial => {
-            tracing::error!("AnthropicOfficial 不应进入 prepare_message_request");
-            return Err(AppError::new(anyhow::anyhow!(
-                "内部错误: 官方透传请求误入通用转换路径"
-            )));
-        }
         Protocol::Claude => {
             convert_passthrough(&mut body_json, &route.upstream_model)?;
             if sanitize_passthrough_prompt(&mut body_json, &route.upstream_model) {
@@ -1499,36 +1485,7 @@ pub async fn handle_messages(
         // prepare 中途 await 期间 reload 增代后,旧快照请求的 mark 必被丢弃。
         let (effective_snapshot, unfit_generation) = state.snapshot_and_unfit_generation().await;
         check_secret(&headers, &effective_snapshot.runtime.secret).await?;
-        let official_enabled = effective_snapshot
-            .providers
-            .iter()
-            .any(|p| p.protocol == Protocol::AnthropicOfficial);
-        if official_enabled {
-            crate::http::official::reject_compressed_inbound(&headers)?;
-        }
         let bytes = crate::limits::read_inbound_body(body).await?;
-
-        if official_enabled
-            && let Some(probe) = crate::http::official::probe_inbound_body(&bytes)
-            && let Ok(route) = resolve_route(&probe.model, &effective_snapshot.providers)
-            && route.protocol == Protocol::AnthropicOfficial
-        {
-            fields = Some(crate::http::access_log::AccessFields::for_official(
-                probe.model.clone(),
-                route.provider.clone(),
-                route.upstream_model.clone(),
-                probe.stream,
-            ));
-            return crate::http::official::relay_messages(
-                &effective_snapshot,
-                &route,
-                &headers,
-                uri.query(),
-                bytes,
-                probe.stream,
-            )
-            .await;
-        }
 
         let mut prepared = prepare_message_request(
             &state,
@@ -1659,7 +1616,7 @@ fn record_non_stream_input_tokens(state: &AppState, prepared: &PreparedMessageRe
             Protocol::Gemini => v
                 .pointer("/usageMetadata/promptTokenCount")
                 .and_then(|t| t.as_i64()),
-            Protocol::Claude | Protocol::AnthropicOfficial => None,
+            Protocol::Claude => None,
         };
         if let Some(tokens) = input_tokens
             && tokens > 0
@@ -1677,10 +1634,6 @@ fn record_non_stream_input_tokens(state: &AppState, prepared: &PreparedMessageRe
 fn convert_non_stream_success(prepared: &PreparedMessageRequest, v: &Value) -> Option<Value> {
     match prepared.route.protocol {
         Protocol::Claude => None,
-        Protocol::AnthropicOfficial => {
-            tracing::error!("AnthropicOfficial 不应进入 convert_non_stream_success");
-            None
-        }
         Protocol::OpenAiChat => crate::sse::non_stream::openai_chat_to_anthropic(v),
         Protocol::OpenAiResponses => {
             crate::sse::non_stream::responses_to_anthropic(v, prepared.tool_names.as_deref())

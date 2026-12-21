@@ -14,7 +14,7 @@ pub(crate) enum HttpClient {
     Bun(wreq::Client),
 }
 
-/// 一次上游 POST:头按调用方给的原样发出(通用路径先经 [`send`] scrub;官方透传不 scrub)。
+/// 一次上游 POST:头按调用方给的原样发出(通用路径先经 [`send`] scrub)。
 pub(crate) struct OutboundRequest {
     pub url: String,
     pub headers: HeaderMap,
@@ -141,7 +141,7 @@ impl UpstreamBody {
     }
 }
 
-/// 出站头 scrub(两个档位共用;官方透传不经过):去掉 append 叠头/客户端默认多余头,保留鉴权与协议必需头。
+/// 出站头 scrub(两个档位共用):去掉 append 叠头/客户端默认多余头,保留鉴权与协议必需头。
 ///
 /// - `Content-Type`:请求构建是 append;透传+显式声明会双头,一律折叠为单一
 ///   `application/json`(本路径 body 均为 JSON;有意丢掉 charset 等参数,与上游显式声明对齐)。

@@ -46,5 +46,3 @@ yaml_serde.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # 坏凭证告警用例:捕获 tracing 输出
 tracing-subscriber.workspace = true
-# anthropic_official 测试:构造 gzip 响应体验证原样透传
-flate2 = "1"

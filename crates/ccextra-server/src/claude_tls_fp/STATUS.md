@@ -35,8 +35,7 @@ The Bun TLS profile (`crate::upstream::backend::bun`) uses **wreq 0.16 + BoringS
 spec from the sampler peet JSON (cipher list, curves, sigalgs, key shares, extension
 order, GREASE off, OCSP + SCT on, ALPN `http/1.1` only).
 
-Lane selection (`crate::upstream::policy`): `protocol: anthropic_official` always uses Bun (pool key
-`(Bun, proxy, no_redirect=true)`, no UA/header scrub, no stale retry); `protocol: claude` to
+Lane selection (`crate::upstream::policy`): `protocol: claude` to
 `https://api.anthropic.com` (port empty/443, case-insensitive host) uses Bun; any provider can opt in or out
 with `tls_profile: bun | default`. Everything else, including third-party Claude relays, uses the Default
 profile (**reqwest + rustls**, ALPN h2 + http/1.1).
@@ -68,7 +67,6 @@ Claude Code upgrades (see that tool's README / `sample.sh`).
 ## HTTP Accept-Encoding (L7)
 
 Claude passthrough keeps inbound `Accept-Encoding`, or fills `gzip, deflate, br, zstd`
-(CLI/CPA). `anthropic_official` also forwards inbound `Accept-Encoding` verbatim but fills
-nothing (when absent, wreq's decoder sends `zstd,gzip,deflate,br`). Both the Bun (wreq) and Default (reqwest) profiles enable
+(CLI/CPA). Both the Bun (wreq) and Default (reqwest) profiles enable
 gzip/brotli/deflate/zstd auto-decompress so SSE/JSON stay readable.
 

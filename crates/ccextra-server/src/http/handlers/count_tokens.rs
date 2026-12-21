@@ -28,28 +28,7 @@ pub async fn handle_count_tokens(
     let upstream_client = &snapshot.runtime.upstream;
     let user_agents = &snapshot.runtime.user_agents;
     check_secret(&headers, &snapshot.runtime.secret).await?;
-    let official_enabled = providers
-        .iter()
-        .any(|p| p.protocol == Protocol::AnthropicOfficial);
-    if official_enabled {
-        crate::http::official::reject_compressed_inbound(&headers)?;
-    }
     let bytes = crate::limits::read_inbound_body(body).await?;
-
-    if official_enabled
-        && let Some(probe) = crate::http::official::probe_inbound_body(&bytes)
-        && let Ok(route) = resolve_route(&probe.model, providers)
-        && route.protocol == Protocol::AnthropicOfficial
-    {
-        return crate::http::official::relay_count_tokens(
-            &snapshot,
-            &route,
-            &headers,
-            uri.query(),
-            bytes,
-        )
-        .await;
-    }
 
     // 解析 model 字段
     let mut body_json: Value = serde_json::from_slice(&bytes)
@@ -65,13 +44,6 @@ pub async fn handle_count_tokens(
 
     // 与 messages 直通一致:转发前把别名改写成上游模型名
     body_json["model"] = Value::String(route.upstream_model.clone());
-
-    if route.protocol == Protocol::AnthropicOfficial {
-        tracing::error!("AnthropicOfficial 不应落入通用 count_tokens 分支");
-        return Err(AppError::new(anyhow::anyhow!(
-            "内部错误: 官方透传 count_tokens 误入通用分支"
-        )));
-    }
 
     // Claude 协议:转发上游
     if route.protocol == Protocol::Claude {

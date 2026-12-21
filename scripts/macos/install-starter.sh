@@ -48,8 +48,7 @@ fi
 
 mkdir -p "$(dirname "$DST")" "$(dirname "$LOG_FILE")"
 
-# 按日滚动（对齐 ccextra.launchd 日志）：非空则并入 <name>.YYYY-MM-DD.log，旧日期由 start.sh /
-# rotate_official_logs 清理。须在下方"已加载且未变化即退出"之前；starter 为一次性进程，
+# 按日滚动（对齐 ccextra.launchd 日志）：非空则并入 <name>.YYYY-MM-DD.log，旧日期由 start.sh 清理。须在下方"已加载且未变化即退出"之前；starter 为一次性进程，
 # 每次 kickstart 由 launchd 重新打开日志，此时未在运行，挪走文件不影响句柄
 if [ -s "$LOG_FILE" ]; then
     cat "$LOG_FILE" >> "${LOG_FILE%.log}.$(date +%Y-%m-%d).log"

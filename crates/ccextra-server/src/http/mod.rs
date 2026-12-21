@@ -3,7 +3,6 @@ pub mod auth;
 pub mod claude_relay;
 pub mod error;
 pub mod handlers;
-pub(crate) mod official;
 pub mod retry;
 pub mod session_tokens;
 pub mod unfit;
