@@ -343,10 +343,9 @@ mod tests {
             let stream = chunks(vec![Bytes::from_static(b"partial error")])
                 .chain(futures::stream::pending());
             let resp = crate::test_support::response(status, reqwest::Body::wrap_stream(stream));
-            let err =
-                read_error_body_or_anthropic(crate::upstream::UpstreamBody::Default(resp), status)
-                    .await
-                    .unwrap_err();
+            let err = read_error_body_or_anthropic(crate::upstream::UpstreamBody(resp), status)
+                .await
+                .unwrap_err();
             assert!(err.err.to_string().contains("停顿"));
             assert_eq!(err.into_response().status(), status);
         }

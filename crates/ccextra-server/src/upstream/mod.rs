@@ -1,5 +1,5 @@
-// 上游请求客户端:一条请求构建路径,按 TLS 档位选后端(backend/default.rs reqwest + rustls,
-// backend/bun.rs wreq + BoringSSL 复刻 Claude Code),连接池按 (档位, 代理, 是否禁 redirect) 缓存。
+// 上游请求客户端:一条请求构建路径,出站统一 reqwest + rustls(backend/default.rs),
+// 连接池按 (代理, 是否禁 redirect) 缓存。
 //
 // 支持代理:全局 proxy 兜底 + 每 provider 覆盖。
 
@@ -11,21 +11,19 @@ use axum::http::HeaderValue;
 use axum::http::header::{
     ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, USER_AGENT,
 };
-use ccextra_core::route::{Protocol, TlsProfile};
+use ccextra_core::route::Protocol;
 
 mod backend;
-mod policy;
 mod transport;
 
 pub(crate) use backend::build_control_plane_client;
-pub use backend::{build_bun_client, build_default_client};
 pub(crate) use transport::{HttpClient, OutboundRequest};
 pub use transport::{UpstreamBody, UpstreamResponse};
 use transport::{is_stale_connection, send};
 
 /// 连接池空闲淘汰(短于常见 NAT/LB 静默掐线窗口;流 chunk idle 180s 不是池寿命)。
 pub(crate) const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
-/// TCP keepalive 首探间隔:半开连接更快被内核发现(Bun 档位仅 HTTP/1.1、无 h2 ping 时尤其有用)。
+/// TCP keepalive 首探间隔:半开连接更快被内核发现。
 pub(crate) const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 流式 / count_tokens 的 send() 上限(等到响应头)。60s:给 GPT max effort /
@@ -281,7 +279,7 @@ fn user_agent(
     }
 }
 
-/// 连接池键:同一 (TLS 档位, 最终代理, 是否禁 redirect) 共用一个 client。
+/// 连接池键:同一 (最终代理, 是否禁 redirect) 共用一个 client。
 ///
 /// `no_redirect`:Codex 订阅请求(带 chatgpt-account-id 头)禁跟随 redirect。
 /// 跨 host redirect 只剥 Authorization/Cookie 类敏感头,自定义身份头
@@ -289,7 +287,6 @@ fn user_agent(
 /// 泄漏订阅身份。对齐 codex CLI:带账号路由头的请求 redirect Policy::none()。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PoolKey {
-    pub profile: TlsProfile,
     pub proxy: String,
     pub no_redirect: bool,
 }
@@ -315,8 +312,6 @@ pub(crate) struct UpstreamRequest<'a> {
     pub base_url: &'a str,
     pub api_key: &'a str,
     pub protocol: Protocol,
-    /// provider 显式 `tls_profile`;None 时按 [`policy::select_tls_profile`] 推断
-    pub tls_profile: Option<TlsProfile>,
     pub provider_proxy: Option<&'a str>,
     pub body_bytes: bytes::Bytes,
     pub body: &'a serde_json::Value,
@@ -343,7 +338,6 @@ impl<'a> UpstreamRequest<'a> {
             base_url,
             api_key,
             protocol,
-            tls_profile: None,
             provider_proxy: None,
             body_bytes: bytes::Bytes::new(),
             body,
@@ -430,10 +424,9 @@ impl UpstreamClient {
             .collect()
     }
 
-    /// 通用请求的池键:档位见 [`policy::select_tls_profile`],Codex 订阅(chatgpt-account-id)禁 redirect。
+    /// 通用请求的池键:Codex 订阅(chatgpt-account-id)禁 redirect。
     fn pool_key(&self, req: &UpstreamRequest<'_>) -> anyhow::Result<PoolKey> {
         Ok(PoolKey {
-            profile: policy::select_tls_profile(req.protocol, req.tls_profile, req.base_url),
             proxy: self.resolve_proxy(req.provider_proxy)?,
             no_redirect: req.extra_headers.contains_key("chatgpt-account-id"),
         })
@@ -451,7 +444,6 @@ impl UpstreamClient {
         body: &serde_json::Value,
     ) -> anyhow::Result<UpstreamResponse> {
         let key = PoolKey {
-            profile: policy::select_tls_profile(provider.protocol, provider.tls_profile, url),
             proxy: self.resolve_proxy(provider.proxy_url.as_deref())?,
             no_redirect: false,
         };
@@ -551,7 +543,6 @@ impl UpstreamClient {
             base_url,
             api_key,
             protocol,
-            tls_profile: _,
             provider_proxy: _,
             ref body_bytes,
             body: _,
@@ -972,8 +963,8 @@ mod tests {
                 server.url.trim_start_matches("http://").parse().unwrap();
             let client = UpstreamClient::new(Some("direct".into()));
             client.clients.lock().unwrap().insert(
-                pool_key(TlsProfile::Default, "direct", false),
-                HttpClient::Default(
+                pool_key("direct", false),
+                HttpClient(
                     reqwest::Client::builder()
                         .no_proxy()
                         .resolve(&host.to_ascii_lowercase(), addr)
@@ -1043,21 +1034,10 @@ mod tests {
     async fn outbound_headers_single_content_type_and_json_accept() {
         use crate::test_support::spawn_captured_server;
         // 模拟旧 bug:extra_headers 带 Content-Type,与 upstream 再 append 叠双头;
-        // 覆盖 Default(reqwest) 与 Bun(wreq) 两个后端的真实出站头
-        for (protocol, tls_profile, expected_profile, path, model, stream, expect_accept) in [
+        // 覆盖真实出站头
+        for (protocol, path, model, stream, expect_accept) in [
             (
                 Protocol::Claude,
-                None,
-                TlsProfile::Default,
-                "/v1/messages",
-                "claude-opus-5",
-                false,
-                "application/json",
-            ),
-            (
-                Protocol::Claude,
-                Some(TlsProfile::Bun),
-                TlsProfile::Bun,
                 "/v1/messages",
                 "claude-opus-5",
                 false,
@@ -1065,8 +1045,6 @@ mod tests {
             ),
             (
                 Protocol::OpenAiChat,
-                None,
-                TlsProfile::Default,
                 "/chat/completions",
                 "gpt-4",
                 false,
@@ -1074,8 +1052,6 @@ mod tests {
             ),
             (
                 Protocol::OpenAiChat,
-                None,
-                TlsProfile::Default,
                 "/chat/completions",
                 "gpt-4",
                 true,
@@ -1083,8 +1059,6 @@ mod tests {
             ),
             (
                 Protocol::Gemini,
-                None,
-                TlsProfile::Default,
                 "/v1beta/models/gemini-2.5-pro:generateContent",
                 "gemini-2.5-pro",
                 false,
@@ -1102,30 +1076,25 @@ mod tests {
             let uas = mock_user_agents();
             let mut req =
                 UpstreamRequest::for_test(&server.url, "sk-test", protocol, &body, &extra, &uas);
-            req.tls_profile = tls_profile;
             req.provider_proxy = Some("direct");
             req.is_stream = stream;
             let client = UpstreamClient::new(Some("direct".into()));
             let result = client.request(req).await.unwrap();
-            assert_eq!(
-                result.status,
-                axum::http::StatusCode::OK,
-                "{protocol:?} {tls_profile:?}"
-            );
+            assert_eq!(result.status, axum::http::StatusCode::OK, "{protocol:?}");
             assert_eq!(
                 client.pooled_keys(),
-                vec![pool_key(expected_profile, "direct", false)],
-                "{protocol:?} {tls_profile:?} pool"
+                vec![pool_key("direct", false)],
+                "{protocol:?} pool"
             );
             assert_eq!(
                 captured.header_values("content-type"),
                 vec!["application/json"],
-                "{protocol:?} {tls_profile:?} content-type"
+                "{protocol:?} content-type"
             );
             assert_eq!(
                 captured.header_values("accept"),
                 vec![expect_accept],
-                "{protocol:?} {tls_profile:?} accept"
+                "{protocol:?} accept"
             );
         }
     }
@@ -1206,121 +1175,58 @@ mod tests {
         }
     }
 
-    fn pool_key(profile: TlsProfile, proxy: &str, no_redirect: bool) -> PoolKey {
+    fn pool_key(proxy: &str, no_redirect: bool) -> PoolKey {
         PoolKey {
-            profile,
             proxy: proxy.into(),
             no_redirect,
         }
     }
 
     #[test]
-    fn socks5h_proxy_key_builds_both_lanes() {
-        // socks5 被规范为 socks5h:两个后端都须能用该键建 client
+    fn socks5h_proxy_key_builds_client() {
+        // socks5 被规范为 socks5h:须能用该键建 client
         let client = UpstreamClient::new(Some("socks5://127.0.0.1:1080".into()));
         let key = client.resolve_proxy(None).unwrap();
         assert_eq!(key, "socks5h://127.0.0.1:1080");
-        for profile in [TlsProfile::Default, TlsProfile::Bun] {
-            for no_redirect in [false, true] {
-                client
-                    .client(&pool_key(profile, &key, no_redirect))
-                    .unwrap();
-            }
+        for no_redirect in [false, true] {
+            client.client(&pool_key(&key, no_redirect)).unwrap();
         }
-        assert_eq!(client.pooled_keys().len(), 4);
+        assert_eq!(client.pooled_keys().len(), 2);
     }
 
     #[test]
     fn drop_pooled_client_removes_only_that_key() {
         let client = UpstreamClient::new(Some("direct".into()));
-        let default = pool_key(TlsProfile::Default, "direct", false);
-        let bun = pool_key(TlsProfile::Bun, "direct", false);
-        client.client(&default).unwrap();
-        client.client(&bun).unwrap();
-        client.drop_pooled_client(&default);
-        assert_eq!(client.pooled_keys(), vec![bun.clone()]);
-        client.drop_pooled_client(&bun);
+        let follow = pool_key("direct", false);
+        let no_redirect = pool_key("direct", true);
+        client.client(&follow).unwrap();
+        client.client(&no_redirect).unwrap();
+        client.drop_pooled_client(&follow);
+        assert_eq!(client.pooled_keys(), vec![no_redirect.clone()]);
+        client.drop_pooled_client(&no_redirect);
         assert!(client.pooled_keys().is_empty());
     }
 
     #[test]
-    fn request_pool_key_follows_tls_policy_and_codex_identity() {
+    fn request_pool_key_follows_codex_identity() {
         const RELAY: &str = "https://relay.example/claude";
-        const OFFICIAL: &str = "https://api.anthropic.com";
         let client = UpstreamClient::new(Some("direct".into()));
         let body = serde_json::json!({});
         let uas = mock_user_agents();
         let plain = axum::http::HeaderMap::new();
         let mut codex = axum::http::HeaderMap::new();
         codex.insert("chatgpt-account-id", "acct".parse().unwrap());
-        let key = |base_url, protocol, tls_profile, extra| {
-            let mut req = UpstreamRequest::for_test(base_url, "k", protocol, &body, extra, &uas);
-            req.tls_profile = tls_profile;
-            client.pool_key(&req).unwrap()
-        };
-        let cases = [
-            (
-                RELAY,
-                Protocol::Claude,
-                None,
-                &plain,
-                TlsProfile::Default,
-                false,
-            ),
-            (
-                OFFICIAL,
-                Protocol::Claude,
-                None,
-                &plain,
-                TlsProfile::Bun,
-                false,
-            ),
-            (
-                RELAY,
-                Protocol::Claude,
-                Some(TlsProfile::Bun),
-                &plain,
-                TlsProfile::Bun,
-                false,
-            ),
-            (
-                OFFICIAL,
-                Protocol::Claude,
-                Some(TlsProfile::Default),
-                &plain,
-                TlsProfile::Default,
-                false,
-            ),
-            (
-                RELAY,
-                Protocol::OpenAiChat,
-                None,
-                &plain,
-                TlsProfile::Default,
-                false,
-            ),
-            (
-                RELAY,
-                Protocol::OpenAiResponses,
-                None,
-                &codex,
-                TlsProfile::Default,
-                true,
-            ),
-            (
-                RELAY,
-                Protocol::OpenAiResponses,
-                Some(TlsProfile::Bun),
-                &codex,
-                TlsProfile::Bun,
-                true,
-            ),
-        ];
-        for (base_url, protocol, tls_profile, extra, profile, no_redirect) in cases {
+        for (protocol, extra, no_redirect) in [
+            (Protocol::Claude, &plain, false),
+            (Protocol::OpenAiChat, &plain, false),
+            (Protocol::OpenAiResponses, &plain, false),
+            (Protocol::OpenAiResponses, &codex, true),
+        ] {
+            let req = UpstreamRequest::for_test(RELAY, "k", protocol, &body, extra, &uas);
             assert_eq!(
-                key(base_url, protocol, tls_profile, extra),
-                pool_key(profile, "direct", no_redirect),
-                "{base_url} {protocol:?} {tls_profile:?}"
+                client.pool_key(&req).unwrap(),
+                pool_key("direct", no_redirect),
+                "{protocol:?}"
             );
         }
     }
@@ -1367,8 +1273,8 @@ mod tests {
             };
             let client = UpstreamClient::new(Some("direct".into()));
             client.clients.lock().unwrap().insert(
-                pool_key(TlsProfile::Default, "direct", false),
-                HttpClient::Default(
+                pool_key("direct", false),
+                HttpClient(
                     reqwest::Client::builder()
                         .no_proxy()
                         .timeout(std::time::Duration::from_millis(100))
@@ -1422,16 +1328,11 @@ mod tests {
         }
     }
 
-    /// count_tokens 出口(两档位):stale 丢池后至多重试一次,池键按 provider `tls_profile`
+    /// count_tokens 出口:stale 丢池后至多重试一次
     #[tokio::test]
     async fn send_json_stale_connection_retries_at_most_once() {
         use tokio::io::AsyncReadExt;
-        for (profile, recover) in [
-            (TlsProfile::Bun, false),
-            (TlsProfile::Bun, true),
-            (TlsProfile::Default, false),
-            (TlsProfile::Default, true),
-        ] {
+        for recover in [false, true] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
@@ -1447,7 +1348,7 @@ mod tests {
             });
             let client = UpstreamClient::new(Some("direct".into()));
             let url = format!("http://{addr}/v1/messages/count_tokens");
-            let mut provider = ccextra_core::route::ProviderConfig::new(
+            let provider = ccextra_core::route::ProviderConfig::new(
                 "claude".into(),
                 Protocol::Claude,
                 vec![format!("http://{addr}")],
@@ -1456,7 +1357,6 @@ mod tests {
                 false,
                 Vec::new(),
             );
-            provider.tls_profile = Some(profile);
             let body = serde_json::json!({"model": "claude-sonnet-4-5", "messages": []});
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -1471,12 +1371,9 @@ mod tests {
             .await;
             server.abort();
             let result = result.expect("stale 重试必须有界完成");
-            assert_eq!(result.is_ok(), recover, "{profile:?}");
+            assert_eq!(result.is_ok(), recover);
             assert_eq!(*client.attempts.lock().unwrap(), vec![url; 2]);
-            assert_eq!(
-                client.pooled_keys(),
-                vec![pool_key(profile, "direct", false)]
-            );
+            assert_eq!(client.pooled_keys(), vec![pool_key("direct", false)]);
         }
     }
 
@@ -1598,7 +1495,7 @@ mod tests {
     #[test]
     fn test_client_caching() {
         let client = UpstreamClient::new(Some("direct".into()));
-        let key = pool_key(TlsProfile::Default, "direct", false);
+        let key = pool_key("direct", false);
         client.client(&key).unwrap();
         client.client(&key).unwrap();
         assert_eq!(
@@ -1609,18 +1506,14 @@ mod tests {
     }
 
     #[test]
-    fn test_pool_keyed_by_profile_proxy_and_redirect() {
+    fn test_pool_keyed_by_proxy_and_redirect() {
         let client = UpstreamClient::new(Some("direct".into()));
-        for profile in [TlsProfile::Default, TlsProfile::Bun] {
-            for proxy in ["direct", "http://proxy1:8080", "socks5h://proxy2:1080"] {
-                for no_redirect in [false, true] {
-                    client
-                        .client(&pool_key(profile, proxy, no_redirect))
-                        .unwrap();
-                }
+        for proxy in ["direct", "http://proxy1:8080", "socks5h://proxy2:1080"] {
+            for no_redirect in [false, true] {
+                client.client(&pool_key(proxy, no_redirect)).unwrap();
             }
         }
-        assert_eq!(client.pooled_keys().len(), 12);
+        assert_eq!(client.pooled_keys().len(), 6);
     }
 
     #[tokio::test]

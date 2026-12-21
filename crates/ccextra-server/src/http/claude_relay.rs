@@ -9,7 +9,7 @@ pub const CLAUDE_ACCEPT_ENCODING: &str = "gzip, deflate, br, zstd";
 ///
 /// 只剥身份 / Host / CL / hop-by-hop / 误带的 chatgpt-account-id / CT:
 /// Stainless、`anthropic-*`、入站 UA/Accept/AE 尽量原样。
-/// AE 缺省时补 [`CLAUDE_ACCEPT_ENCODING`](对齐 CLI/CPA);reqwest/wreq 已开
+/// AE 缺省时补 [`CLAUDE_ACCEPT_ENCODING`](对齐 CLI/CPA);reqwest 已开
 /// gzip/br/deflate/zstd 自动解压,与广告能力一致。
 /// CT 仍剥,由 upstream 统一写单条 `application/json`。
 ///

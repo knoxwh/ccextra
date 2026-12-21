@@ -314,7 +314,6 @@ pub(crate) struct PreparedMessageRequest {
     pub active_base_url: Option<String>,
     pub upstream_key: String,
     pub upstream_proxy: Option<String>,
-    pub upstream_tls_profile: Option<ccextra_core::route::TlsProfile>,
     /// 可刷新的 OAuth 订阅凭证;API key provider 为 None
     pub oauth_refresh: Option<OAuthRefreshTarget>,
     pub session_id: Option<String>,
@@ -614,7 +613,6 @@ pub(crate) async fn prepare_message_request(
         upstream_base_urls,
         mut upstream_key,
         upstream_proxy,
-        upstream_tls_profile,
         provider_prompt_cache_key,
         oauth_target,
     ) = {
@@ -640,7 +638,6 @@ pub(crate) async fn prepare_message_request(
             provider.base_urls().to_vec(),
             provider.key.clone(),
             provider.proxy_url.clone(),
-            provider.tls_profile,
             provider.prompt_cache_key,
             oauth_target,
         )
@@ -772,7 +769,6 @@ pub(crate) async fn prepare_message_request(
         active_base_url: None,
         upstream_key,
         upstream_proxy,
-        upstream_tls_profile,
         oauth_refresh,
         session_id: session_id.map(str::to_string),
         thread_id,
@@ -1403,7 +1399,6 @@ impl PreparedMessageRequest {
             base_url,
             api_key: &self.upstream_key,
             protocol: self.route.protocol,
-            tls_profile: self.upstream_tls_profile,
             provider_proxy: self.upstream_proxy.as_deref(),
             body_bytes: self.encoded_body.clone(),
             body: &self.body_json,
@@ -1824,7 +1819,6 @@ mod tests {
             active_base_url: None,
             upstream_key: "tok".into(),
             upstream_proxy: None,
-            upstream_tls_profile: None,
             oauth_refresh: None,
             session_id: None,
             thread_id: None,

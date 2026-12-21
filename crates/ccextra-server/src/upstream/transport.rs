@@ -1,5 +1,4 @@
-//! 上游传输层:两个后端共用的 client / 请求 / 响应类型,出站头 scrub、等响应头超时、死连接分类。
-//! reqwest 与 wreq 都基于 `http` 1.x,头与状态码类型直接互通;crate 差异只留在这里与 `backend/`。
+//! 上游传输层:reqwest client / 请求 / 响应类型,出站头 scrub、等响应头超时、死连接分类。
 
 use std::time::Duration;
 
@@ -7,12 +6,9 @@ use axum::http::header::{ACCEPT, CONTENT_TYPE, HeaderValue, USER_AGENT};
 use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
 
-/// 已构建的上游 client,变体即 TLS 档位(见 [`ccextra_core::route::TlsProfile`])。
+/// 已构建的上游 client(reqwest + rustls)。
 #[derive(Clone)]
-pub(crate) enum HttpClient {
-    Default(reqwest::Client),
-    Bun(wreq::Client),
-}
+pub(crate) struct HttpClient(pub(crate) reqwest::Client);
 
 /// 一次上游 POST:头按调用方给的原样发出(通用路径先经 [`send`] scrub)。
 pub(crate) struct OutboundRequest {
@@ -39,33 +35,17 @@ impl HttpClient {
         req: OutboundRequest,
         wait: Duration,
     ) -> Result<UpstreamBody, ExecuteError> {
-        match self {
-            Self::Default(client) => {
-                let mut built = client
-                    .post(req.url.as_str())
-                    .body(req.body)
-                    .build()
-                    .map_err(|e| ExecuteError::Build(e.into()))?;
-                *built.headers_mut() = req.headers;
-                match tokio::time::timeout(wait, client.execute(built)).await {
-                    Ok(Ok(resp)) => Ok(UpstreamBody::Default(resp)),
-                    Ok(Err(e)) => Err(ExecuteError::Transport(e.into())),
-                    Err(_) => Err(ExecuteError::HeaderTimeout),
-                }
-            }
-            Self::Bun(client) => {
-                let mut built = client
-                    .post(req.url.as_str())
-                    .body(req.body)
-                    .build()
-                    .map_err(|e| ExecuteError::Build(e.into()))?;
-                *built.headers_mut() = req.headers;
-                match tokio::time::timeout(wait, client.execute(built)).await {
-                    Ok(Ok(resp)) => Ok(UpstreamBody::Bun(resp)),
-                    Ok(Err(e)) => Err(ExecuteError::Transport(e.into())),
-                    Err(_) => Err(ExecuteError::HeaderTimeout),
-                }
-            }
+        let client = &self.0;
+        let mut built = client
+            .post(req.url.as_str())
+            .body(req.body)
+            .build()
+            .map_err(|e| ExecuteError::Build(e.into()))?;
+        *built.headers_mut() = req.headers;
+        match tokio::time::timeout(wait, client.execute(built)).await {
+            Ok(Ok(resp)) => Ok(UpstreamBody(resp)),
+            Ok(Err(e)) => Err(ExecuteError::Transport(e.into())),
+            Err(_) => Err(ExecuteError::HeaderTimeout),
         }
     }
 }
@@ -102,46 +82,32 @@ impl From<UpstreamBody> for UpstreamResponse {
     }
 }
 
-/// 上游响应体,变体对应发出它的后端。
+/// 上游响应体(reqwest)。
 #[derive(Debug)]
-pub enum UpstreamBody {
-    Default(reqwest::Response),
-    Bun(wreq::Response),
-}
+pub struct UpstreamBody(pub(crate) reqwest::Response);
 
 impl UpstreamBody {
     pub fn status(&self) -> StatusCode {
-        match self {
-            Self::Default(r) => r.status(),
-            Self::Bun(r) => r.status(),
-        }
+        self.0.status()
     }
 
     pub fn headers(&self) -> &HeaderMap {
-        match self {
-            Self::Default(r) => r.headers(),
-            Self::Bun(r) => r.headers(),
-        }
+        self.0.headers()
     }
 
     pub fn bytes_stream(
         self,
     ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<Bytes, std::io::Error>> + Send>> {
         use futures::StreamExt;
-        match self {
-            Self::Default(r) => Box::pin(
-                r.bytes_stream()
-                    .map(|item| item.map_err(std::io::Error::other)),
-            ),
-            Self::Bun(r) => Box::pin(
-                r.bytes_stream()
-                    .map(|item| item.map_err(std::io::Error::other)),
-            ),
-        }
+        Box::pin(
+            self.0
+                .bytes_stream()
+                .map(|item| item.map_err(std::io::Error::other)),
+        )
     }
 }
 
-/// 出站头 scrub(两个档位共用):去掉 append 叠头/客户端默认多余头,保留鉴权与协议必需头。
+/// 出站头 scrub:去掉 append 叠头/客户端默认多余头,保留鉴权与协议必需头。
 ///
 /// - `Content-Type`:请求构建是 append;透传+显式声明会双头,一律折叠为单一
 ///   `application/json`(本路径 body 均为 JSON;有意丢掉 charset 等参数,与上游显式声明对齐)。
@@ -173,25 +139,13 @@ fn scrub_outbound_headers(headers: &mut HeaderMap) {
 
 /// 连接失效:立即额外尝试一次,不耗 3s 重试预算。
 /// send()/等响应头 SEND_TIMEOUT 不走这里,避免真慢被放大成双倍空等。
-/// 普通建连失败/建连超时(reqwest/wreq is_timeout)不是死连接:不得进入内部
+/// 普通建连失败/建连超时(reqwest is_timeout)不是死连接:不得进入内部
 /// 快速重试(否则单 URL 建连超时被放大成约 20s),交给外层 URL fallback。
 pub(super) fn is_stale_connection(err: &anyhow::Error) -> bool {
-    let (is_connect, is_timeout) = if let Some(e) = err.downcast_ref::<reqwest::Error>() {
-        (e.is_connect(), e.is_timeout())
-    } else if let Some(e) = err.downcast_ref::<wreq::Error>() {
-        (e.is_connect(), e.is_timeout())
-    } else {
-        (false, false)
+    let (is_connect, is_timeout) = match err.downcast_ref::<reqwest::Error>() {
+        Some(e) => (e.is_connect(), e.is_timeout()),
+        None => (false, false),
     };
-    // wreq 提供显式 connection-reset 标志时,即使 Display 不含 "reset" 也按 stale 处理
-    // (仍受 connect/timeout 优先否决约束)。
-    if !is_connect
-        && !is_timeout
-        && let Some(e) = err.downcast_ref::<wreq::Error>()
-        && e.is_connection_reset()
-    {
-        return true;
-    }
     stale_by_classification(is_connect, is_timeout, err)
 }
 

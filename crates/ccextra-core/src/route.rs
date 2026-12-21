@@ -14,16 +14,6 @@ pub enum Protocol {
     Gemini,
 }
 
-/// 出站 TLS 档位:决定上游连接用哪套 TLS 栈与 ClientHello。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TlsProfile {
-    /// reqwest + rustls,ALPN 优先 h2、回落 HTTP/1.1
-    Default,
-    /// 复刻 Claude Code (Bun / BoringSSL) ClientHello,仅 HTTP/1.1
-    Bun,
-}
-
 #[derive(Debug, Clone)]
 pub struct RouteDecision {
     /// provider 名(日志 / unfit 登记等);name 允许重复,取配置请用 [`RouteDecision::provider_config`]
@@ -84,10 +74,6 @@ pub struct ProviderConfig {
     /// 仅 openai_chat / openai_responses 生效)
     #[serde(default)]
     pub prompt_cache_key: bool,
-    /// 出站 TLS 档位;缺省自动:指向 api.anthropic.com 的
-    /// `protocol: claude` 走 `bun`,其余 `default`。显式值优先
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls_profile: Option<TlsProfile>,
     pub models: Vec<ModelConfig>,
     /// 额外元数据(如 OAuth provider 的 credential_path / provider_type)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,7 +98,6 @@ impl ProviderConfig {
             key,
             proxy_url,
             prompt_cache_key,
-            tls_profile: None,
             models,
             metadata: None,
         }
@@ -568,29 +553,6 @@ models:
 "#;
         let providers: Vec<ProviderConfig> = yaml_serde::from_str(yaml).unwrap();
         validate_providers(&providers).unwrap();
-    }
-
-    #[test]
-    fn test_tls_profile_serde_is_optional_and_snake_case() {
-        let parse = |extra: &str| {
-            yaml_serde::from_str::<ProviderConfig>(&format!(
-                "name: p\nprotocol: claude\nbase_url: https://example.com\nkey: k\nmodels: []\n{extra}"
-            ))
-        };
-        assert_eq!(parse("").unwrap().tls_profile, None);
-        assert_eq!(
-            parse("tls_profile: bun").unwrap().tls_profile,
-            Some(TlsProfile::Bun)
-        );
-        assert_eq!(
-            parse("tls_profile: default").unwrap().tls_profile,
-            Some(TlsProfile::Default)
-        );
-        assert!(parse("tls_profile: boringssl").is_err());
-        assert!(parse("tls_profile: Bun").is_err(), "取值区分大小写");
-        // 缺省不回写,旧配置序列化形态不变
-        let yaml = yaml_serde::to_string(&parse("").unwrap()).unwrap();
-        assert!(!yaml.contains("tls_profile"), "{yaml}");
     }
 
     #[test]
