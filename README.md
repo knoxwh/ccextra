@@ -30,7 +30,6 @@ ccextra sits between Claude Code (or any Anthropic Messages client) and your mod
 | **Request stabilization** | Normalizes tools, schemas and history to reduce incidental drift between turns, which helps upstream prompt caching (the actual hit rate still depends on the upstream). |
 | **Capability adaptation** | Converts messages, tools and images per protocol; `models.json` clamps reasoning effort to what each model supports. |
 | **OAuth providers** | xAI Grok and Codex: credential login, loading and refresh. |
-| **TLS profiles** | `anthropic_official` and `protocol: claude` to `api.anthropic.com` use the Bun profile (wreq/BoringSSL, Claude Code ClientHello, HTTP/1.1). Everything else, including third-party Claude relays, uses the default profile (reqwest/rustls, h2 or HTTP/1.1). Override per provider with `tls_profile`. |
 | **Hot reload** | Saving `config.yaml` / `models.json`, or calling `POST /reload`, publishes a new config atomically. In-flight requests keep the old snapshot. |
 
 ## Architecture
@@ -54,26 +53,8 @@ Inbound requests are always Anthropic-shaped, and every response is converted ba
 | `openai_chat` | Chat Completions | Messages, tools and images; Kimi thinking parameters and temperature constraints |
 | `openai_responses` | Responses | `instructions` + `input`; reasoning replay, search-domain filtering |
 | `gemini` | Gemini GenerateContent | Content blocks, tool results, schemas |
-| `anthropic_official` | Anthropic Messages (official subscription) | Verbatim passthrough of the client's `Authorization` and request bytes; `alias == name`; no conversion, no rebuilt errors, no keepalive; `https://api.anthropic.com` only |
 
 > **OAuth-backed providers**: xAI Grok and Codex are exposed as `openai_responses` providers. Codex requests automatically carry `Chatgpt-Account-Id` and use zstd request bodies, matching the official CLI.
-
-<details>
-<summary>Official Anthropic subscription passthrough (<code>anthropic_official</code>)</summary>
-
-This lets Claude Code reach Anthropic through ccextra while still using its own subscription login. ccextra never stores or refreshes subscription credentials; it forwards the client's `Authorization` header verbatim to `api.anthropic.com`.
-
-- **Run it as a separate instance**: e.g. on `127.0.0.1:8223`, with no `secret_key` and no `payload`, containing only this provider. A template is in [scripts/official/config.yaml.example](scripts/official/config.yaml.example). With `official_instance: on` in the main `config.yaml`, `./service.sh` creates and manages this instance for you (see [Running as a service](#running-as-a-service-macos)). An instance that has `secret_key` set authenticates first and rejects any key starting with `sk-ant-` with 401.
-- **Claude Code side**: set only `ANTHROPIC_BASE_URL=http://127.0.0.1:8223`. Do not set `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` or `apiKeyHelper`, otherwise the `Authorization` header is no longer the subscription login. A missing or blank `Authorization` gets a local 401; `x-api-key` is not forwarded.
-- **Config rules** (checked at startup and on reload): `key` must be empty; `base_url` must be exactly `https://api.anthropic.com` (port empty or 443, no path, query, fragment or userinfo); no `metadata`; every model has `alias == name`, so `model` is never rewritten.
-- **`claude-*` wildcard**: allowed only for `anthropic_official`, at most one per provider, must start with `claude-` and end with a single `*`. Exact entries win; other `claude-…` names hit the wildcard and are forwarded as-is; `claude-`, `claude-*` and `claude-**` return 404. `/v1/models` does not list wildcard entries.
-- **Verbatim request**: the body is forwarded as raw bytes (no normalization, payload overrides, effort clamping or system sanitizing). Headers are forwarded as-is, including `Accept-Encoding`, except hop-by-hop headers, `host`, `content-length`, `x-api-key` and `x-ccextra-key`. `Content-Type` defaults to `application/json` only when missing. No beta flags or User-Agent are added.
-- **Outbound TLS**: always the Bun profile (wreq/BoringSSL, Claude Code ClientHello, HTTP/1.1 only), pool key `(Bun, proxy, no redirect)`; `tls_profile: default` is rejected.
-- **Verbatim response**: upstream status, headers (minus hop-by-hop and `set-cookie`), error bodies and SSE bytes are returned unchanged: no `: keepalive`, no rebuilt errors, no synthetic `timeout_error` / `message_stop`, no 180s idle timeout.
-- **No retries**: redirects are not followed; no retry, credential refresh or `base_url` rotation. Local errors: connect failure → 502; response-header timeout → 408 (streaming 60s, non-streaming 600s, `count_tokens` 60s); a non-`identity` inbound `Content-Encoding` → 415.
-- `count_tokens` is passed through the same way; `logging.request_body` does not apply to this path.
-
-</details>
 
 ## Quick start
 
@@ -150,26 +131,24 @@ Any other Anthropic Messages client can connect the same way: point its base URL
 The repo ships shell helpers that run `./ccextra` under a per-user LaunchAgent, so it keeps running after you close the terminal.
 
 ```bash
-./service.sh start      # start (or keep running) the main instance on 8222
+./service.sh start      # start (or keep running) the instance on 8222
 ./service.sh stop
 ./service.sh restart
 ./service.sh status
-./service.sh official-init   # prepare the 8223 official-passthrough directory only
 ```
 
 | Script | Role |
 | :--- | :--- |
 | `build.sh` | `cargo build --release --locked`, then copies the binary to `./ccextra` (does not touch the running service) |
-| `deploy.sh` | Build, stop the main instance, then `service.sh start` |
-| `start.sh` / `stop.sh` / `restart.sh` | Manage the main 8222 instance only |
-| `service.sh` | Unified entry: always manages 8222, plus the optional 8223 instance |
+| `deploy.sh` | Build, stop the instance, then `service.sh start` |
+| `start.sh` / `stop.sh` / `restart.sh` | Manage the 8222 instance |
+| `service.sh` | Unified entry for the 8222 instance |
 
 How it behaves:
 
 - **No autostart at login.** The plist is installed under `~/Library/Application Support/ccextra/launchd/`, not `~/Library/LaunchAgents`, so you start it by hand with `./service.sh start`. `KeepAlive={SuccessfulExit=false}` restarts it only after a crash or non-zero exit. The LaunchAgent labels are defined in `start.sh` and `service.sh`.
 - **Starter agent.** A `launchctl bootstrap` run from inside a GUI terminal app attaches the service to that app, so quitting the app would kill it. To avoid this, `scripts/macos/install-starter.sh` installs a small relay LaunchAgent in `~/Library/LaunchAgents/` (`RunAtLoad=false`, no KeepAlive, so it never runs at login) whose only job is to bootstrap the real service. After moving the repo, rerun `./service.sh start` to reinstall it. If macOS reports the service or starter as disabled (e.g. switched off in Login Items), the script stops and prints the `launchctl enable` command to run; it never re-enables anything on its own.
 - **Logs** live in `logs/`: `ccextra.launchd.log` (stdout + stderr) and `ccextra.starter.log`, folded into dated files (`*.YYYY-MM-DD.log`) on each start.
-- **Official passthrough instance.** The top-level `official_instance: on|off` in `config.yaml` (default `off`) is read only by `service.sh`. When `on`, `start`/`restart` also run `official-init` and start a second instance on `127.0.0.1:8223` from `../ccextra-official` (override with `CCEXTRA_OFFICIAL_DIR`). That directory is a disposable runtime directory: `official-init` creates it and `logs/`, keeps its binary in sync with `./ccextra`, and generates a missing `config.yaml` from [scripts/official/config.yaml.example](scripts/official/config.yaml.example) (mode 0600, `proxy_url` copied from the main `server.proxy_url`, never overwritten). When `off`, the 8223 instance is stopped and its plists removed. Details: [scripts/official/README.md](scripts/official/README.md).
 
 On other platforms, run the binary directly or under your own process manager.
 
@@ -179,16 +158,14 @@ All fields are documented in [config.example.yaml](config.example.yaml). The mos
 
 | Field | Notes |
 | :--- | :--- |
-| `models[].alias` | Inbound model name. Must be unique across providers and must not collide with another model's `name`. `anthropic_official` requires `alias == name`. |
+| `models[].alias` | Inbound model name. Must be unique across providers and must not collide with another model's `name`. |
 | provider `base_url` | A single URL or an array of fallback URLs (tried in order on network errors, 429 and 5xx) |
-| provider `key` | Required and non-blank for every protocol except `anthropic_official`, where it must be empty |
+| provider `key` | Required and non-blank |
 | `server.proxy_url` / provider `proxy_url` | The provider value overrides the server value; one of them is required. `"direct"` / `"none"` means no proxy; `http`, `https` and `socks5h` are supported (`socks5` is rewritten to `socks5h`). Missing, empty or invalid values fail startup and reload. |
 | `secret_key` | Local entry auth for `/v1/*`. Bcrypt-hashed on load. Clients send it as `x-api-key` or `Authorization: Bearer`. The plaintext must not start with `sk-ant-`. |
 | `payload` | Glob-matched overrides for top-level request parameters, optionally scoped to a `protocol` |
-| `tls_profile` | Optional provider TLS profile: `bun` (Claude Code ClientHello, HTTP/1.1) or `default` (reqwest/rustls, h2 allowed). Unset: `anthropic_official` and `protocol: claude` to `https://api.anthropic.com` (port empty or 443, any case) use `bun`; subdomains and look-alike hosts do not count; everything else uses `default`. `anthropic_official` accepts only unset or `bun` |
 | `prompt_cache_key` | Provider switch for `openai_chat` / `openai_responses`: injects the Claude Code session ID as `prompt_cache_key`; never overwrites a non-empty value |
 | `models_file` | Reasoning-level table, default `models.json` next to the config. Missing file = no clamping. |
-| `official_instance` | `on` / `off` (default `off`). Read only by `service.sh`; has no effect on the running process. Run `./service.sh start` or `restart` after changing it. |
 | `xai_auth_dir` / `codex_auth_dir` | OAuth credential directories; default `.cache/<provider>` next to the config file |
 
 <details>
@@ -206,7 +183,7 @@ All fields are documented in [config.example.yaml](config.example.yaml). The mos
 | Endpoint | Auth | Purpose |
 | :--- | :---: | :--- |
 | `POST /v1/messages` | \* | Anthropic Messages → JSON / SSE |
-| `POST /v1/messages/count_tokens` | \* | Claude upstreams return the upstream count; `anthropic_official` is passed through; others use recorded session usage (0 on miss) |
+| `POST /v1/messages/count_tokens` | \* | Claude upstreams return the upstream count; others use recorded session usage (0 on miss) |
 | `GET /v1/models` | \* | Model list in Anthropic format |
 | `GET /health` | — | Returns `ok` (does not probe upstreams) |
 | `POST /reload` | — | Validate and publish the config (same path as the file watcher) |
@@ -221,7 +198,7 @@ curl -X POST http://127.0.0.1:8222/reload
 <details>
 <summary>Request pipeline and limits</summary>
 
-Pipeline: auth → route → normalize → protocol conversion → payload override → upstream. `anthropic_official` is forwarded verbatim right after routing and skips the rest.
+Pipeline: auth → route → normalize → protocol conversion → payload override → upstream.
 
 - **Compatibility**: OpenAI paths strip `required: null`; Chat maps schema-position `true` to `{}`; Gemini fills in `type: object`; blocked-content codes map to `refusal`.
 - **Streaming**: Claude bodies are passed through; other protocols are converted to Anthropic SSE with a 10s `: keepalive`.
@@ -257,7 +234,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 | Crate | Responsibility |
 | :--- | :--- |
 | `ccextra-cli` | CLI, startup, config loading and file watching |
-| `ccextra-server` | HTTP server, OAuth, SSE, upstream client and TLS profiles |
+| `ccextra-server` | HTTP server, OAuth, SSE, upstream client |
 | `ccextra-core` | IO-free logic: routing, normalization, protocol conversion, reasoning table |
 
 Design notes: [docs/design.md](docs/design.md) · Glossary: [docs/glossary.md](docs/glossary.md)

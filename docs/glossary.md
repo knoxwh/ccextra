@@ -8,8 +8,6 @@
 | --- | --- |
 | Anthropic Messages | ccextra 的入站与出口形状，主端点为 `/v1/messages`。 |
 | `claude` | 上游 Anthropic Messages 协议。 |
-| `anthropic_official` | 官方 Anthropic 订阅透传：把客户端 `Authorization` 与请求原始字节原样转给 `https://api.anthropic.com`，上游状态、头、错误体与 SSE 原样回传；要求 `key` 为空、`alias == name`，不转换、不重试、不刷新凭证。 |
-| `official_instance` | 主实例 `config.yaml` 顶层开关（`on`/`off`，缺省 off）。只由 `service.sh` 读取，决定是否同时管理 8223 官方透传独立实例；不改变主进程行为。 |
 | `openai_chat` | OpenAI Chat Completions 协议，端点为 `/chat/completions`。 |
 | `openai_responses` | OpenAI Responses 协议，端点为 `/responses`。 |
 | `gemini` | Google Gemini GenerateContent 协议。 |
@@ -26,9 +24,6 @@ xAI Grok 与 Codex 不是独立 protocol。它们使用 OAuth 凭证动态创建
 
 **model alias**
 客户端发送的模型名。路由先按 alias 匹配，再按真实上游模型名匹配。alias 全局唯一（跨 provider 与同 provider 内）；可等于其他模型的 `name`（自身 alias==name 亦允许），入站优先命中 alias。静态配置冲突 → 启动/`/reload` 失败；动态注入冲突 → 丢弃该动态模型。
-
-**通配条目**
-`anthropic_official` provider 中 alias 与 name 相同、以 `claude-` 开头且只有末尾一个 `*` 的模型条目（如 `claude-*`），每个 provider 至多一条。只在精确匹配（alias、name）全部未命中后参与路由；入站名去掉前缀后须非空且不含 `*`，上游模型名即入站原值。`/v1/models` 不列出；其他协议配置通配条目会校验失败。
 
 **upstream model**
 实际写入上游请求 `model` 的名称，可与 alias 不同。
@@ -88,10 +83,7 @@ OpenAI Chat 或 Responses 的 provider 级缓存桶标识。来自 Claude Code �
 ## 运行时术语
 
 **UpstreamClient**
-上游发送器：一条请求构建路径，一张池表按 `PoolKey (TLS 档位, 代理, no_redirect)` 缓存 `HttpClient`（Default = reqwest/rustls，可 h2；Bun = wreq/BoringSSL 复刻 Claude Code ClientHello，仅 HTTP/1.1）。档位见 **TlsProfile**；官方透传固定 (Bun, 代理, true)、禁重定向、无总超时。它选择协议端点、认证、User-Agent、Grok 会话头和流式头。Responses 序列化时先发顶层 `model`、`stream` 和已有 `service_tier`，供网关在大 input 到达前路由；其余键序与值不变。
-
-**TlsProfile（TLS 档位）**
-provider 可选字段 `tls_profile: bun | default`。缺省：`anthropic_official` 恒 bun；`protocol: claude` 且 base_url 为 `https://api.anthropic.com`（端口空或 443，主机大小写不敏感）走 bun；其余 default。显式值优先，官方透传只能缺省或 bun。
+上游发送器：一条请求构建路径，一张池表按 `PoolKey (代理, no_redirect)` 缓存 reqwest + rustls 的 `HttpClient`（ALPN 优先 h2、回落 HTTP/1.1）。`no_redirect` 仅 Codex 订阅（`chatgpt-account-id`）为 true。它选择协议端点、认证、User-Agent、Grok 会话头和流式头。Responses 序列化时先发顶层 `model`、`stream` 和已有 `service_tier`，供网关在大 input 到达前路由；其余键序与值不变。
 
 **Grok CLI 身份**
 Grok Chat/Responses 请求使用 `x-grok-client-identifier: grok-pager`、`x-grok-client-mode: interactive` 与 `grok-pager/{version} grok-shell/{version} ({os}; {arch})`。版本默认 `1.0.46`，可由 `user_agents.grok_version` 覆盖；`x-authenticateresponse: authenticate-response` 仅官方 `cli-chat-proxy.grok.com` 添加，不用于普通 API 或其他模型/协议。
@@ -109,7 +101,7 @@ messages 路径不做本地退避：429/5xx（含 52x）与网络错误在同轮
 将 OpenAI 或 Gemini 风格 SSE 转成 Anthropic `message_start`、content block、delta 和终态事件的状态机。终态后忽略后续上游事件。
 
 **keepalive**
-流式输出空闲 10 秒后发送的 `: keepalive\n\n` SSE 注释，防止中间网络层关闭空闲连接。上游流本身另有 180s chunk idle（当前服务设置）；超时发 Anthropic error，不是心跳。首帧预读阶段跳过心跳帧，不当作首帧成功。`anthropic_official` 例外：响应字节原样回传，不插心跳、不设 180s 空闲超时。
+流式输出空闲 10 秒后发送的 `: keepalive\n\n` SSE 注释，防止中间网络层关闭空闲连接。上游流本身另有 180s chunk idle（当前服务设置）；超时发 Anthropic error，不是心跳。首帧预读阶段跳过心跳帧，不当作首帧成功。
 
 **reasoning replay**
 Responses 上游不保留完整会话时，服务端按模型和会话保存兼容 reasoning 回合，并在下一请求锚定插入。仅可安全回放的内容会进入请求。
@@ -140,7 +132,7 @@ Gemini 函数调用模式。任一工具带 `strict: true` 且 tool_choice 为 a
 包含 providers、payload 和运行时配置的不可变 `Arc`。请求入口一次获取，发布只在短暂写锁内替换。reload 按当前配置重新扫描凭证目录，不从旧快照恢复动态 provider。
 
 **诊断落盘**
-`logging.request_body: true` 时保存最终出站请求，便于检查缓存和转换问题；敏感入站认证头会脱敏；`anthropic_official` 路径不生效。
+`logging.request_body: true` 时保存最终出站请求，便于检查缓存和转换问题；敏感入站认证头会脱敏。
 
 **fail-open**
 归一化不能安全处理某项数据时，优先保留可发送的原始语义，而非因缓存优化阻断请求。

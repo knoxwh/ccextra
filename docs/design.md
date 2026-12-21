@@ -11,11 +11,10 @@ ccextra 将 Anthropic Messages 入口接到不同上游协议，同时尽量保�
 - `ccextra-core`：纯逻辑。负责路由、归一化、会话派生、thinking 映射和协议转换；不依赖 `tokio`、`reqwest` 或文件系统。reasoning 注册表由调用方传入，core 只解析字符串。
   - `convert/`：协议请求体转换（含 `to_openai_responses/` 专用子模块：`instructions`、`messages`、`reasoning`、`schema`）。
 - `ccextra-server`：HTTP、上游请求、SSE、OAuth provider 运行时注入和响应状态机。
-  - `http/`：请求处理与路由装配（`handlers/`、`auth`、`retry`、`claude_relay`、`official`、`error`、`unfit`、`session_tokens`、`access_log`）。
+  - `http/`：请求处理与路由装配（`handlers/`、`auth`、`retry`、`claude_relay`、`error`、`unfit`、`session_tokens`、`access_log`）。
   - `sse/`：响应流状态机（含 `responses/` 专用子模块：`state_machine`、`function_call`、`thinking`、`compensations`、`web_search`）。
   - `codex/`、`xai/`：两类 OAuth 订阅，各含 `credential`/`store`/`oauth`/`refresh`/`login`/`provider` 等模块；共用的凭证写回、刷新锁、刷新错误分类、阻塞读写与登录辅助在 `oauth_common`。
-  - `claude_tls_fp/`：Claude Code (Bun) ClientHello 采样档案（常量、JA3/JA4 工具），只含数据，不建 client。
-  - `upstream/`：上游 HTTP 客户端。`mod.rs` 一条请求构建路径（URL 轮转、请求体编码/压缩、协议头、池键与 stale 重试）；`policy.rs` 选 TLS 档位；`transport.rs` 出站头 scrub、带响应头等待的发送、`HttpClient`/`UpstreamBody` 两后端统一类型与 stale 判定；`backend/default.rs` reqwest + rustls（含 OAuth 控制面 client）；`backend/bun.rs` wreq + BoringSSL 复刻 Bun ClientHello。
+  - `upstream/`：上游 HTTP 客户端。`mod.rs` 一条请求构建路径（URL 轮转、请求体编码/压缩、协议头、池键与 stale 重试）；`transport.rs` 出站头 scrub、带响应头等待的发送与 stale 判定；`backend/` reqwest + rustls（含 OAuth 控制面 client）。
 - `ccextra-cli`：命令行、YAML 配置加载、日志初始化和进程启动。用户 `models.json` 在此读取。
 
 这种分层使转换规则可用单元测试验证，网络和锁生命周期集中在 server。
@@ -25,8 +24,8 @@ ccextra 将 Anthropic Messages 入口接到不同上游协议，同时尽量保�
 | 端点 | 行为 |
 | --- | --- |
 | `POST /v1/messages` | 认证、路由、转换并返回 Anthropic 响应。 |
-| `POST /v1/messages/count_tokens` | Claude 路径转发精确请求；`anthropic_official` 原样透传（见“官方订阅透传”）；其他路径返回该会话上轮响应记录的输入 token 数，未命中返回 0。Chat/Responses/Gemini 从原始 SSE 提取正数输入用量并写回会话缓存；不记录转换后的占位值，缺字段或零值保留旧值。 |
-| `GET /v1/models` | 汇总 provider alias，返回 Anthropic 模型清单；alias 含 `*` 的通配条目不列出。 |
+| `POST /v1/messages/count_tokens` | Claude 路径转发精确请求；其他路径返回该会话上轮响应记录的输入 token 数，未命中返回 0。Chat/Responses/Gemini 从原始 SSE 提取正数输入用量并写回会话缓存；不记录转换后的占位值，缺字段或零值保留旧值。 |
+| `GET /v1/models` | 汇总 provider alias，返回 Anthropic 模型清单。 |
 | `GET /health` | 固定返回 `ok`。 |
 | 保存 `config.yaml` / `models.json` 或 `POST /reload` | 重新读取运行时配置（文件监视与 HTTP 共用发布路径）。 |
 
@@ -44,40 +43,13 @@ ccextra 将 Anthropic Messages 入口接到不同上游协议，同时尽量保�
 8. 选择 URL、代理、认证头和 User-Agent，发送上游请求并处理重试。
 9. 直通或转换流式 SSE；非流响应也恢复为 Anthropic 形状。
 
-配置含 `anthropic_official` provider 时，认证后、读 body 前先做 415 检查，读 body 后用轻量探针取 `model` 并路由；命中官方即原样转发，跳过 3-9 步，见“官方订阅透传”。
-
 ## 路由与配置
 
-`alias` 优先匹配；上游真实模型名是回退匹配，便于 `count_tokens` 等辅助请求。重复 alias（跨 provider 或同 provider 内）在启动或重载校验时失败；provider `name` 可重复，路由结果携带命中 provider 的下标，不按名二次查找。`base_url` 支持列表：messages 路径遇网络错误、429 或 5xx（含 Cloudflare 52x）在同轮内立即切换后续地址，耗尽后快速失败，不做本地退避（退避交客户端，`Retry-After` 透传）；OAuth/token refresh 的 5xx 可重试退避（Codex / xAI）属于凭证层，不参与 messages URL 轮转。provider 代理优先于全局代理；生效代理必须显式配置（对齐 CPA `proxyutil.Parse` 的报错语义）：仅 `direct`/`none`（忽略大小写与首尾空白）表示直连，`http`/`https`/`socks5h` 原样使用，`socks5` 改写为 `socks5h`（reqwest/wreq 的 `socks5` 在本地解析 DNS），缺失、空值或其他值均为配置错误，启动失败、`/reload` 失败并保留旧快照；任何路径都不读取环境变量或系统代理。xAI/Codex 动态 provider 沿用 `server.proxy_url`：任一凭证目录有启用凭证时，启动与 `/reload` 在加载凭证前先校验全局代理，避免 token 刷新失败被逐个告警跳过。OAuth 登录/刷新命令同样使用配置的代理，配置读取失败或代理缺失时明确报错。
+`alias` 优先匹配；上游真实模型名是回退匹配，便于 `count_tokens` 等辅助请求。重复 alias（跨 provider 或同 provider 内）在启动或重载校验时失败；provider `name` 可重复，路由结果携带命中 provider 的下标，不按名二次查找。`base_url` 支持列表：messages 路径遇网络错误、429 或 5xx（含 Cloudflare 52x）在同轮内立即切换后续地址，耗尽后快速失败，不做本地退避（退避交客户端，`Retry-After` 透传）；OAuth/token refresh 的 5xx 可重试退避（Codex / xAI）属于凭证层，不参与 messages URL 轮转。provider 代理优先于全局代理；生效代理必须显式配置（对齐 CPA `proxyutil.Parse` 的报错语义）：仅 `direct`/`none`（忽略大小写与首尾空白）表示直连，`http`/`https`/`socks5h` 原样使用，`socks5` 改写为 `socks5h`（reqwest 的 `socks5` 在本地解析 DNS），缺失、空值或其他值均为配置错误，启动失败、`/reload` 失败并保留旧快照；任何路径都不读取环境变量或系统代理。xAI/Codex 动态 provider 沿用 `server.proxy_url`：任一凭证目录有启用凭证时，启动与 `/reload` 在加载凭证前先校验全局代理，避免 token 刷新失败被逐个告警跳过。OAuth 登录/刷新命令同样使用配置的代理，配置读取失败或代理缺失时明确报错。
 
-配置重载替换 providers、payload、normalize、认证、全局 HTTP client、User-Agent 和 reasoning 注册表。`logging.level` 在启动时创建 `EnvFilter`，因此不能热改。顶层 `official_instance`（`on`/`off` 或 bool，缺省 off，其他值解析失败）只是给 `service.sh` 读取的标记，决定是否同时启停 8223 官方透传实例（独立 LaunchAgent `io.github.knoxwh.ccextra-official`，on 时先 `official-init` 再安装 plist 到 `~/Library/Application Support/ccextra/launchd/`（不在 LaunchAgents，登录不自启，KeepAlive 只拉回异常退出）并在 bootstrap 时按日滚动日志，二进制变化时 kickstart、plist 变化时先 bootout 再 bootstrap；off 时 bootout 并移除）。8222（`start.sh`）与 8223（`service.sh`）在服务未加载时都不在终端进程里直接 `launchctl bootstrap`：GUI App（Ghostty、Terminal 等）内执行的 bootstrap 会让服务归属该 App，App 退出时 loginwindow 强退会连带移除服务且 KeepAlive 不拉回；改由 `scripts/macos/install-starter.sh` 安装并加载 `~/Library/LaunchAgents/` 下的中转 job（`io.github.knoxwh.ccextra-starter` / `io.github.knoxwh.ccextra-official-starter`，`RunAtLoad=false`、无 KeepAlive，登录只加载不运行，程序为仓库内 `scripts/macos/ccextra-starter`（8222/8223 共用，登录项显示为 ccextra-starter），只执行 `launchctl bootstrap gui/<UID> <目标 plist>`，输出写各自 `logs/ccextra.starter.log`，每次启动前按日并入 `ccextra.starter.YYYY-MM-DD.log`），再 `launchctl kickstart` 它；starter 被禁用时报错提示 `launchctl enable`，不自动 enable；off 时同时 bootout 并删除 8223 的 starter plist。运行目录（默认 `../ccextra-official`）可删后重建：`official-init`（不启停进程）补建目录与 `logs/`，二进制与仓库根 `./ccextra` 不同即临时文件 + rename 替换，`config.yaml` 缺失时由 `scripts/official/config.yaml.example` 生成（0600，`proxy_url` 取主实例 `server.proxy_url`，已存在不覆盖）；本进程不使用它，`/reload` 发现值相对上次变化时打一次 INFO 提示执行 `./service.sh start` 或 `restart`。
+配置重载替换 providers、payload、normalize、认证、全局 HTTP client、User-Agent 和 reasoning 注册表。`logging.level` 在启动时创建 `EnvFilter`，因此不能热改。8222 在服务未加载时不在终端进程里直接 `launchctl bootstrap`：GUI App（Ghostty、Terminal 等）内执行的 bootstrap 会让服务归属该 App，App 退出时 loginwindow 强退会连带移除服务且 KeepAlive 不拉回；改由 `scripts/macos/install-starter.sh` 安装并加载 `~/Library/LaunchAgents/` 下的中转 job（`io.github.knoxwh.ccextra-starter`，`RunAtLoad=false`、无 KeepAlive，登录只加载不运行，程序为仓库内 `scripts/macos/ccextra-starter`（登录项显示为 ccextra-starter），只执行 `launchctl bootstrap gui/<UID> <目标 plist>`，输出写 `logs/ccextra.starter.log`，每次启动前按日并入 `ccextra.starter.YYYY-MM-DD.log`），再 `launchctl kickstart` 它；starter 被禁用时报错提示 `launchctl enable`，不自动 enable。
 
-非 `anthropic_official` provider 的 `key` 必填且不能为空白；model 的 alias / name 含 `*` 的通配条目只允许出现在 `anthropic_official` provider 中，规则见下节。
-
-## 官方订阅透传（`anthropic_official`）
-
-`Protocol::AnthropicOfficial` 让 Claude Code 用自己的订阅登录经 ccextra 访问 Anthropic，转发逻辑集中在 `http/official.rs`。ccextra 不保存、不刷新任何订阅凭证，只把客户端 `Authorization` 原样转给 `api.anthropic.com`。建议放在独立实例（如 `127.0.0.1:8223`，不设 `secret_key`、不设 `payload`）里单独使用；Claude Code 端只设 `ANTHROPIC_BASE_URL`，不设 `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` / `apiKeyHelper`。
-
-**早期分发与入口顺序**（`handle_messages` 与 `handle_count_tokens` 相同）：
-
-1. `check_secret`：设了 `secret_key` 时执行；取到的 key 以 `sk-ant-` 开头直接 401，不查不写认证缓存、不跑 bcrypt。未设 `secret_key` 时不校验。
-2. `official_enabled`：快照中存在 `anthropic_official` provider 才执行第 3 步 415、第 5 步探针与第 6 步的官方分支；第 4 步 `read_inbound_body` 始终执行。无官方 provider 时与原有路径完全相同。
-3. 415：读 body 前检查入站 `Content-Encoding`，任一值不是 UTF-8，或按 `,` 拆分去空白后有非 `identity`（忽略大小写）项，返回 415 `invalid_request_error`。该检查作用于实例内全部请求（含发往其他 provider 的）。
-4. `read_inbound_body`（32 MiB 上限）。
-5. 探针：手写 `serde::de::Visitor` 只取顶层 `model` 与 `stream`（重复键后者覆盖，其余键 `IgnoredAny` 跳过，不建整棵 `Value` 树）；`model` 须为字符串，`stream` 缺失、`null` 或非布尔视为 `false`，与 `serde_json::from_slice::<Value>` 的取值一致。
-6. `resolve_route` 命中 `AnthropicOfficial` 才转入 `official::relay_messages` / `official::relay_count_tokens`；探针失败或路由未命中官方时，带已读 body 回落原有路径，由原有解析给出错误（count_tokens 的非 JSON body 维持原有 500）。messages 写访问日志（`protocol=AnthropicOfficial`），count_tokens 不接访问日志、只用 tracing 记状态、`request-id` 与耗时。
-
-**路由与校验**：精确阶段（先 alias、再 name）跳过通配条目；全部未命中后才对 `anthropic_official` provider 尝试通配：去掉末尾 `*` 得到前缀，入站名去掉前缀后须非空且不含 `*`，上游模型名即入站原值。`validate_providers`（启动与 `/reload`）要求官方 provider：`key` 为空；`base_url` 只有一个，原串不含 `@`/`?`/`#`，scheme 为 https，authority 为 `api.anthropic.com`（可带 `:443`，忽略大小写），path 为空或 `/`；不设 `metadata`；每个模型 `alias == name`（因此从不改写 `model`）；通配条目每个 provider 至多一条，须以 `claude-` 开头且只有末尾一个 `*`。其他协议配置通配条目、或 `key` 为空/全空白，均校验失败。`/v1/models` 跳过 alias 含 `*` 的条目。
-
-**请求转发**：URL 为 `base_url` 去掉末尾 `/` 后拼入站路径（`/v1/messages` 或 `/v1/messages/count_tokens`）与原 query；body 为入站原始字节，不做 normalize、dateline、drift、payload 覆盖、effort 钳制或 `force_effort`、unfit、`tool_choice` 降级、system 清洗或 `model` 改写。请求头剔除静态 hop-by-hop 表（`connection`、`keep-alive`、`proxy-connection`、`proxy-authenticate`、`proxy-authorization`、`te`、`trailer`、`transfer-encoding`、`upgrade`、`http2-settings`，请求与响应共用）、入站 `Connection` 声明的头、`host`、`content-length`、`x-api-key`、`x-ccextra-key`；其余原样（含 `Authorization`、`anthropic-*`、User-Agent、`Accept`、`Accept-Encoding`、`Content-Type`），缺 `Content-Type` 时补 `application/json`，不追加 beta、不补 UA、不调用 `scrub_outbound_headers`。剔除后没有非空白 `Authorization` 时本地返回 401 `authentication_error`，不发上游。入站 `Accept-Encoding` 原样转发（与 `protocol: claude` 一致，但官方路径不补 CC 缺省值）；入站缺 AE 时由 wreq 解压层自报 `zstd,gzip,deflate,br`；响应无论 AE 来源都由 wreq 按 `Content-Encoding` 透明解压。入站无 `Accept` 时不补。
-
-**响应**：上游状态码原样；响应头剔除同一张 hop-by-hop 表、上游 `Connection` 声明的头与 `set-cookie`，其余（含 `anthropic-ratelimit-unified-*`、`request-id`、`x-should-retry`、`retry-after`）原样；`content-length` / `content-encoding` 不主动剔除（wreq 解压时自行移除，未知编码保留）。body 以 `Body::from_stream` 原样回传：不经 `to_anthropic_error`、10s `: keepalive`、Claude relay 或 180s 空闲超时；上游中途断流直接结束连接，不补 `timeout_error` / `message_stop`。
-
-**错误映射**：连接、DNS、TLS、代理或客户端构建失败返回 502 `api_error`；等响应头超过上限返回 408 `timeout_error`（messages 按 `header_wait`：流式 `SEND_TIMEOUT` 60s、非流 600s；count_tokens 用 `SEND_TIMEOUT` 60s）。
-
-**client 池**：池键 `(Bun, 代理, no_redirect=true)`，与通用请求共用 `UpstreamClient` 的同一张池表（键不同即不同 Client；同代理下显式 `tls_profile: bun` 的 Codex 订阅请求会复用同一构建参数的 Client，无 cookie store，不共享凭证）。Bun 档位 `build_bun_client(proxy, no_redirect=true)`：wreq/BoringSSL，Bun ClientHello，ALPN 仅 `http/1.1`，与真实 Claude Code 直连的 TLS 一致，`redirect(Policy::none())`，建连参数同默认档位（每 host 空闲 4、池空闲 45s、建连 10s、TCP keepalive 30s、`tcp_nodelay`），没有 `Client::timeout`。只换 TLS 与 HTTP 版本，透传规则不变：不注入 UA、不 scrub 头。代理取 provider `proxy_url`，缺省用全局。
-
-**不重试、不刷新**：不做 `base_url` 轮转（只允许一个 URL）、stale 丢池重发、400/401 重试、首帧重试或凭证刷新，不调用 `drop_pooled_client`，不经 `request_once`（对官方变体只有防御分支）与出站头 scrub，直接 `HttpClient::execute`。`logging.request_body` 对官方路径不生效，任何日志都不记 `Authorization`。`count_tokens` 同样遵守以上全部规则。
+provider 的 `key` 必填且不能为空白；model 的 alias / name 不允许含 `*` 的通配条目。
 
 ## 缓存稳定化
 
@@ -124,7 +96,7 @@ Responses 的最终 body 在 payload 覆盖后、zstd 压缩前序列化，对�
 
 Grok 交互身份对齐 sub2api `ad05eda15`：Chat/Responses 的 identifier 为 `grok-pager`，mode 为 `interactive`，UA 为 `grok-pager/{version} grok-shell/{version} ({os}; {arch})`。默认版本 `1.0.46`，已有 `user_agents.grok_version` 覆盖原样保留；不新增版本钳制。`x-authenticateresponse: authenticate-response` 仅解析后 host 等于 `cli-chat-proxy.grok.com` 时添加，不匹配子域或路径字面量；既有模型/协议门控与 session/doom-loop 语义不变。
 
-`UpstreamClient` 一张池表按 `PoolKey (TLS 档位, 代理, no_redirect)` 缓存 `HttpClient`（`Default(reqwest::Client)` / `Bun(wreq::Client)`），两档位共用同一请求构建、出站头 scrub、响应头等待、stale 丢池重试与错误映射。TLS 档位（`upstream/policy.rs`）：`anthropic_official` 恒为 Bun（配置校验拒绝 `tls_profile: default`）；其余 provider 显式 `tls_profile: bun | default` 优先；缺省时 `protocol: claude` 且 base_url 为 `https://api.anthropic.com`（主机大小写不敏感，端口空或 443；子域、仿冒后缀、末尾点、空端口、userinfo、非 https 均不算）走 Bun，其余（含第三方 Claude 中转）走 Default（reqwest + rustls，ALPN 优先 h2、回落 HTTP/1.1，h2 keepalive 15s/5s）。Bun 档位仅 HTTP/1.1。`no_redirect` 仅 Codex 订阅（`chatgpt-account-id`）与官方透传为 true。请求使用协议对应 URL、认证和 User-Agent：Gemini 使用 `x-goog-api-key`，其他协议使用 Bearer；Responses 的 GPT 请求带 Codex 会话头，Grok 请求带 CLI 身份头和会话亲和 `x-grok-conv-id`。连接池空闲 45s（TCP keepalive 30s；流 chunk idle 为服务当前设置 180s，不是池寿命）。`send()` 等到响应头：流式与 `count_tokens` 最多 60s，非流式最多 600s（上游生成完才回头，60s 会截断长生成并触发 URL 回退重发；对齐 sub2api `gateway.response_header_timeout` 默认 600s、Anthropic SDK 10 分钟，CPA 不设上限）。流式路径在转换前对上游 `stream.next()` 套 180s chunk idle，超时发 Anthropic `timeout_error`，不套 `Client::timeout` 掐整条 SSE。复用连接死亡（reset/broken pipe/提前关闭）先丢掉缓存 Client 再建池，再立刻重试一次；等响应头 `SEND_TIMEOUT`「上游请求超时」映射为 408 `timeout_error`（对齐 CPA Claude），且不走死连接重试，避免真慢被放大成双倍空等；普通建连失败/建连超时（传输层 `is_timeout`）不属于死连接，交给 URL 回退，避免单 URL 建连超时被内部重试放大。`build()` 失败返回错误，不回落到默认 Client。
+`UpstreamClient` 一张池表按 `PoolKey (代理, no_redirect)` 缓存 reqwest + rustls 的 `HttpClient`（ALPN 优先 h2、回落 HTTP/1.1，h2 keepalive 15s/5s），共用同一请求构建、出站头 scrub、响应头等待、stale 丢池重试与错误映射。`no_redirect` 仅 Codex 订阅（`chatgpt-account-id`）为 true。请求使用协议对应 URL、认证和 User-Agent：Gemini 使用 `x-goog-api-key`，其他协议使用 Bearer；Responses 的 GPT 请求带 Codex 会话头，Grok 请求带 CLI 身份头和会话亲和 `x-grok-conv-id`。连接池空闲 45s（TCP keepalive 30s；流 chunk idle 为服务当前设置 180s，不是池寿命）。`send()` 等到响应头：流式与 `count_tokens` 最多 60s，非流式最多 600s（上游生成完才回头，60s 会截断长生成并触发 URL 回退重发；对齐 sub2api `gateway.response_header_timeout` 默认 600s、Anthropic SDK 10 分钟，CPA 不设上限）。流式路径在转换前对上游 `stream.next()` 套 180s chunk idle，超时发 Anthropic `timeout_error`，不套 `Client::timeout` 掐整条 SSE。复用连接死亡（reset/broken pipe/提前关闭）先丢掉缓存 Client 再建池，再立刻重试一次；等响应头 `SEND_TIMEOUT`「上游请求超时」映射为 408 `timeout_error`（对齐 CPA Claude），且不走死连接重试，避免真慢被放大成双倍空等；普通建连失败/建连超时（传输层 `is_timeout`）不属于死连接，交给 URL 回退，避免单 URL 建连超时被内部重试放大。`build()` 失败返回错误，不回落到默认 Client。
 
 非流响应 body 有界读取：成功 body 上限 16 MiB（恰好上限可读，多 1 字节拒绝），错误 body 最多保留 256 KiB（超出停止读取并标记截断，截断前缀不当作完整 JSON 解析）；读取停顿与流 chunk idle 共用 180s，每次非空数据后重置，空 chunk 不续期。成功 body 超限返回 502（`api_error`）、停顿返回 504（`timeout_error`，对齐 CPA Claude）；错误 body 截断或读取失败保留已知上游状态（429/401 不被改写），生成有界 Anthropic error，不再触发上游重试。OAuth 控制面请求同样有界，保留各自 30s 请求总超时。非 Claude 协议非流响应 200 成功但转换层无输出（body 非 JSON、缺 `choices`/`response` 等关键字段、shape 不可识别）时返回 502 `api_error`，不透传上游字节；Claude 直通路径不受此限制。
 
@@ -136,7 +108,7 @@ messages 路径不做本地退避重试：429、5xx（含 Cloudflare 52x）与�
 
 Claude 响应字节直通，只在完整事件边界（`\n\n` / `\r\n\r\n`，含跨 chunk 分隔符）放行：EOF 原样冲刷剩余字节，读失败或空闲超时丢弃半截事件再发 `error`，因此心跳与错误帧不会插进半截事件。OpenAI Chat、OpenAI Responses 和 Gemini 分别由状态机转换为 Anthropic SSE。状态机维护 content block、thinking、工具调用、usage（含 `output_tokens_details.reasoning_tokens`）和终态，避免上游事件交错破坏 Anthropic 事件顺序。Chat 状态机在工具块未关闭前缓存交错文本与思考并在 finalize 时按序输出。Chat 的 usage-only 帧（无 `choices[0]`）只缓存 usage，仅当已收到 `finish_reason` 时才作为尾帧 finalize；内容中途的 usage-only 帧不收尾，后续内容照常输出（对齐 CPA `b5978ab2`）；`[DONE]` 仍可在缺 `finish_reason` 时收尾，clean EOF 缺 `finish_reason` 仍报错。Responses 在整轮尚未发出正文时从 `response.completed` 恢复终态正文。流式增量、`response.output_item.done` 补发的正文及工具调用期间暂存后发出的正文都计入整轮状态。0 token 的 `response.incomplete` 会直接抛出错误。Gemini 保持活跃思考块跨空文本片段不中断。Gemini 的 message id（流式 `message_start` 与非流响应）取上游 `responseId` 去空白后的值，缺失或空白时合成唯一的 `msg_<unix 纳秒十六进制>_<进程内计数>`（对齐 CPA `da4396fd`），不再返回空 id。Gemini 的 tool_use id 统一生成 `{name}-{unix 纳秒}_{进程内计数}`，ccextra 重启后续接老会话也不会撞出重复 id（Anthropic 拒绝重复 tool_use id，Claude Code 只能 /rewind；对齐 CPA `5d2835c3`）。Gemini 流式工具调用的续传块（无名 `functionCall`）留在原 tool_use 块：对象参数按 `{…` / `,…` 增量发、关块（含 `[DONE]`/EOF 强制收尾）时补 `}`，合并后的 `partial_json` 是一个合法对象；续传块的 thoughtSignature 延后到 tool 块关闭后以独立空 thinking carrier 发出，不提前切断参数流（对齐 CPA `3a353935`）。
 
-OpenAI 首帧预读跳过 `: keepalive` 心跳帧，只认业务帧（心跳帧会骗过错误检测、提前提交 200 丧失重试窗口）；首帧 error 内部重试一次，仍失败返回 502 Anthropic error，不提交 200。已输出首帧后的错误、未满足终态的 EOF、空 Gemini 风格流、读取错误和上游 180s chunk idle 产生结构化 Anthropic error，而不是裸断开。终态事件（含 `message_stop`）完整下发后立即结束流并关闭上游连接，不等上游 EOF（上游在 keep-alive/HTTP2 复用连接上可能拖延关流）。每条流式路径统一包裹 10 秒空闲心跳 `: keepalive\n\n`（`anthropic_official` 除外，其响应字节原样回传）。非流 Claude 直通；其他路径转换为 Anthropic JSON，无法转换时保留上游原始 body。
+OpenAI 首帧预读跳过 `: keepalive` 心跳帧，只认业务帧（心跳帧会骗过错误检测、提前提交 200 丧失重试窗口）；首帧 error 内部重试一次，仍失败返回 502 Anthropic error，不提交 200。已输出首帧后的错误、未满足终态的 EOF、空 Gemini 风格流、读取错误和上游 180s chunk idle 产生结构化 Anthropic error，而不是裸断开。终态事件（含 `message_stop`）完整下发后立即结束流并关闭上游连接，不等上游 EOF（上游在 keep-alive/HTTP2 复用连接上可能拖延关流）。每条流式路径统一包裹 10 秒空闲心跳 `: keepalive\n\n`。非流 Claude 直通；其他路径转换为 Anthropic JSON，无法转换时保留上游原始 body。
 
 ## 会话、缓存与 reasoning
 
