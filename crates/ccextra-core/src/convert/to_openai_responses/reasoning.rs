@@ -127,6 +127,30 @@ pub fn sanitize_gpt_reasoning_items(body: &mut Value) -> bool {
     changed
 }
 
+/// Grok Responses 出站:每个 reasoning 项的 `summary` 必须是数组,缺失/null/非数组
+/// 一律补 `summary: []`(对齐 sub2api aff181087:xAI ModelInput 解码要求每个
+/// reasoning 项带 summary 数组;Claude thinking 签名回放出的 reasoning 不带)。
+/// 已是数组的 summary 原样保留。
+pub fn ensure_grok_reasoning_summary(body: &mut Value) -> bool {
+    let Some(input) = body.get_mut("input").and_then(|v| v.as_array_mut()) else {
+        return false;
+    };
+    let mut changed = false;
+    for item in input.iter_mut() {
+        if item.get("type").and_then(|v| v.as_str()) != Some("reasoning") {
+            continue;
+        }
+        if matches!(item.get("summary"), Some(Value::Array(_))) {
+            continue;
+        }
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("summary".into(), json!([]));
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// 上游 400 `invalid_encrypted_content` / thinking signature invalid 时,
 /// 剥离 Responses `input[]` reasoning 项的 `encrypted_content` 再重试。
 /// 对齐 CPA sanitizeOpenAIResponsesReasoningEncryptedContent 的剥离动作

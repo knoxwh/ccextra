@@ -10,8 +10,9 @@ use ccextra_core::cache_stabilization::{
 };
 use ccextra_core::convert::{
     clamp_passthrough_effort, convert_passthrough, convert_to_gemini_with_registry,
-    convert_to_openai_chat_with, convert_to_openai_responses_with, is_kimi_thinking_replay_model,
-    is_thinking_signature_invalid, kimi_thinking_replay_model_family, sanitize_gpt_reasoning_items,
+    convert_to_openai_chat_with, convert_to_openai_responses_with, ensure_grok_reasoning_summary,
+    is_kimi_thinking_replay_model, is_thinking_signature_invalid,
+    kimi_thinking_replay_model_family, sanitize_gpt_reasoning_items,
     sanitize_openai_chat_after_payload, sanitize_passthrough_prompt,
     trim_encrypted_reasoning_items,
 };
@@ -909,6 +910,10 @@ fn strip_upstream_unsupported_fields(
             "stop",
         ] {
             obj.remove(key);
+        }
+        // 对齐 sub2api aff181087:xAI ModelInput 解码要求每个 reasoning 项带 summary 数组
+        if ensure_grok_reasoning_summary(body_json) {
+            tracing::debug!("已为 Grok reasoning 项补 summary: []");
         }
     }
 

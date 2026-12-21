@@ -55,8 +55,8 @@ pub use to_openai_chat::{
     convert_to_openai_chat, convert_to_openai_chat_with, sanitize_openai_chat_after_payload,
 };
 pub use to_openai_responses::{
-    convert_to_openai_responses, convert_to_openai_responses_with, is_thinking_signature_invalid,
-    sanitize_gpt_reasoning_items, trim_encrypted_reasoning_items,
+    convert_to_openai_responses, convert_to_openai_responses_with, ensure_grok_reasoning_summary,
+    is_thinking_signature_invalid, sanitize_gpt_reasoning_items, trim_encrypted_reasoning_items,
 };
 
 /// Claude Code 注入 system 的计费归属行前缀(`cc_version=VER.FFF; cc_entrypoint=…`)。

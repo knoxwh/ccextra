@@ -812,6 +812,75 @@ fn test_thinking_grok_model_replays_opaque() {
 }
 
 #[test]
+fn test_grok_replayed_thinking_signature_gets_empty_summary() {
+    // 对齐 sub2api aff181087:grok 出站 reasoning 项必须带 summary 数组
+    let mut high_entropy = vec![0u8; 64];
+    for (i, byte) in high_entropy.iter_mut().enumerate() {
+        *byte = (i * 13 % 256) as u8;
+    }
+    let valid_grok_sig = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&high_entropy);
+    let mut body = json!({
+        "model": "test",
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "step", "signature": valid_grok_sig},
+                {"type": "text", "text": "hello"}
+            ]},
+            {"role": "user", "content": "again"}
+        ]
+    });
+    convert_to_openai_responses(&mut body, "grok-4.7").unwrap();
+    let reasoning = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "reasoning")
+        .expect("reasoning item");
+    assert_eq!(reasoning["encrypted_content"], valid_grok_sig.as_str());
+    // 转换本身不写 summary,由 grok 出站收尾补齐
+    assert!(reasoning.get("summary").is_none());
+
+    assert!(ensure_grok_reasoning_summary(&mut body));
+    let reasoning = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "reasoning")
+        .unwrap();
+    assert_eq!(reasoning["summary"], json!([]));
+    assert_eq!(reasoning["encrypted_content"], valid_grok_sig.as_str());
+    // 幂等:已是数组不再改
+    assert!(!ensure_grok_reasoning_summary(&mut body));
+}
+
+#[test]
+fn test_ensure_grok_reasoning_summary_rules() {
+    let mut body = json!({
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "reasoning", "encrypted_content": "enc-missing"},
+            {"type": "reasoning", "encrypted_content": "enc-null", "summary": null},
+            {"type": "reasoning", "encrypted_content": "enc-bad", "summary": "invalid"},
+            {"type": "reasoning", "encrypted_content": "enc-keep", "summary": [{"type": "summary_text", "text": "keep"}]},
+            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"}
+        ]
+    });
+    assert!(ensure_grok_reasoning_summary(&mut body));
+    let input = body["input"].as_array().unwrap();
+    assert!(input[0].get("summary").is_none());
+    assert_eq!(input[1]["summary"], json!([]));
+    assert_eq!(input[2]["summary"], json!([]));
+    assert_eq!(input[3]["summary"], json!([]));
+    assert_eq!(
+        input[4]["summary"],
+        json!([{"type": "summary_text", "text": "keep"}])
+    );
+    assert!(input[5].get("summary").is_none());
+    assert!(!ensure_grok_reasoning_summary(&mut body));
+}
+
+#[test]
 fn test_grok_unsigned_thinking_is_dropped() {
     // grok 对齐 GPT:无签名 thinking 丢弃(明文 reasoning 无法缓存会导致死循环)
     let mut body = json!({

@@ -41,7 +41,8 @@ pub use instructions::{
     is_gpt_upstream, strip_claude_system_for_chat, strip_claude_system_for_gemini,
 };
 pub use reasoning::{
-    is_thinking_signature_invalid, sanitize_gpt_reasoning_items, trim_encrypted_reasoning_items,
+    ensure_grok_reasoning_summary, is_thinking_signature_invalid, sanitize_gpt_reasoning_items,
+    trim_encrypted_reasoning_items,
 };
 
 use instructions::*;
