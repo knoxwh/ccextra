@@ -3,7 +3,8 @@
 mod default;
 
 pub(crate) use default::build_control_plane_client;
-pub(crate) use default::build_default_client;
+
+use default::build_default_client;
 
 use super::PoolKey;
 use super::transport::HttpClient;

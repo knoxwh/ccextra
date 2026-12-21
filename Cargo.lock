@@ -373,7 +373,6 @@ dependencies = [
  "hex",
  "http-body-util",
  "lru",
- "md-5",
  "reqwest",
  "serde",
  "serde_json",

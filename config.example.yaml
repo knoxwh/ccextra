@@ -25,7 +25,7 @@ secret_key: "sk-ccextra-xxx"
 # codex_auth_dir: ".cache/codex"
 
 # reasoning 级别注册表(可选)。相对配置文件解析,默认同目录 models.json。
-# 缺文件 = 不钳制 effort;/reload 会重读。示例见仓库根 models.json。
+# 缺文件 = 不钳制 effort;/reload 会重读。示例见仓库根 models.json.example。
 # models_file: "models.json"
 
 # Provider 定义

@@ -8,7 +8,7 @@ use crate::upstream::{CONNECT_TIMEOUT, POOL_IDLE_TIMEOUT, TCP_KEEPALIVE};
 
 /// 数据面 client(reqwest + rustls):`(代理键, 是否禁 redirect)` → 新 client,不缓存。
 /// `UpstreamClient` 按键缓存它。
-pub(crate) fn build_default_client(proxy_key: &str, no_redirect: bool) -> anyhow::Result<Client> {
+pub(super) fn build_default_client(proxy_key: &str, no_redirect: bool) -> anyhow::Result<Client> {
     let mut builder = Client::builder()
         // gzip/br/deflate/zstd feature 开启后默认自动解压;Claude 直通会显式
         // 带 Accept-Encoding(见 claude_passthrough_headers),与解压能力对齐
