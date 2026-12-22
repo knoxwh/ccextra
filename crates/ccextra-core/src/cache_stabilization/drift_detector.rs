@@ -834,7 +834,10 @@ pub fn observe_drift(
             cache.put(session_key.to_string(), current);
         }
         Some(previous) => {
-            log_conversation_drift(&session_prefix, &previous, &current);
+            let dims = conversation_drift_dims(&previous, &current);
+            if !dims.is_empty() {
+                log_conversation_drift(&session_prefix, &previous, &current, &dims);
+            }
             cache.put(session_key.to_string(), current);
         }
     }
@@ -852,7 +855,7 @@ pub struct DriftObserveOptions {
 ///
 /// - `enabled == false`：直接返回
 /// - [`is_ancillary_request`]：跳过（避免标题生成等后台请求污染会话基线）
-/// - 否则：`derive_session_key` → `compute_structural_hash` → [`observe_drift`]
+/// - 否则：优先用转换前 `cc_session` 派生父级并判稳定 → `conversation_discriminator` → `compute_structural_hash_with` → [`observe_drift`]
 ///
 /// 仅在父级 WARN 写入 usage pending 时返回 `Some(parent)`，供响应路径
 /// 按需接线 `tap_drift_cache_usage`；稳定会话的播种/无漂移请求返回 `None`
@@ -863,6 +866,7 @@ pub fn maybe_observe_request_drift_with(
     headers: &HeaderMap,
     body: &Value,
     kind: ApiKind,
+    cc_session: Option<&str>,
     options: DriftObserveOptions,
 ) -> Option<String> {
     if !enabled {
@@ -871,14 +875,18 @@ pub fn maybe_observe_request_drift_with(
     if is_ancillary_request(body, kind) {
         return None;
     }
-    let identity = derive_session_key(headers, body, kind);
-    // 不稳定父级：在哈希之前跳过，避免每请求 SHA-256 + LRU 写入。
-    if !is_stable_parent_bucket(&identity.parent) {
-        state.note_unstable_parent(&identity.parent);
+    let parent = derive_parent_bucket_with_session(headers, body, cc_session);
+    // 不稳定父级：在计算会话判别器与结构哈希之前跳过，避免每请求 SHA-256 + LRU 写入。
+    if !is_stable_parent_bucket(&parent) {
+        state.note_unstable_parent(&parent);
         return None;
     }
+    let discriminator = conversation_discriminator(body, kind);
+    let identity = SessionIdentity {
+        conversation: format!("{parent}:conv:{discriminator}"),
+        parent: parent.clone(),
+    };
     let hash = compute_structural_hash_with(body, kind, options);
-    let parent = identity.parent.clone();
     if observe_drift(state, &identity, hash) {
         Some(parent)
     } else {
@@ -931,60 +939,60 @@ fn log_conversation_drift(
     session_prefix: &str,
     previous: &StructuralHash,
     current: &StructuralHash,
+    dims: &[&'static str],
 ) {
-    let dims = drift_dims(previous, current);
+    let dims_has_early = dims.contains(&"early_messages");
+    let dims = dims.join(",");
     let previous_hash_prefix = structural_hash_log_prefix(previous);
     let current_hash_prefix = structural_hash_log_prefix(current);
 
     match first_early_message_difference(previous, current) {
-        Some(diff) if previous.early_messages != current.early_messages => {
-            match (diff.previous_hash, diff.current_hash) {
-                (Some(previous_item_hash), Some(current_item_hash)) => tracing::debug!(
-                    event = "cache_drift_observed",
-                    scope = "conversation",
-                    session_key_hash = %session_prefix,
-                    drift_dims = %dims,
-                    previous_hash_prefix = %previous_hash_prefix,
-                    current_hash_prefix = %current_hash_prefix,
-                    early_message_first_diff_index = diff.index,
-                    early_message_previous_item_hash = %previous_item_hash,
-                    early_message_current_item_hash = %current_item_hash,
-                    "cache_drift detector observed structural change between turns"
-                ),
-                (Some(previous_item_hash), None) => tracing::debug!(
-                    event = "cache_drift_observed",
-                    scope = "conversation",
-                    session_key_hash = %session_prefix,
-                    drift_dims = %dims,
-                    previous_hash_prefix = %previous_hash_prefix,
-                    current_hash_prefix = %current_hash_prefix,
-                    early_message_first_diff_index = diff.index,
-                    early_message_previous_item_hash = %previous_item_hash,
-                    "cache_drift detector observed structural change between turns"
-                ),
-                (None, Some(current_item_hash)) => tracing::debug!(
-                    event = "cache_drift_observed",
-                    scope = "conversation",
-                    session_key_hash = %session_prefix,
-                    drift_dims = %dims,
-                    previous_hash_prefix = %previous_hash_prefix,
-                    current_hash_prefix = %current_hash_prefix,
-                    early_message_first_diff_index = diff.index,
-                    early_message_current_item_hash = %current_item_hash,
-                    "cache_drift detector observed structural change between turns"
-                ),
-                _ => tracing::debug!(
-                    event = "cache_drift_observed",
-                    scope = "conversation",
-                    session_key_hash = %session_prefix,
-                    drift_dims = %dims,
-                    previous_hash_prefix = %previous_hash_prefix,
-                    current_hash_prefix = %current_hash_prefix,
-                    early_message_first_diff_index = diff.index,
-                    "cache_drift detector observed structural change between turns"
-                ),
-            }
-        }
+        Some(diff) if dims_has_early => match (diff.previous_hash, diff.current_hash) {
+            (Some(previous_item_hash), Some(current_item_hash)) => tracing::debug!(
+                event = "cache_drift_observed",
+                scope = "conversation",
+                session_key_hash = %session_prefix,
+                drift_dims = %dims,
+                previous_hash_prefix = %previous_hash_prefix,
+                current_hash_prefix = %current_hash_prefix,
+                early_message_first_diff_index = diff.index,
+                early_message_previous_item_hash = %previous_item_hash,
+                early_message_current_item_hash = %current_item_hash,
+                "cache_drift detector observed structural change between turns"
+            ),
+            (Some(previous_item_hash), None) => tracing::debug!(
+                event = "cache_drift_observed",
+                scope = "conversation",
+                session_key_hash = %session_prefix,
+                drift_dims = %dims,
+                previous_hash_prefix = %previous_hash_prefix,
+                current_hash_prefix = %current_hash_prefix,
+                early_message_first_diff_index = diff.index,
+                early_message_previous_item_hash = %previous_item_hash,
+                "cache_drift detector observed structural change between turns"
+            ),
+            (None, Some(current_item_hash)) => tracing::debug!(
+                event = "cache_drift_observed",
+                scope = "conversation",
+                session_key_hash = %session_prefix,
+                drift_dims = %dims,
+                previous_hash_prefix = %previous_hash_prefix,
+                current_hash_prefix = %current_hash_prefix,
+                early_message_first_diff_index = diff.index,
+                early_message_current_item_hash = %current_item_hash,
+                "cache_drift detector observed structural change between turns"
+            ),
+            _ => tracing::debug!(
+                event = "cache_drift_observed",
+                scope = "conversation",
+                session_key_hash = %session_prefix,
+                drift_dims = %dims,
+                previous_hash_prefix = %previous_hash_prefix,
+                current_hash_prefix = %current_hash_prefix,
+                early_message_first_diff_index = diff.index,
+                "cache_drift detector observed structural change between turns"
+            ),
+        },
         _ => tracing::debug!(
             event = "cache_drift_observed",
             scope = "conversation",
@@ -1064,6 +1072,19 @@ pub fn derive_session_key(headers: &HeaderMap, body: &Value, kind: ApiKind) -> S
 /// 稳定父级：可跨轮比较。`request:` / `anonymous` 为瞬时身份，不播种基线。
 pub fn is_stable_parent_bucket(parent: &str) -> bool {
     !(parent == "anonymous" || parent.starts_with("request:"))
+}
+
+/// 父级 bucket 派生：优先使用转换前提取的 `cc_session`（避免 OpenAI 转换丢弃
+/// `metadata.user_id` 后父级退化）；为 `None` 时完整沿用 [`derive_parent_bucket`]。
+fn derive_parent_bucket_with_session(
+    headers: &HeaderMap,
+    body: &Value,
+    cc_session: Option<&str>,
+) -> String {
+    if let Some(session_id) = cc_session.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("claude-code:{session_id}");
+    }
+    derive_parent_bucket(headers, body)
 }
 
 /// 父级 bucket 派生（头 + body.metadata.user_id）。
@@ -1167,8 +1188,20 @@ fn first_early_message_difference(
     None
 }
 
-/// 逗号连接的漂移维度列表。
-fn drift_dims(prev: &StructuralHash, curr: &StructuralHash) -> String {
+/// 判断 `early_messages` 变化是否仅为窗口自然前缀增长：
+/// `curr` 条数严格大于 `prev`，且 `prev` 的所有条目哈希与 `curr` 对应前缀逐项相等。
+/// 收缩（条数变少）或任一既有条目变化均返回 `false`。
+fn is_early_messages_prefix_growth(prev: &StructuralHash, curr: &StructuralHash) -> bool {
+    curr.early_message_item_hashes.len() > prev.early_message_item_hashes.len()
+        && prev
+            .early_message_item_hashes
+            .iter()
+            .zip(curr.early_message_item_hashes.iter())
+            .all(|(p, c)| p == c)
+}
+
+/// 会话级实际漂移维度（豁免 `early_messages` 窗口自然前缀增长）。
+fn conversation_drift_dims(prev: &StructuralHash, curr: &StructuralHash) -> Vec<&'static str> {
     let mut dims: Vec<&'static str> = Vec::with_capacity(4);
     if prev.system != curr.system {
         dims.push("system");
@@ -1176,7 +1209,7 @@ fn drift_dims(prev: &StructuralHash, curr: &StructuralHash) -> String {
     if prev.tools != curr.tools {
         dims.push("tools");
     }
-    if prev.early_messages != curr.early_messages {
+    if prev.early_messages != curr.early_messages && !is_early_messages_prefix_growth(prev, curr) {
         dims.push("early_messages");
     }
     // 软维：仅两边都启用时比较；不进入父级 WARN。
@@ -1184,7 +1217,13 @@ fn drift_dims(prev: &StructuralHash, curr: &StructuralHash) -> String {
         (Some(a), Some(b)) if a != b => dims.push("tools_description"),
         _ => {}
     }
-    dims.join(",")
+    dims
+}
+
+/// 逗号连接的漂移维度列表。
+#[cfg(test)]
+fn drift_dims(prev: &StructuralHash, curr: &StructuralHash) -> String {
+    conversation_drift_dims(prev, curr).join(",")
 }
 
 /// `secret` 的 SHA-256，截断为 16 个十六进制字符。
@@ -2190,6 +2229,7 @@ mod tests {
             &headers,
             &body,
             ApiKind::Anthropic,
+            None,
             DriftObserveOptions::default(),
         );
         assert_eq!(state.cache.lock().unwrap().0.len(), 0);
@@ -2213,6 +2253,7 @@ mod tests {
             &headers,
             &body,
             ApiKind::Anthropic,
+            None,
             DriftObserveOptions::default(),
         );
         assert_eq!(state.cache.lock().unwrap().0.len(), 0);
@@ -2231,6 +2272,7 @@ mod tests {
             &headers,
             &body,
             ApiKind::Anthropic,
+            None,
             DriftObserveOptions::default(),
         );
         assert_eq!(state.cache.lock().unwrap().0.len(), 1);
@@ -2240,6 +2282,7 @@ mod tests {
             &headers,
             &body,
             ApiKind::Anthropic,
+            None,
             DriftObserveOptions::default(),
         );
         assert_eq!(state.cache.lock().unwrap().0.len(), 1);
@@ -2274,6 +2317,7 @@ mod tests {
             &headers,
             &body,
             ApiKind::Anthropic,
+            None,
             DriftObserveOptions::default(),
         );
         assert_eq!(state.cache.lock().unwrap().0.len(), 0);
@@ -2342,6 +2386,7 @@ mod tests {
                 &headers,
                 &body1,
                 ApiKind::Anthropic,
+                None,
                 DriftObserveOptions::default()
             )
             .is_none()
@@ -2354,6 +2399,7 @@ mod tests {
                 &headers,
                 &body1,
                 ApiKind::Anthropic,
+                None,
                 DriftObserveOptions::default()
             )
             .is_none()
@@ -2365,6 +2411,7 @@ mod tests {
             &headers,
             &body2,
             ApiKind::Anthropic,
+            None,
             DriftObserveOptions::default(),
         );
         assert!(parent.is_some());
@@ -2719,5 +2766,189 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn maybe_observe_uses_preconverted_cc_session_for_openai_bodies() {
+        let headers = HeaderMap::new(); // 无 x-claude-code-session-id 头
+
+        // OpenAI Chat 转换后形态（无 metadata）
+        let chat_state = make_state();
+        let chat_body1 = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "sys-A"},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+        });
+        let chat_body2 = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "sys-B"},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"}
+            ],
+            "tools": [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+        });
+
+        // 未传 cc_session 时回退到 anonymous（不稳定，跳过观测）
+        assert!(
+            maybe_observe_request_drift_with(
+                true,
+                &chat_state,
+                &headers,
+                &chat_body1,
+                ApiKind::OpenAiChat,
+                None,
+                DriftObserveOptions::default(),
+            )
+            .is_none()
+        );
+        assert_eq!(chat_state.cache.lock().unwrap().0.len(), 0);
+        assert_eq!(chat_state.cache.lock().unwrap().1.len(), 0);
+
+        // 传入转换前 cc_session：播种 claude-code:sess-chat 并捕获后续 system 漂移
+        assert!(
+            maybe_observe_request_drift_with(
+                true,
+                &chat_state,
+                &headers,
+                &chat_body1,
+                ApiKind::OpenAiChat,
+                Some("sess-chat"),
+                DriftObserveOptions::default(),
+            )
+            .is_none()
+        );
+        assert!(
+            chat_state
+                .cache
+                .lock()
+                .unwrap()
+                .1
+                .contains("claude-code:sess-chat")
+        );
+
+        let drift_parent = maybe_observe_request_drift_with(
+            true,
+            &chat_state,
+            &headers,
+            &chat_body2,
+            ApiKind::OpenAiChat,
+            Some("sess-chat"),
+            DriftObserveOptions::default(),
+        );
+        assert_eq!(drift_parent.as_deref(), Some("claude-code:sess-chat"));
+
+        // OpenAI Responses 转换后形态（无 metadata）
+        let resp_state = make_state();
+        let resp_body1 = json!({
+            "model": "gpt-5",
+            "instructions": "sys-A",
+            "input": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"}
+            ],
+            "tools": [{"type": "function", "name": "bash", "parameters": {"type": "object"}}]
+        });
+        let resp_body2 = json!({
+            "model": "gpt-5",
+            "instructions": "sys-B",
+            "input": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"}
+            ],
+            "tools": [{"type": "function", "name": "bash", "parameters": {"type": "object"}}]
+        });
+
+        assert!(
+            maybe_observe_request_drift_with(
+                true,
+                &resp_state,
+                &headers,
+                &resp_body1,
+                ApiKind::OpenAiResponses,
+                Some("sess-resp"),
+                DriftObserveOptions::default(),
+            )
+            .is_none()
+        );
+        let resp_parent = maybe_observe_request_drift_with(
+            true,
+            &resp_state,
+            &headers,
+            &resp_body2,
+            ApiKind::OpenAiResponses,
+            Some("sess-resp"),
+            DriftObserveOptions::default(),
+        );
+        assert_eq!(resp_parent.as_deref(), Some("claude-code:sess-resp"));
+    }
+
+    #[test]
+    fn conversation_drift_dims_exempts_only_natural_early_message_prefix_growth() {
+        let h1 = compute_structural_hash(
+            &anthropic_body("sys", json!([]), vec!["m0"]),
+            ApiKind::Anthropic,
+        );
+        let h3 = compute_structural_hash(
+            &anthropic_body("sys", json!([]), vec!["m0", "m1", "m2"]),
+            ApiKind::Anthropic,
+        );
+        let h5 = compute_structural_hash(
+            &anthropic_body("sys", json!([]), vec!["m0", "m1", "m2", "m3", "m4"]),
+            ApiKind::Anthropic,
+        );
+        // 1 -> 3 -> 5 自然增长不报 drift
+        assert!(conversation_drift_dims(&h1, &h3).is_empty());
+        assert!(conversation_drift_dims(&h3, &h5).is_empty());
+
+        // [m0, m1] -> [m0, X, m2] 既有条目变更仍报 early_messages，并保留首差异索引 1
+        let h2 = compute_structural_hash(
+            &anthropic_body("sys", json!([]), vec!["m0", "m1"]),
+            ApiKind::Anthropic,
+        );
+        let h3_mut = compute_structural_hash(
+            &anthropic_body("sys", json!([]), vec!["m0", "X", "m2"]),
+            ApiKind::Anthropic,
+        );
+        assert_eq!(
+            conversation_drift_dims(&h2, &h3_mut),
+            vec!["early_messages"]
+        );
+        let diff = first_early_message_difference(&h2, &h3_mut).expect("diff");
+        assert_eq!(diff.index, 1);
+
+        // 收缩（5 -> 3）不豁免，仍报 early_messages
+        assert_eq!(conversation_drift_dims(&h5, &h3), vec!["early_messages"]);
+
+        // 增长同时伴随 system 变更：仅报 system，不误报 early_messages
+        let h3_sys = compute_structural_hash(
+            &anthropic_body("sys-B", json!([]), vec!["m0", "m1", "m2"]),
+            ApiKind::Anthropic,
+        );
+        assert_eq!(conversation_drift_dims(&h1, &h3_sys), vec!["system"]);
+
+        // 窗口满 8 条后再增第 9 条：early_messages 哈希不变，无 drift
+        let h8 = compute_structural_hash(
+            &anthropic_body(
+                "sys",
+                json!([]),
+                vec!["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"],
+            ),
+            ApiKind::Anthropic,
+        );
+        let h9 = compute_structural_hash(
+            &anthropic_body(
+                "sys",
+                json!([]),
+                vec!["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8"],
+            ),
+            ApiKind::Anthropic,
+        );
+        assert_eq!(h8.early_messages, h9.early_messages);
+        assert!(conversation_drift_dims(&h8, &h9).is_empty());
     }
 }

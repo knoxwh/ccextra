@@ -5,15 +5,15 @@
 //! 相同，cache prefix 字节也会发生 drift。
 //!
 //! 本模块对这些块内的列表项进行确定性排序（按字母序），与 cccf 的
-//! `sort-stabilization` 扩展保持一致。仅处理 **system** 提示——消息不处理。
+//! `sort-stabilization` 扩展保持一致。
 //! 工具定义排序已由 [`sort_tools_deterministically`](super::tool_def_normalize::sort_tools_deterministically) 处理，此处不重复。
 //!
 //! # 范围
 //!
-//! - Anthropic：`system`（字符串或块数组）
-//! - OpenAI Chat：`messages[].role in (system, developer)` 的 content
-//! - OpenAI Responses：`instructions` + `input[].role in (system,
-//!   developer)` 的 content
+//! - Anthropic：`system`（字符串或块数组，带标签）、`messages[].role == "system"`（带标签或无标签）、
+//!   `messages[].role == "user"` 的 `text` 块与 `tool_result.content`（仅 `<system-reminder>` 内）
+//! - OpenAI Chat：`messages[].role in (system, developer, user)` 的 content（仅 `<system-reminder>` 内）
+//! - OpenAI Responses：`instructions` + `input[].role in (system, developer, user)` 的 content（仅 `<system-reminder>` 内）
 //!
 //! 仅重写文本中含技能或延迟工具标记的块；其他系统文本保持不变。幂等：对
 //! 已排序的输入再执行一次是空操作。
@@ -53,15 +53,16 @@ pub fn stabilize_block_sort(body: &mut Value, kind: ApiKind) -> usize {
     match kind {
         ApiKind::Anthropic => {
             count += sort_anthropic_system(body, skills_re, deferred_re);
+            count += sort_anthropic_messages(body, skills_re, deferred_re);
         }
         ApiKind::OpenAiChat => {
-            count += sort_openai_system_messages(body, "messages", false, skills_re, deferred_re);
+            count += sort_openai_messages(body, "messages", false, skills_re, deferred_re);
         }
         ApiKind::OpenAiResponses => {
             if let Some(Value::String(s)) = body.get_mut("instructions") {
                 count += sort_system_text(s, skills_re, deferred_re);
             }
-            count += sort_openai_system_messages(body, "input", true, skills_re, deferred_re);
+            count += sort_openai_messages(body, "input", true, skills_re, deferred_re);
         }
     }
 
@@ -94,9 +95,79 @@ fn sort_anthropic_system(
     }
 }
 
-/// OpenAI Chat/Responses 系统消息：`body[messages_key][]`，其中
-/// `role in (system, developer)`。content 可以是字符串或 parts 数组。
-fn sort_openai_system_messages(
+/// Anthropic `messages[]`：
+/// - `role == "system"`：支持带 `<system-reminder>` 标签及无标签列表；
+/// - `role == "user"`：仅排序 `<system-reminder>` 标签内列表，覆盖 `text` 块与 `tool_result.content`。
+fn sort_anthropic_messages(
+    body: &mut Value,
+    skills_re: &regex::Regex,
+    deferred_re: &regex::Regex,
+) -> usize {
+    let Some(Value::Array(messages)) = body.get_mut("messages") else {
+        return 0;
+    };
+    let mut n = 0;
+    for msg in messages.iter_mut() {
+        let role = msg.get("role").and_then(Value::as_str);
+        match role {
+            Some("system") => match msg.get_mut("content") {
+                Some(Value::String(s)) => {
+                    n += sort_system_text_with_untagged(s, skills_re, deferred_re);
+                }
+                Some(Value::Array(blocks)) => {
+                    for block in blocks.iter_mut() {
+                        if block.get("type").and_then(Value::as_str) == Some("text")
+                            && let Some(Value::String(text)) = block.get_mut("text")
+                        {
+                            n += sort_system_text_with_untagged(text, skills_re, deferred_re);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Some("user") => match msg.get_mut("content") {
+                Some(Value::String(s)) => {
+                    n += sort_system_text(s, skills_re, deferred_re);
+                }
+                Some(Value::Array(blocks)) => {
+                    for block in blocks.iter_mut() {
+                        match block.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(Value::String(text)) = block.get_mut("text") {
+                                    n += sort_system_text(text, skills_re, deferred_re);
+                                }
+                            }
+                            Some("tool_result") => match block.get_mut("content") {
+                                Some(Value::String(s)) => {
+                                    n += sort_system_text(s, skills_re, deferred_re);
+                                }
+                                Some(Value::Array(inner)) => {
+                                    for part in inner.iter_mut() {
+                                        if part.get("type").and_then(Value::as_str) == Some("text")
+                                            && let Some(Value::String(text)) = part.get_mut("text")
+                                        {
+                                            n += sort_system_text(text, skills_re, deferred_re);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    n
+}
+
+/// OpenAI Chat/Responses 消息：`body[messages_key][]`，其中
+/// `role in (system, developer, user)`。`sort_system_text` 仅匹配
+/// `<system-reminder>...</system-reminder>` 内列表，保证 user 普通正文不受影响。
+fn sort_openai_messages(
     body: &mut Value,
     messages_key: &str,
     responses_parts: bool,
@@ -108,11 +179,11 @@ fn sort_openai_system_messages(
     };
     let mut n = 0;
     for msg in messages.iter_mut() {
-        let is_system = matches!(
+        let eligible = matches!(
             msg.get("role").and_then(|r| r.as_str()),
-            Some("system" | "developer")
+            Some("system" | "developer" | "user")
         );
-        if !is_system {
+        if !eligible {
             continue;
         }
         match msg.get_mut("content") {
@@ -223,6 +294,199 @@ fn split_on_newline_dash(text: &str) -> Vec<&str> {
     out
 }
 
+/// 对 `role == "system"` 消息文本同时排序带 `<system-reminder>` 标签和无标签的列表块。
+fn sort_system_text_with_untagged(
+    s: &mut String,
+    skills_re: &regex::Regex,
+    deferred_re: &regex::Regex,
+) -> usize {
+    let mut n = sort_system_text(s, skills_re, deferred_re);
+    if s.contains("The following skills are available") {
+        n += sort_untagged_skills_blocks(s);
+    }
+    if s.contains("The following deferred tools are now available") {
+        n += sort_untagged_deferred_blocks(s);
+    }
+    n
+}
+
+/// 查找文本中所有 `<system-reminder>` 区域的字节范围（未闭合块视为延伸至文末），
+/// 供无标签排序跳过已被带标签路径处理的区域。
+fn reminder_ranges(s: &str) -> Vec<(usize, usize)> {
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel_open) = s[cursor..].find(OPEN) {
+        let start = cursor + rel_open;
+        let after_open = start + OPEN.len();
+        if let Some(rel_close) = s[after_open..].find(CLOSE) {
+            let end = after_open + rel_close + CLOSE.len();
+            ranges.push((start, end));
+            cursor = end;
+        } else {
+            ranges.push((start, s.len()));
+            break;
+        }
+    }
+    ranges
+}
+
+fn inside_ranges(pos: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().any(|&(start, end)| pos >= start && pos < end)
+}
+
+/// 返回 `s` 中每一行的 `(byte_start, byte_end, slice)`（不含末尾 `\n`）。
+fn line_spans(s: &str) -> Vec<(usize, usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (idx, b) in s.bytes().enumerate() {
+        if b == b'\n' {
+            out.push((start, idx, &s[start..idx]));
+            start = idx + 1;
+        }
+    }
+    out.push((start, s.len(), &s[start..]));
+    out
+}
+
+fn apply_replacements(s: &mut String, replacements: Vec<(usize, usize, String)>) -> usize {
+    if replacements.is_empty() {
+        return 0;
+    }
+    let count = replacements.len();
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    for (start, end, replacement) in replacements {
+        out.push_str(&s[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&s[cursor..]);
+    *s = out;
+    count
+}
+
+/// 对 `role == "system"` 中无 `<system-reminder>` 标签的 skills 列表排序：
+/// 仅收集紧随标题行（允许空行）的连续 `"- "` 条目及其缩进续行，遇空行、
+/// `<system-reminder>` 或第一条非条目/非续行即止；少于 2 项或已有序则逐字节不动。
+fn sort_untagged_skills_blocks(s: &mut String) -> usize {
+    let ranges = reminder_ranges(s);
+    let lines = line_spans(s);
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let (ls, _, line) = lines[i];
+        if !line.starts_with("The following skills are available") || inside_ranges(ls, &ranges) {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while i < lines.len() && lines[i].2.trim().is_empty() {
+            i += 1;
+        }
+        if i >= lines.len() || inside_ranges(lines[i].0, &ranges) || !lines[i].2.starts_with("- ") {
+            continue;
+        }
+        let entries_start = lines[i].0;
+        let mut entries: Vec<(usize, usize)> = Vec::new();
+        while i < lines.len() {
+            let (es, ee, l) = lines[i];
+            if inside_ranges(es, &ranges)
+                || l.trim().is_empty()
+                || l.starts_with("<system-reminder>")
+                || l.starts_with("</system-reminder>")
+            {
+                break;
+            }
+            if l.starts_with("- ") {
+                entries.push((es, ee));
+            } else if (l.starts_with(' ') || l.starts_with('\t')) && !entries.is_empty() {
+                entries.last_mut().expect("non-empty").1 = ee;
+            } else {
+                break;
+            }
+            i += 1;
+        }
+        if entries.len() < 2 {
+            continue;
+        }
+        let orig: Vec<&str> = entries.iter().map(|&(a, b)| &s[a..b]).collect();
+        let mut sorted = orig.clone();
+        sorted.sort_unstable();
+        if sorted != orig {
+            let entries_end = entries.last().expect("len >= 2").1;
+            replacements.push((entries_start, entries_end, sorted.join("\n")));
+        }
+    }
+
+    apply_replacements(s, replacements)
+}
+
+fn is_untagged_deferred_item(line: &str) -> bool {
+    if line.trim().is_empty()
+        || line.starts_with("<system-reminder>")
+        || line.starts_with("</system-reminder>")
+    {
+        return false;
+    }
+    line.starts_with("- ")
+        || (!line.bytes().any(|b| b.is_ascii_whitespace())
+            && !line.ends_with(':')
+            && !line.ends_with('.'))
+}
+
+/// 对 `role == "system"` 中无 `<system-reminder>` 标签的 deferred tools 列表排序。
+fn sort_untagged_deferred_blocks(s: &mut String) -> usize {
+    let ranges = reminder_ranges(s);
+    let lines = line_spans(s);
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let (ls, _, line) = lines[i];
+        if !line.starts_with("The following deferred tools are now available")
+            || inside_ranges(ls, &ranges)
+        {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        while i < lines.len() && lines[i].2.trim().is_empty() {
+            i += 1;
+        }
+        if i >= lines.len()
+            || inside_ranges(lines[i].0, &ranges)
+            || !is_untagged_deferred_item(lines[i].2)
+        {
+            continue;
+        }
+        let entries_start = lines[i].0;
+        let mut entries: Vec<(usize, usize)> = Vec::new();
+        while i < lines.len() {
+            let (es, ee, l) = lines[i];
+            if inside_ranges(es, &ranges) || !is_untagged_deferred_item(l) {
+                break;
+            }
+            entries.push((es, ee));
+            i += 1;
+        }
+        if entries.len() < 2 {
+            continue;
+        }
+        let orig: Vec<&str> = entries.iter().map(|&(a, b)| &s[a..b]).collect();
+        let mut sorted = orig.clone();
+        sorted.sort_unstable();
+        if sorted != orig {
+            let entries_end = entries.last().expect("len >= 2").1;
+            replacements.push((entries_start, entries_end, sorted.join("\n")));
+        }
+    }
+
+    apply_replacements(s, replacements)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,15 +552,17 @@ mod tests {
                     {"type": "input_text", "text": unsorted}]}]}),
             ),
             (
-                "chat user",
+                "chat user untagged prose",
                 ApiKind::OpenAiChat,
-                json!({"messages": [{"role": "user", "content": unsorted}]}),
+                json!({"messages": [{"role": "user", "content":
+                    "The following skills are available for use with the Skill tool:\n- z: Z.\n- a: A."}]}),
             ),
             (
-                "responses user",
+                "responses user untagged prose",
                 ApiKind::OpenAiResponses,
                 json!({"instructions": null, "input": [
-                    {"role": "user", "content": unsorted}]}),
+                    {"role": "user", "content":
+                        "The following skills are available for use with the Skill tool:\n- z: Z.\n- a: A."}]}),
             ),
             (
                 "anthropic unclosed block",
@@ -482,4 +748,131 @@ mod tests {
     // ── OpenAI Chat ─────────────────────────────────────────────────────
 
     // ── OpenAI Responses ───────────────────────────────────────────────
+
+    #[test]
+    fn anthropic_role_system_message_sorts_untagged_skills_and_stops_before_prose() {
+        let text = concat!(
+            "The following skills are available for use with the Skill tool:\n\n",
+            "- z-skill: Z description\n  z continuation\n",
+            "- a-skill: A description\n",
+            "Ordinary paragraph right after list."
+        );
+        let mut body = json!({
+            "messages": [{
+                "role": "system",
+                "content": [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}]
+            }]
+        });
+        assert_eq!(stabilize_block_sort(&mut body, ApiKind::Anthropic), 1);
+        assert_eq!(
+            body["messages"][0]["content"][0]["text"].as_str().unwrap(),
+            concat!(
+                "The following skills are available for use with the Skill tool:\n\n",
+                "- a-skill: A description\n",
+                "- z-skill: Z description\n  z continuation\n",
+                "Ordinary paragraph right after list."
+            )
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        // 幂等
+        let once = serde_json::to_vec(&body).unwrap();
+        assert_eq!(stabilize_block_sort(&mut body, ApiKind::Anthropic), 0);
+        assert_eq!(serde_json::to_vec(&body).unwrap(), once);
+    }
+
+    #[test]
+    fn anthropic_role_system_untagged_single_item_and_deferred_list() {
+        let mut single = json!({
+            "messages": [{"role": "system", "content": "The following skills are available:\n- only: One.\nNext paragraph."}]
+        });
+        let before = serde_json::to_vec(&single).unwrap();
+        assert_eq!(stabilize_block_sort(&mut single, ApiKind::Anthropic), 0);
+        assert_eq!(serde_json::to_vec(&single).unwrap(), before);
+
+        let mut deferred = json!({
+            "messages": [{
+                "role": "system",
+                "content": "The following deferred tools are now available:\nwrite_file\nbash\nread_file\nUse ToolSearch before calling."
+            }]
+        });
+        assert_eq!(stabilize_block_sort(&mut deferred, ApiKind::Anthropic), 1);
+        assert_eq!(
+            deferred["messages"][0]["content"].as_str().unwrap(),
+            "The following deferred tools are now available:\nbash\nread_file\nwrite_file\nUse ToolSearch before calling."
+        );
+        assert_eq!(stabilize_block_sort(&mut deferred, ApiKind::Anthropic), 0);
+    }
+
+    #[test]
+    fn anthropic_user_message_sorts_reminders_in_text_and_tool_result_only() {
+        let unsorted = skills_block(&["- z: Z.", "- a: A."]);
+        let sorted = skills_block(&["- a: A.", "- z: Z."]);
+        let untagged_prose = "The following skills are available:\n- z: Z.\n- a: A.";
+        let mut body = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": format!("prefix\n{unsorted}"), "cache_control": {"type": "ephemeral"}},
+                    {"type": "text", "text": untagged_prose},
+                    {"type": "tool_result", "tool_use_id": "t1", "content": format!("tool output\n{unsorted}\ntrailing")},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": [
+                        {"type": "text", "text": unsorted},
+                        {"type": "text", "text": untagged_prose}
+                    ]}
+                ]
+            }]
+        });
+        assert_eq!(stabilize_block_sort(&mut body, ApiKind::Anthropic), 3);
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["text"], format!("prefix\n{sorted}"));
+        assert_eq!(blocks[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(blocks[1]["text"], untagged_prose);
+        assert_eq!(
+            blocks[2]["content"],
+            format!("tool output\n{sorted}\ntrailing")
+        );
+        assert_eq!(blocks[3]["content"][0]["text"], sorted);
+        assert_eq!(blocks[3]["content"][1]["text"], untagged_prose);
+        // 幂等
+        assert_eq!(stabilize_block_sort(&mut body, ApiKind::Anthropic), 0);
+    }
+
+    #[test]
+    fn openai_user_messages_sort_inside_reminder_and_leave_ordinary_prose_untouched() {
+        let unsorted = skills_block(&["- z: Z.", "- a: A."]);
+        let sorted = skills_block(&["- a: A.", "- z: Z."]);
+        let prose =
+            "The following skills are available for use with the Skill tool:\n- z: Z.\n- a: A.";
+
+        let mut chat = json!({
+            "messages": [
+                {"role": "user", "content": format!("{prose}\n\n{unsorted}")}
+            ]
+        });
+        assert_eq!(stabilize_block_sort(&mut chat, ApiKind::OpenAiChat), 1);
+        assert_eq!(
+            chat["messages"][0]["content"],
+            format!("{prose}\n\n{sorted}")
+        );
+        assert_eq!(stabilize_block_sort(&mut chat, ApiKind::OpenAiChat), 0);
+
+        let mut resp = json!({
+            "instructions": "",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": prose},
+                    {"type": "input_text", "text": unsorted}
+                ]
+            }]
+        });
+        assert_eq!(stabilize_block_sort(&mut resp, ApiKind::OpenAiResponses), 1);
+        assert_eq!(resp["input"][0]["content"][0]["text"], prose);
+        assert_eq!(resp["input"][0]["content"][1]["text"], sorted);
+        assert_eq!(stabilize_block_sort(&mut resp, ApiKind::OpenAiResponses), 0);
+    }
 }

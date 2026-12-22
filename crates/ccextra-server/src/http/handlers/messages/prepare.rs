@@ -238,6 +238,7 @@ pub(crate) async fn prepare_message_request(
                 headers,
                 &body_json,
                 DriftApiKind::Anthropic,
+                cc_session.as_deref(),
                 DriftObserveOptions {
                     tools_description: config_snapshot.runtime.normalize.drift_tools_description,
                 },
@@ -255,6 +256,7 @@ pub(crate) async fn prepare_message_request(
                 headers,
                 &body_json,
                 DriftApiKind::OpenAiChat,
+                cc_session.as_deref(),
                 DriftObserveOptions {
                     tools_description: config_snapshot.runtime.normalize.drift_tools_description,
                 },
@@ -279,6 +281,7 @@ pub(crate) async fn prepare_message_request(
                 headers,
                 &body_json,
                 DriftApiKind::OpenAiResponses,
+                cc_session.as_deref(),
                 DriftObserveOptions {
                     tools_description: config_snapshot.runtime.normalize.drift_tools_description,
                 },

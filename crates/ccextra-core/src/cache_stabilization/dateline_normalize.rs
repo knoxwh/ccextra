@@ -34,10 +34,10 @@ impl std::fmt::Display for ApiKind {
 /// 其余文本（用户 prose、tool_result、代码块）一字不动。
 ///
 /// 作用域（对齐真实客户端放置位置）：
-/// - Anthropic：`system`（字符串或 text 块）全量；`messages[].content` 的
-///   text 仅扫 `<system-reminder>` 块内（CC 第 2 轮起 dateline 藏在那里）
-/// - OpenAI：`instructions` 全量；`messages[]` / `input[]` 的
-///   system/developer 同上 reminder scoping；tools 不扫
+/// - Anthropic：`system`（字符串或 text 块）及 `messages[].role == "system"` 全量；
+///   其余角色（`user`/`assistant`）的 text 仅扫 `<system-reminder>` 块内
+/// - OpenAI：`instructions` 及 `messages[]`/`input[]` 中 `role in (system, developer)`
+///   全量；其余角色（`user`/`assistant`）仅扫 `<system-reminder>` 块内；tools 不扫
 ///
 /// 已规范的句子原样保留（identity）。返回发生改写的文本块个数
 /// （单块内命中多句计 1）。
@@ -66,8 +66,9 @@ fn normalize_dateline_anthropic(body: &mut Value) -> usize {
 
     if let Some(Value::Array(messages)) = body.get_mut("messages") {
         for message in messages.iter_mut() {
+            let reminder_scoped = message.get("role").and_then(Value::as_str) != Some("system");
             if let Some(content) = message.get_mut("content") {
-                count += normalize_dateline_message_content(content);
+                count += normalize_dateline_message_content(content, reminder_scoped);
             }
         }
     }
@@ -84,10 +85,12 @@ fn normalize_dateline_openai(body: &mut Value) -> usize {
     for key in ["messages", "input"] {
         if let Some(Value::Array(items)) = body.get_mut(key) {
             for item in items.iter_mut() {
-                // 角色不过滤，与 sub2api 一致：改写只发生在
-                // <system-reminder> 块内，由 scoping 守门
+                let reminder_scoped = !matches!(
+                    item.get("role").and_then(Value::as_str),
+                    Some("system" | "developer")
+                );
                 if let Some(content) = item.get_mut("content") {
-                    count += normalize_dateline_message_content(content);
+                    count += normalize_dateline_message_content(content, reminder_scoped);
                 }
             }
         }
@@ -95,14 +98,14 @@ fn normalize_dateline_openai(body: &mut Value) -> usize {
     count
 }
 
-/// 单条消息 content：字符串或块数组。text 块按 reminder scoping 处理。
-fn normalize_dateline_message_content(content: &mut Value) -> usize {
+/// 单条消息 content：字符串或块数组。按 `reminder_scoped` 决定全量或仅 reminder 内扫描。
+fn normalize_dateline_message_content(content: &mut Value, reminder_scoped: bool) -> usize {
     match content {
-        Value::String(s) => normalize_dateline_text(s, true),
+        Value::String(s) => normalize_dateline_text(s, reminder_scoped),
         Value::Array(blocks) => blocks
             .iter_mut()
             .filter_map(|block| block.get_mut("text"))
-            .map(normalize_dateline_message_content)
+            .map(|text| normalize_dateline_message_content(text, reminder_scoped))
             .sum(),
         _ => 0,
     }
@@ -405,5 +408,71 @@ mod tests {
         let before = body.clone();
         assert_eq!(normalize_client_dateline(&mut body, ApiKind::Anthropic), 0);
         assert_eq!(body, before);
+    }
+
+    #[test]
+    fn normalizes_system_and_developer_messages_without_reminder_tags() {
+        // 1) Anthropic messages[] role=system（字符串与 text 块）全量归一化，user reminder 外不动
+        let mut anth = json!({
+            "messages": [
+                {"role": "system", "content": "Today\u{2019}s date is 2026/12/21."},
+                {"role": "system", "content": [{"type": "text", "text": "Today\u{02BC}s date is 2026/12/21."}]},
+                {"role": "user", "content": "Today\u{2019}s date is 2026/12/21."}
+            ]
+        });
+        assert_eq!(normalize_client_dateline(&mut anth, ApiKind::Anthropic), 2);
+        assert_eq!(
+            anth["messages"][0]["content"],
+            "Today's date is 2026-12-21."
+        );
+        assert_eq!(
+            anth["messages"][1]["content"][0]["text"],
+            "Today's date is 2026-12-21."
+        );
+        assert_eq!(
+            anth["messages"][2]["content"],
+            "Today\u{2019}s date is 2026/12/21."
+        );
+
+        // 2) OpenAI Chat messages[] role=system / developer 全量归一化，user reminder 外不动
+        let mut chat = json!({
+            "messages": [
+                {"role": "system", "content": "Today\u{2019}s date is 2026/12/21."},
+                {"role": "developer", "content": [{"type": "text", "text": "Today\u{02B9}s date is 2026/12/21."}]},
+                {"role": "user", "content": "Today\u{2019}s date is 2026/12/21."}
+            ]
+        });
+        assert_eq!(normalize_client_dateline(&mut chat, ApiKind::OpenAi), 2);
+        assert_eq!(
+            chat["messages"][0]["content"],
+            "Today's date is 2026-12-21."
+        );
+        assert_eq!(
+            chat["messages"][1]["content"][0]["text"],
+            "Today's date is 2026-12-21."
+        );
+        assert_eq!(
+            chat["messages"][2]["content"],
+            "Today\u{2019}s date is 2026/12/21."
+        );
+
+        // 3) OpenAI Responses input[] role=developer 全量归一化，user reminder 外不动
+        let mut resp = json!({
+            "instructions": "Today\u{2019}s date is 2026/12/21.",
+            "input": [
+                {"role": "developer", "content": [{"type": "input_text", "text": "Today\u{2019}s date is 2026/12/21."}]},
+                {"role": "user", "content": "Today\u{2019}s date is 2026/12/21."}
+            ]
+        });
+        assert_eq!(normalize_client_dateline(&mut resp, ApiKind::OpenAi), 2);
+        assert_eq!(resp["instructions"], "Today's date is 2026-12-21.");
+        assert_eq!(
+            resp["input"][0]["content"][0]["text"],
+            "Today's date is 2026-12-21."
+        );
+        assert_eq!(
+            resp["input"][1]["content"],
+            "Today\u{2019}s date is 2026/12/21."
+        );
     }
 }

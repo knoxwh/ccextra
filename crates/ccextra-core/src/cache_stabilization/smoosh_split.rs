@@ -7,7 +7,7 @@
 //! 转换为:
 //!   tool_result.content: "...output"
 //!   {type:"text", text:"<system-reminder>…</system-reminder>"}
-//! 并追加到同一条消息的 content 数组中。
+//! 并插入到同一条消息中最后一个 `tool_result` 块之后。
 //!
 //! # 性质
 //! - 幂等:第二次遍历找不到尾部 reminder,返回 0。
@@ -95,20 +95,27 @@ fn split_anthropic_messages(body: &mut Value) -> usize {
             continue;
         }
 
-        // 按正向索引顺序应用补丁。补丁只改写已有块的 `content` 字段
-        // (不改变数组长度),被剥离的 reminder 被追加到尾部,因此较早的补丁
-        // 不会改变后续块的索引。正向顺序与 JS 参考实现(smoosh-split.mjs)
-        // 一致,从而多块剥离时字节稳定。
-        for (i, trimmed, reminders) in patches.iter() {
-            let block = &mut content[*i];
-            if let Some(c) = block.get_mut("content") {
-                *c = Value::String(trimmed.clone());
+        // 先按正向索引顺序原地改写已有 `tool_result` 的 `content`，同时收集所有剥离出的
+        // reminder，再通过一次 `splice` 插入到最后一个 `tool_result` 块之后：
+        // 1) 满足 Anthropic API 要求（user 消息内所有 tool_result 必须排在 text 块之前）；
+        // 2) 不跨过后续已有 text 块上的 `cache_control` 断点；
+        // 3) 保持多块剥离的正向顺序与字节稳定性。
+        let last_tool_result_idx = content
+            .iter()
+            .rposition(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+            .expect("patches non-empty implies at least one tool_result block");
+        let mut inserted: Vec<Value> = Vec::new();
+        for (i, trimmed, reminders) in patches {
+            if let Some(c) = content[i].get_mut("content") {
+                *c = Value::String(trimmed);
             }
-            for r in reminders.iter() {
-                total += 1;
-                content.push(json!({"type": "text", "text": r}));
+            total += reminders.len();
+            for r in reminders {
+                inserted.push(json!({"type": "text", "text": r}));
             }
         }
+        let insert_pos = last_tool_result_idx + 1;
+        content.splice(insert_pos..insert_pos, inserted);
     }
     total
 }
@@ -251,6 +258,76 @@ mod tests {
         );
         assert_eq!(
             content[4]["text"],
+            "<system-reminder>\nB\n</system-reminder>"
+        );
+    }
+
+    #[test]
+    fn inserts_peeled_reminders_after_last_tool_result_without_crossing_text_cache_control() {
+        let mut body = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_0",
+                        "content": "out0\n\n<system-reminder>\nA\n</system-reminder>"
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_1",
+                        "content": "out1"
+                    },
+                    {
+                        "type": "text",
+                        "text": "trailing user text",
+                        "cache_control": {"type": "ephemeral"}
+                    }
+                ]
+            }]
+        });
+        let n = split_smooshed_reminders(&mut body);
+        assert_eq!(n, 1);
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(blocks[0]["content"], "out0");
+        assert_eq!(blocks[1]["type"], "tool_result");
+        assert_eq!(blocks[1]["content"], "out1");
+        assert_eq!(blocks[2]["type"], "text");
+        assert_eq!(
+            blocks[2]["text"],
+            "<system-reminder>\nA\n</system-reminder>"
+        );
+        assert_eq!(blocks[3]["type"], "text");
+        assert_eq!(blocks[3]["text"], "trailing user text");
+        assert_eq!(blocks[3]["cache_control"], json!({"type": "ephemeral"}));
+        // 幂等
+        assert_eq!(split_smooshed_reminders(&mut body), 0);
+    }
+
+    #[test]
+    fn appends_after_last_tool_result_when_no_trailing_text_blocks() {
+        let mut body = json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_0", "content": "out0"},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_1",
+                        "content": "out1\n\n<system-reminder>\nB\n</system-reminder>"
+                    }
+                ]
+            }]
+        });
+        assert_eq!(split_smooshed_reminders(&mut body), 1);
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["content"], "out0");
+        assert_eq!(blocks[1]["content"], "out1");
+        assert_eq!(
+            blocks[2]["text"],
             "<system-reminder>\nB\n</system-reminder>"
         );
     }

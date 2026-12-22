@@ -3509,3 +3509,55 @@ async fn test_codex_non_stream_sse_errors_and_truncated_eof_map_to_502() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_openai_route_drift_detector_preserves_metadata_user_id_session() {
+    let mut state = mock_state();
+    let mut cfg = (*state.config.read().await).as_ref().clone();
+    cfg.runtime.normalize.drift_detector = true;
+    let snapshot = Arc::new(cfg);
+    state.config = Arc::new(RwLock::new(Arc::clone(&snapshot)));
+
+    // 无 x-claude-code-session-id 头，仅在入站 Anthropic body.metadata.user_id 携带 session
+    let headers = HeaderMap::new();
+    let session_id = "0123abcd-ef01-2345-6789-abcdef012345";
+    let req1 = serde_json::to_vec(&json!({
+        "model": "test-gpt",
+        "max_tokens": 16,
+        "system": "sys-A",
+        "metadata": {"user_id": format!("user_x_session_{session_id}")},
+        "tools": [{"name": "bash", "description": "run", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"}
+        ]
+    }))
+    .unwrap();
+    let req2 = serde_json::to_vec(&json!({
+        "model": "test-gpt",
+        "max_tokens": 16,
+        "system": "sys-B",
+        "metadata": {"user_id": format!("user_x_session_{session_id}")},
+        "tools": [{"name": "bash", "description": "run", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "hi"}
+        ]
+    }))
+    .unwrap();
+
+    // 第 1 轮：播种父级基线，无漂移故不接线 usage tap
+    let p1 = prepare_message_request(&state, &headers, &req1, &snapshot, None, 0)
+        .await
+        .expect("prepare turn 1");
+    assert!(p1.drift_usage_scope.is_none());
+
+    // 第 2 轮：system 漂移，转换后虽已丢弃 metadata，但凭借转换前提取的 cc_session 仍能观测到父级漂移
+    let p2 = prepare_message_request(&state, &headers, &req2, &snapshot, None, 0)
+        .await
+        .expect("prepare turn 2");
+    let (_, parent) = p2
+        .drift_usage_scope
+        .expect("parent drift should be observed via pre-conversion cc_session");
+    assert_eq!(parent, format!("claude-code:{session_id}"));
+}
