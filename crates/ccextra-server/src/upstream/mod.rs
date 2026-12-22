@@ -110,7 +110,7 @@ fn serialize_request_body(
 
 /// codex 订阅请求体 zstd 压缩(对齐 codex prepare_encoded_json:level 3,
 /// debug 记录压缩前后字节与耗时)。ccextra 的 codex extra_headers 由
-/// messages.rs 新建仅含 chatgpt-account-id,不存在 Content-Encoding
+/// messages/ 新建仅含 chatgpt-account-id,不存在 Content-Encoding
 /// 冲突路径,故省略 codex 的冲突报错守卫。
 /// 同步 CPU 压缩放 spawn_blocking,避免占满 Tokio worker。
 async fn compress_request_body(body: bytes::Bytes) -> anyhow::Result<bytes::Bytes> {
