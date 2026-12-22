@@ -55,6 +55,7 @@
 //! - 一次 LRU 查找 + 插入（`lru` crate，摊还 O(1)）。
 //! - 一次 `tracing::debug!` 或 `tracing::warn!`。
 
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -115,20 +116,22 @@ pub fn compute_structural_hash_with(
     kind: ApiKind,
     options: DriftObserveOptions,
 ) -> StructuralHash {
-    // system / early：只排对象键（sort_schema_keys），不做 reminder/cache_control
-    // 全量 canonicalize——消除键序假阳，成本远低于完整判别器规范化。
-    let system = hash_value_canonical_keys(extract_system(body, kind));
+    // system / early：只排对象键（等价 sort_schema_keys_recursive），不做
+    // reminder/cache_control 全量 canonicalize——消除键序假阳，流式直写 SHA-256 无克隆。
+    let system = hash_value_sorted(extract_system(body, kind).unwrap_or(&Value::Null));
     let tools_value = extract_tools(body);
-    let tools = stable_tool_fingerprint_hash(&tools_value);
+    let tools = stable_tool_fingerprint_hash(tools_value);
     let tools_description = if options.tools_description {
-        Some(tools_description_hash(&tools_value))
+        Some(tools_description_hash(tools_value))
     } else {
         None
     };
-    let mut early_messages_value = extract_early_messages(body, kind);
-    sort_schema_keys_recursive(&mut early_messages_value);
-    let early_messages = hash_value(&early_messages_value);
-    let early_message_item_hashes = early_message_item_hashes(&early_messages_value);
+    let early_refs = extract_early_messages(body, kind);
+    let early_messages = match early_refs.as_deref() {
+        Some(items) => hash_value_slice_sorted(items),
+        None => hash_value(&Value::Null),
+    };
+    let early_message_item_hashes = early_message_item_hashes(early_refs.as_deref());
     StructuralHash {
         system,
         tools,
@@ -138,10 +141,10 @@ pub fn compute_structural_hash_with(
     }
 }
 
-/// 提取 "system" 轴。不存在时返回 `Value::Null`。
-fn extract_system(body: &Value, kind: ApiKind) -> Value {
+/// 提取 "system" 轴（借用，无克隆）。不存在时返回 `None`（调用方按 `Value::Null` 哈希）。
+fn extract_system(body: &Value, kind: ApiKind) -> Option<&Value> {
     match kind {
-        ApiKind::Anthropic => body.get("system").cloned().unwrap_or(Value::Null),
+        ApiKind::Anthropic => body.get("system"),
         ApiKind::OpenAiChat => body
             .get("messages")
             .and_then(|v| v.as_array())
@@ -152,32 +155,30 @@ fn extract_system(body: &Value, kind: ApiKind) -> Value {
                         .is_some_and(is_openai_system_role)
                 })
             })
-            .and_then(|m| m.get("content").cloned())
-            .unwrap_or(Value::Null),
+            .and_then(|m| m.get("content")),
         ApiKind::OpenAiResponses => extract_responses_system(body),
     }
 }
 
-fn extract_responses_system(body: &Value) -> Value {
+fn extract_responses_system(body: &Value) -> Option<&Value> {
     if let Some(instructions) = usable_responses_instructions(body) {
-        return instructions;
+        return Some(instructions);
     }
 
     first_responses_system_content(body, "input")
         .or_else(|| first_responses_system_content(body, "messages"))
-        .unwrap_or(Value::Null)
 }
 
-fn usable_responses_instructions(body: &Value) -> Option<Value> {
+fn usable_responses_instructions(body: &Value) -> Option<&Value> {
     let instructions = body.get("instructions")?;
     match instructions {
         Value::Null => None,
         Value::String(s) if s.trim().is_empty() => None,
-        _ => Some(instructions.clone()),
+        _ => Some(instructions),
     }
 }
 
-fn first_responses_system_content(body: &Value, key: &str) -> Option<Value> {
+fn first_responses_system_content<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
     body.get(key)
         .and_then(Value::as_array)
         .and_then(|arr| {
@@ -187,7 +188,7 @@ fn first_responses_system_content(body: &Value, key: &str) -> Option<Value> {
                     .is_some_and(is_openai_system_role)
             })
         })
-        .and_then(|item| item.get("content").cloned())
+        .and_then(|item| item.get("content"))
 }
 
 /// 消息角色是否为 system prompt 角色（system 或 developer）。
@@ -252,18 +253,17 @@ fn non_system_message_count(body: &Value, kind: ApiKind) -> usize {
     }
 }
 
-/// 提取 "tools" 轴。
-fn extract_tools(body: &Value) -> Value {
-    body.get("tools").cloned().unwrap_or(Value::Null)
+/// 提取 "tools" 轴（借用，无克隆）。
+fn extract_tools(body: &Value) -> &Value {
+    body.get("tools").unwrap_or(&Value::Null)
 }
 
-/// 提取前 [`EARLY_MESSAGES_WINDOW`] 个消息形态条目。
-fn extract_early_messages(body: &Value, kind: ApiKind) -> Value {
-    let Some(messages) = messages_array(body, kind) else {
-        return Value::Null;
-    };
-    let early: Vec<Value> = match kind {
-        ApiKind::OpenAiChat => messages
+/// 提取前 [`EARLY_MESSAGES_WINDOW`] 个消息形态条目（借用，无克隆）。
+/// 消息数组缺失时返回 `None`（调用方按 `Value::Null` 哈希）。
+fn extract_early_messages(body: &Value, kind: ApiKind) -> Option<Vec<&Value>> {
+    let messages = messages_array(body, kind)?;
+    let early: Vec<&Value> = match kind {
+        ApiKind::OpenAiChat | ApiKind::OpenAiResponses => messages
             .iter()
             .filter(|m| {
                 m.get("role")
@@ -271,25 +271,10 @@ fn extract_early_messages(body: &Value, kind: ApiKind) -> Value {
                     .is_none_or(|s| !is_openai_system_role(s))
             })
             .take(EARLY_MESSAGES_WINDOW)
-            .cloned()
             .collect(),
-        ApiKind::OpenAiResponses => messages
-            .iter()
-            .filter(|m| {
-                m.get("role")
-                    .and_then(Value::as_str)
-                    .is_none_or(|s| !is_openai_system_role(s))
-            })
-            .take(EARLY_MESSAGES_WINDOW)
-            .cloned()
-            .collect(),
-        ApiKind::Anthropic => messages
-            .iter()
-            .take(EARLY_MESSAGES_WINDOW)
-            .cloned()
-            .collect(),
+        ApiKind::Anthropic => messages.iter().take(EARLY_MESSAGES_WINDOW).collect(),
     };
-    Value::Array(early)
+    Some(early)
 }
 
 /// 属于用户会话的第一条消息形态条目，排除 system/developer 前缀条目。
@@ -413,31 +398,117 @@ fn canonicalize_discriminator(value: &Value) -> Value {
     v
 }
 
-/// `serde_json::to_vec(value)` 的 SHA-256。
-fn hash_value(value: &Value) -> [u8; 32] {
-    let bytes = serde_json::to_vec(value).unwrap_or_default();
-    let digest = Sha256::digest(&bytes);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+/// `sha2` 0.11 不实现 `std::io::Write`；薄包装把序列化字节直接喂给 `Sha256`，
+/// 避免构造中间 `Vec<u8>`。
+struct Sha256Writer(Sha256);
+
+impl Sha256Writer {
+    fn new() -> Self {
+        Self(Sha256::new())
+    }
+
+    fn finalize(self) -> [u8; 32] {
+        let digest = self.0.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
 }
 
-/// 对 owned JSON 递归排对象键后再哈希。仅用于 drift 观测路径的 system/early，
-/// 不修改调用方持有的请求体；数组元素顺序保留。
-fn hash_value_canonical_keys(mut value: Value) -> [u8; 32] {
-    sort_schema_keys_recursive(&mut value);
-    hash_value(&value)
+impl Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 将 `&Value` 流式序列化写入 `Sha256Writer`。
+///
+/// - `sort_keys == false`：按当前键序输出，与 `serde_json::to_vec` 逐字节一致。
+/// - `sort_keys == true`：对象键按 `str` 字节序递归排序输出，与先 `sort_all_objects`
+///   再 `serde_json::to_vec` 逐字节一致。
+///
+/// 字符串转义与数字字面量（含 `arbitrary_precision`）全部交由 `serde_json::to_writer`
+/// 输出，绝不手写转义或数字格式化。
+fn write_json_value(w: &mut Sha256Writer, value: &Value, sort_keys: bool) -> std::io::Result<()> {
+    if !sort_keys {
+        return serde_json::to_writer(w, value).map_err(std::io::Error::other);
+    }
+    match value {
+        Value::Null => w.write_all(b"null"),
+        Value::Bool(true) => w.write_all(b"true"),
+        Value::Bool(false) => w.write_all(b"false"),
+        Value::Number(n) => serde_json::to_writer(&mut *w, n).map_err(std::io::Error::other),
+        Value::String(s) => serde_json::to_writer(&mut *w, s).map_err(std::io::Error::other),
+        Value::Array(arr) => {
+            w.write_all(b"[")?;
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    w.write_all(b",")?;
+                }
+                write_json_value(w, item, true)?;
+            }
+            w.write_all(b"]")
+        }
+        Value::Object(map) => {
+            w.write_all(b"{")?;
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    w.write_all(b",")?;
+                }
+                serde_json::to_writer(&mut *w, k).map_err(std::io::Error::other)?;
+                w.write_all(b":")?;
+                write_json_value(w, v, true)?;
+            }
+            w.write_all(b"}")
+        }
+    }
+}
+
+/// `serde_json::to_vec(value)` 的流式 SHA-256（无克隆、无中间 `Vec<u8>`）。
+fn hash_value(value: &Value) -> [u8; 32] {
+    let mut w = Sha256Writer::new();
+    let _ = write_json_value(&mut w, value, false);
+    w.finalize()
+}
+
+/// 对 `&Value` 递归排对象键后流式哈希，不克隆也不修改输入；数组元素顺序保留。
+fn hash_value_sorted(value: &Value) -> [u8; 32] {
+    let mut w = Sha256Writer::new();
+    let _ = write_json_value(&mut w, value, true);
+    w.finalize()
+}
+
+/// 将 `&[&Value]` 按 JSON 数组形式递归排对象键后流式哈希（无克隆）。
+fn hash_value_slice_sorted(items: &[&Value]) -> [u8; 32] {
+    let mut w = Sha256Writer::new();
+    let _ = w.write_all(b"[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            let _ = w.write_all(b",");
+        }
+        let _ = write_json_value(&mut w, item, true);
+    }
+    let _ = w.write_all(b"]");
+    w.finalize()
 }
 
 /// early-messages 窗口中每条消息的逐条 12 位十六进制 SHA-256 前缀。
 ///
 /// 每个摘要只保留前 12 个十六进制字符（6 字节），以最小化 LRU 内存，
 /// 同时仍为位置级漂移识别提供足够的碰撞抵抗力。
-fn early_message_item_hashes(messages: &Value) -> Vec<String> {
-    messages.as_array().map_or_default(|items| {
+fn early_message_item_hashes(messages: Option<&[&Value]>) -> Vec<String> {
+    messages.map_or_default(|items| {
         items
             .iter()
-            .map(|v| hex_prefix(&hash_value(v), 6))
+            .map(|v| hex_prefix(&hash_value_sorted(v), 6))
             .collect()
     })
 }
@@ -460,97 +531,82 @@ fn stable_tool_fingerprint_hash(tools: &Value) -> [u8; 32] {
         return hash_value(&Value::Null);
     };
 
-    let mut fingerprints: Vec<Value> = tools_arr
+    struct ToolFingerprint<'a> {
+        is_function: bool,
+        tool_type: &'a Value,
+        name: &'a Value,
+        schema: &'a Value,
+        schema_hash: [u8; 32],
+    }
+
+    let mut fingerprints: Vec<ToolFingerprint<'_>> = tools_arr
         .iter()
         .map(|tool| {
             // OpenAI function 形态：tools[i].function.{name, parameters}
             if let Some(func) = tool.get("function") {
-                let mut map = serde_json::Map::new();
-                map.insert(
-                    "type".to_string(),
-                    tool.get("type").cloned().unwrap_or(Value::Null),
-                );
-                map.insert(
-                    "name".to_string(),
-                    func.get("name").cloned().unwrap_or(Value::Null),
-                );
-                map.insert(
-                    "parameters".to_string(),
-                    func.get("parameters").cloned().unwrap_or(Value::Null),
-                );
-                Value::Object(map)
+                let schema = func.get("parameters").unwrap_or(&Value::Null);
+                ToolFingerprint {
+                    is_function: true,
+                    tool_type: tool.get("type").unwrap_or(&Value::Null),
+                    name: func.get("name").unwrap_or(&Value::Null),
+                    schema,
+                    schema_hash: hash_value_sorted(schema),
+                }
             } else {
                 // 非 function 形态（Anthropic / Responses direct）。
                 // 始终包含顶层 type，以避免同名的不同 tool 类型之间发生碰撞。
-                let mut map = serde_json::Map::new();
-                map.insert(
-                    "type".to_string(),
-                    tool.get("type").cloned().unwrap_or(Value::Null),
-                );
-                map.insert(
-                    "name".to_string(),
-                    tool.get("name").cloned().unwrap_or(Value::Null),
-                );
                 // 优先用 parameters（Responses direct），回退到 input_schema（Anthropic）。
                 let schema = tool
                     .get("parameters")
                     .or_else(|| tool.get("input_schema"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                map.insert("schema".to_string(), schema);
-                Value::Object(map)
+                    .unwrap_or(&Value::Null);
+                ToolFingerprint {
+                    is_function: false,
+                    tool_type: tool.get("type").unwrap_or(&Value::Null),
+                    name: tool.get("name").unwrap_or(&Value::Null),
+                    schema,
+                    schema_hash: hash_value_sorted(schema),
+                }
             }
         })
         .collect();
 
-    // 在计算 schema 哈希用于排序之前，先递归排序每个指纹 schema 中的
-    // JSON 对象键。覆盖三种 schema 键名："parameters"（OpenAI function）、
-    // "schema"（非 function）、以及 "input_schema"（旧 Anthropic）。
-    for fp in &mut fingerprints {
-        let obj = fp.as_object();
-        let has_params = obj.is_some_and(|m| m.contains_key("parameters"));
-        let has_schema = obj.is_some_and(|m| m.contains_key("schema"));
-
-        let schema = if has_params {
-            fp.get_mut("parameters")
-        } else if has_schema {
-            fp.get_mut("schema")
-        } else {
-            fp.get_mut("input_schema")
-        };
-        if let Some(schema) = schema {
-            sort_schema_keys_recursive(schema);
-        }
-    }
-
     // 按 (name, type, schema_hash) 排序指纹以获得确定性顺序。当重复的
     // name + type 具有不同 schema 时避免碰撞——tool 顺序变化不再导致哈希漂移。
     fingerprints.sort_by(|a, b| {
-        let name_a = a.get("name").and_then(Value::as_str).unwrap_or("");
-        let name_b = b.get("name").and_then(Value::as_str).unwrap_or("");
-        let type_a = a.get("type").and_then(Value::as_str).unwrap_or("");
-        let type_b = b.get("type").and_then(Value::as_str).unwrap_or("");
-
-        let schema_a = a
-            .get("parameters")
-            .or_else(|| a.get("schema"))
-            .or_else(|| a.get("input_schema"));
-        let schema_b = b
-            .get("parameters")
-            .or_else(|| b.get("schema"))
-            .or_else(|| b.get("input_schema"));
+        let name_a = a.name.as_str().unwrap_or("");
+        let name_b = b.name.as_str().unwrap_or("");
+        let type_a = a.tool_type.as_str().unwrap_or("");
+        let type_b = b.tool_type.as_str().unwrap_or("");
 
         name_a
             .cmp(name_b)
             .then_with(|| type_a.cmp(type_b))
-            .then_with(|| {
-                let hash_a = schema_a.map_or([0u8; 32], hash_value);
-                let hash_b = schema_b.map_or([0u8; 32], hash_value);
-                hash_a.cmp(&hash_b)
-            })
+            .then_with(|| a.schema_hash.cmp(&b.schema_hash))
     });
 
-    hash_value(&Value::Array(fingerprints))
+    // 外层指纹对象键序固定为 type, name, parameters|schema（不对外层键排序），
+    // 仅对嵌套 schema 递归排键序——与原 Map 构造 + sort_schema_keys_recursive(schema) 逐字节一致。
+    let mut w = Sha256Writer::new();
+    let _ = w.write_all(b"[");
+    for (i, fp) in fingerprints.iter().enumerate() {
+        if i > 0 {
+            let _ = w.write_all(b",");
+        }
+        let _ = w.write_all(b"{\"type\":");
+        let _ = write_json_value(&mut w, fp.tool_type, false);
+        let _ = w.write_all(b",\"name\":");
+        let _ = write_json_value(&mut w, fp.name, false);
+        if fp.is_function {
+            let _ = w.write_all(b",\"parameters\":");
+        } else {
+            let _ = w.write_all(b",\"schema\":");
+        }
+        let _ = write_json_value(&mut w, fp.schema, true);
+        let _ = w.write_all(b"}");
+    }
+    let _ = w.write_all(b"]");
+    w.finalize()
 }
 
 /// tools[] description 软维指纹（按 name 排序后哈希 description 文本）。
@@ -559,7 +615,7 @@ fn tools_description_hash(tools: &Value) -> [u8; 32] {
     let Some(tools_arr) = tools.as_array() else {
         return hash_value(&Value::Null);
     };
-    let mut pairs: Vec<(String, String)> = tools_arr
+    let mut pairs: Vec<(&str, &str)> = tools_arr
         .iter()
         .map(|tool| {
             let name = tool
@@ -570,8 +626,7 @@ fn tools_description_hash(tools: &Value) -> [u8; 32] {
                         .and_then(|f| f.get("name"))
                         .and_then(Value::as_str)
                 })
-                .unwrap_or("")
-                .to_string();
+                .unwrap_or("");
             let desc = tool
                 .get("description")
                 .and_then(Value::as_str)
@@ -580,12 +635,11 @@ fn tools_description_hash(tools: &Value) -> [u8; 32] {
                         .and_then(|f| f.get("description"))
                         .and_then(Value::as_str)
                 })
-                .unwrap_or("")
-                .to_string();
+                .unwrap_or("");
             (name, desc)
         })
         .collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    pairs.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
     let mut hasher = Sha256::new();
     for (name, desc) in pairs {
         hasher.update(name.as_bytes());
@@ -1875,11 +1929,9 @@ mod tests {
     #[test]
     fn test_early_message_item_hashes() {
         // 测试 12 位 hex 前缀格式
-        let messages = extract_early_messages(
-            &anthropic_body("sys", json!([]), vec!["hello", "world"]),
-            ApiKind::Anthropic,
-        );
-        let hashes = early_message_item_hashes(&messages);
+        let body = anthropic_body("sys", json!([]), vec!["hello", "world"]);
+        let messages = extract_early_messages(&body, ApiKind::Anthropic);
+        let hashes = early_message_item_hashes(messages.as_deref());
         assert_eq!(hashes.len(), 2);
         for prefix in &hashes {
             assert_eq!(prefix.len(), 12, "each prefix must be exactly 12 hex chars");
@@ -1908,17 +1960,13 @@ mod tests {
         }
 
         // 测试位置识别：变化位置的 hash 不同
-        let before = extract_early_messages(
-            &anthropic_body("sys", json!([]), vec!["first", "second", "third"]),
-            ApiKind::Anthropic,
-        );
-        let after = extract_early_messages(
-            &anthropic_body("sys", json!([]), vec!["first", "changed", "third"]),
-            ApiKind::Anthropic,
-        );
+        let before_body = anthropic_body("sys", json!([]), vec!["first", "second", "third"]);
+        let after_body = anthropic_body("sys", json!([]), vec!["first", "changed", "third"]);
+        let before = extract_early_messages(&before_body, ApiKind::Anthropic);
+        let after = extract_early_messages(&after_body, ApiKind::Anthropic);
 
-        let previous = early_message_item_hashes(&before);
-        let current = early_message_item_hashes(&after);
+        let previous = early_message_item_hashes(before.as_deref());
+        let current = early_message_item_hashes(after.as_deref());
 
         assert_eq!(previous.len(), 3);
         assert_eq!(current.len(), 3);
@@ -2320,5 +2368,319 @@ mod tests {
         assert!(state.cache.lock().unwrap().2.contains(&id.parent));
         observe_cache_usage(&state, &id.parent, 5, 0);
         assert!(!state.cache.lock().unwrap().2.contains(&id.parent));
+    }
+
+    // ── Phase 4 回归护栏：流式无克隆哈希与原 clone+sort+to_vec 逐字节一致 ──
+
+    fn oracle_hash_value(value: &Value) -> [u8; 32] {
+        let bytes = serde_json::to_vec(value).unwrap_or_default();
+        let digest = Sha256::digest(&bytes);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    fn oracle_compute_structural_hash_with(
+        body: &Value,
+        kind: ApiKind,
+        options: DriftObserveOptions,
+    ) -> StructuralHash {
+        let mut sys = match kind {
+            ApiKind::Anthropic => body.get("system").cloned().unwrap_or(Value::Null),
+            ApiKind::OpenAiChat => body
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter().find(|m| {
+                        m.get("role")
+                            .and_then(|r| r.as_str())
+                            .is_some_and(is_openai_system_role)
+                    })
+                })
+                .and_then(|m| m.get("content").cloned())
+                .unwrap_or(Value::Null),
+            ApiKind::OpenAiResponses => {
+                let instr = body.get("instructions").and_then(|v| match v {
+                    Value::Null => None,
+                    Value::String(s) if s.trim().is_empty() => None,
+                    _ => Some(v.clone()),
+                });
+                instr
+                    .or_else(|| {
+                        ["input", "messages"].into_iter().find_map(|key| {
+                            body.get(key)
+                                .and_then(Value::as_array)
+                                .and_then(|arr| {
+                                    arr.iter().find(|item| {
+                                        item.get("role")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(is_openai_system_role)
+                                    })
+                                })
+                                .and_then(|item| item.get("content").cloned())
+                        })
+                    })
+                    .unwrap_or(Value::Null)
+            }
+        };
+        sort_schema_keys_recursive(&mut sys);
+        let system = oracle_hash_value(&sys);
+
+        let tools_val = body.get("tools").cloned().unwrap_or(Value::Null);
+        let tools = match tools_val.as_array() {
+            None => oracle_hash_value(&Value::Null),
+            Some(tools_arr) => {
+                let mut fps: Vec<Value> = tools_arr
+                    .iter()
+                    .map(|tool| {
+                        if let Some(func) = tool.get("function") {
+                            let mut map = serde_json::Map::new();
+                            map.insert(
+                                "type".to_string(),
+                                tool.get("type").cloned().unwrap_or(Value::Null),
+                            );
+                            map.insert(
+                                "name".to_string(),
+                                func.get("name").cloned().unwrap_or(Value::Null),
+                            );
+                            map.insert(
+                                "parameters".to_string(),
+                                func.get("parameters").cloned().unwrap_or(Value::Null),
+                            );
+                            Value::Object(map)
+                        } else {
+                            let mut map = serde_json::Map::new();
+                            map.insert(
+                                "type".to_string(),
+                                tool.get("type").cloned().unwrap_or(Value::Null),
+                            );
+                            map.insert(
+                                "name".to_string(),
+                                tool.get("name").cloned().unwrap_or(Value::Null),
+                            );
+                            let schema = tool
+                                .get("parameters")
+                                .or_else(|| tool.get("input_schema"))
+                                .cloned()
+                                .unwrap_or(Value::Null);
+                            map.insert("schema".to_string(), schema);
+                            Value::Object(map)
+                        }
+                    })
+                    .collect();
+                for fp in &mut fps {
+                    let has_params = fp.as_object().is_some_and(|m| m.contains_key("parameters"));
+                    let has_schema = fp.as_object().is_some_and(|m| m.contains_key("schema"));
+                    let schema = if has_params {
+                        fp.get_mut("parameters")
+                    } else if has_schema {
+                        fp.get_mut("schema")
+                    } else {
+                        fp.get_mut("input_schema")
+                    };
+                    if let Some(s) = schema {
+                        sort_schema_keys_recursive(s);
+                    }
+                }
+                fps.sort_by(|a, b| {
+                    let name_a = a.get("name").and_then(Value::as_str).unwrap_or("");
+                    let name_b = b.get("name").and_then(Value::as_str).unwrap_or("");
+                    let type_a = a.get("type").and_then(Value::as_str).unwrap_or("");
+                    let type_b = b.get("type").and_then(Value::as_str).unwrap_or("");
+                    let schema_a = a
+                        .get("parameters")
+                        .or_else(|| a.get("schema"))
+                        .or_else(|| a.get("input_schema"));
+                    let schema_b = b
+                        .get("parameters")
+                        .or_else(|| b.get("schema"))
+                        .or_else(|| b.get("input_schema"));
+                    name_a
+                        .cmp(name_b)
+                        .then_with(|| type_a.cmp(type_b))
+                        .then_with(|| {
+                            let ha = schema_a.map_or([0u8; 32], oracle_hash_value);
+                            let hb = schema_b.map_or([0u8; 32], oracle_hash_value);
+                            ha.cmp(&hb)
+                        })
+                });
+                oracle_hash_value(&Value::Array(fps))
+            }
+        };
+
+        let tools_description = if options.tools_description {
+            Some(match tools_val.as_array() {
+                None => oracle_hash_value(&Value::Null),
+                Some(tools_arr) => {
+                    let mut pairs: Vec<(String, String)> = tools_arr
+                        .iter()
+                        .map(|tool| {
+                            let name = tool
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    tool.get("function")
+                                        .and_then(|f| f.get("name"))
+                                        .and_then(Value::as_str)
+                                })
+                                .unwrap_or("")
+                                .to_string();
+                            let desc = tool
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    tool.get("function")
+                                        .and_then(|f| f.get("description"))
+                                        .and_then(Value::as_str)
+                                })
+                                .unwrap_or("")
+                                .to_string();
+                            (name, desc)
+                        })
+                        .collect();
+                    pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                    let mut hasher = Sha256::new();
+                    for (name, desc) in pairs {
+                        hasher.update(name.as_bytes());
+                        hasher.update([0u8]);
+                        hasher.update(desc.as_bytes());
+                        hasher.update([0u8]);
+                    }
+                    let digest = hasher.finalize();
+                    let mut out = [0u8; 32];
+                    out.copy_from_slice(&digest);
+                    out
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut early_val = match messages_array(body, kind) {
+            None => Value::Null,
+            Some(messages) => {
+                let early: Vec<Value> = match kind {
+                    ApiKind::Anthropic => messages
+                        .iter()
+                        .take(EARLY_MESSAGES_WINDOW)
+                        .cloned()
+                        .collect(),
+                    ApiKind::OpenAiChat | ApiKind::OpenAiResponses => messages
+                        .iter()
+                        .filter(|m| {
+                            m.get("role")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| !is_openai_system_role(s))
+                        })
+                        .take(EARLY_MESSAGES_WINDOW)
+                        .cloned()
+                        .collect(),
+                };
+                Value::Array(early)
+            }
+        };
+        sort_schema_keys_recursive(&mut early_val);
+        let early_messages = oracle_hash_value(&early_val);
+        let early_message_item_hashes = early_val.as_array().map_or_default(|items| {
+            items
+                .iter()
+                .map(|v| hex_prefix(&oracle_hash_value(v), 6))
+                .collect()
+        });
+
+        StructuralHash {
+            system,
+            tools,
+            early_messages,
+            early_message_item_hashes,
+            tools_description,
+        }
+    }
+
+    #[test]
+    fn streaming_hash_matches_oracle_byte_for_byte_across_kinds_and_edges() {
+        // 含 arbitrary_precision 浮点/大整数、转义字符、Unicode、逆序键、三种 tool 形态、
+        // 缺失/非数组边界与 tools_description 开启。
+        let arb_body: Value = serde_json::from_str(
+            r#"{
+                "system": [
+                    {"z": 1.000, "a": 90071992547409931234567890, "text": "line1\n\"quote\"\t\\slash\\中文🚀", "flag": true, "nil": null}
+                ],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "zeta",
+                            "description": "desc z",
+                            "parameters": {"z_prop": {"b": 0.10, "a": -0.0}, "a_prop": [1, 2.50, {"y": 1, "x": 2}]}
+                        }
+                    },
+                    {
+                        "name": "alpha",
+                        "type": "custom",
+                        "description": "desc a",
+                        "input_schema": {"required": ["b", "a"], "properties": {"z": {"type": "string"}, "a": {"type": "number"}}}
+                    },
+                    {
+                        "type": "function",
+                        "name": "beta",
+                        "description": "desc b",
+                        "parameters": {"properties": {"k2": {"enum": ["x", "y"]}, "k1": {"default": 1e5}}, "type": "object"}
+                    },
+                    {
+                        "type": "function",
+                        "name": "beta",
+                        "description": "duplicate name different schema",
+                        "parameters": {"type": "object", "properties": {"other": {"type": "boolean"}}}
+                    }
+                ],
+                "messages": [
+                    {"role": "system", "content": {"b": 2, "a": 1.500}},
+                    {"role": "user", "content": [{"z": "hi\u0000\u001f", "a": 42}]},
+                    {"role": "assistant", "content": "ok"},
+                    {"role": "developer", "content": "dev"}
+                ],
+                "instructions": "   ",
+                "input": [
+                    {"role": "developer", "content": [{"b": 2, "a": 1}]},
+                    {"role": "user", "content": "hello"},
+                    {"type": "function_call", "call_id": "c1", "arguments": "{\"z\":1,\"a\":2}"}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let edge_bodies: Vec<Value> = vec![
+            arb_body,
+            json!({}),
+            json!({"system": null, "tools": "not-an-array", "messages": "not-an-array"}),
+            json!({"instructions": "non-empty instructions", "tools": [], "input": []}),
+            json!({
+                "tools": [
+                    {"type": {"z": 1, "a": 2}, "name": {"y": 1, "x": 2}, "parameters": {"z": 1, "a": 2}}
+                ],
+                "messages": []
+            }),
+        ];
+
+        for body in &edge_bodies {
+            for kind in [
+                ApiKind::Anthropic,
+                ApiKind::OpenAiChat,
+                ApiKind::OpenAiResponses,
+            ] {
+                for tools_desc in [false, true] {
+                    let opts = DriftObserveOptions {
+                        tools_description: tools_desc,
+                    };
+                    let actual = compute_structural_hash_with(body, kind, opts);
+                    let expected = oracle_compute_structural_hash_with(body, kind, opts);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for kind={kind}, tools_desc={tools_desc}, body={body}"
+                    );
+                }
+            }
+        }
     }
 }

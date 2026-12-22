@@ -122,6 +122,7 @@ pub(crate) async fn deliver_response(
 ) -> Result<Response, AppError> {
     let upstream = match executed {
         ExecutedUpstream::Preloaded { status, stream } => {
+            prepared.body_json = Value::Null;
             return build_sse_response(status, stream);
         }
         ExecutedUpstream::Raw(resp) if resp.status.is_success() => *resp,
@@ -132,6 +133,9 @@ pub(crate) async fn deliver_response(
             }
         }
     };
+    // 所有可能触发重试/重编码的路径（401、unfit、encrypted reasoning）已结束，
+    // 响应读取与转发期间不再需要 body_json，立即释放树内存。
+    prepared.body_json = Value::Null;
     let status = upstream.status;
 
     // 响应转换

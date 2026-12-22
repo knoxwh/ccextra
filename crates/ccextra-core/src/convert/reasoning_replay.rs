@@ -14,6 +14,28 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_input_items_prefix(items: &[Value]) -> String {
+    let mut writer = Sha256Writer(Sha256::new());
+    for item in items {
+        writer.0.update(b"\0item\0");
+        let _ = serde_json::to_writer(&mut writer, item);
+    }
+    hex::encode(writer.0.finalize())
+}
+
 /// 计算 input 数组前缀指纹(对齐 CPA codexReplayInputPrefixFingerprint)。
 /// 用于 marker 锚定,请求侧算好传给响应侧缓存写入。
 pub fn compute_input_prefix_fingerprint(body: &Value) -> String {
@@ -22,12 +44,7 @@ pub fn compute_input_prefix_fingerprint(body: &Value) -> String {
         .and_then(|v| v.as_array())
         .map(|a| a.as_slice())
         .unwrap_or(&[]);
-    let mut hasher = Sha256::new();
-    for item in input_items {
-        hasher.update(b"\0item\0");
-        hasher.update(serde_json::to_vec(item).unwrap_or_default());
-    }
-    hex::encode(hasher.finalize())
+    hash_input_items_prefix(input_items)
 }
 
 /// call_id 匹配候选(对齐 codexReplayComparableCallIDs):
@@ -401,16 +418,10 @@ fn assistant_message_fingerprint(item: &Value) -> String {
 /// 逐项吸收 `\0item\0` + 原始 JSON 字节,sha256 hex。
 /// end 越界返回空串。
 pub fn input_prefix_fingerprint(input_items: &[Value], end: usize) -> String {
-    use sha2::{Digest, Sha256};
     if end > input_items.len() {
         return String::new();
     }
-    let mut hasher = Sha256::new();
-    for item in &input_items[..end] {
-        hasher.update(b"\0item\0");
-        hasher.update(serde_json::to_vec(item).unwrap_or_default());
-    }
-    hex::encode(hasher.finalize())
+    hash_input_items_prefix(&input_items[..end])
 }
 
 /// turn 边界 marker 类型(对齐 CPA CodexReasoningReplayTurnType,改名避免
@@ -1387,5 +1398,49 @@ mod tests {
     fn test_insert_replay_turns_empty() {
         let mut body = json!({"input": []});
         assert!(!insert_replay_turns(&mut body, vec![], false));
+    }
+
+    #[test]
+    fn test_prefix_fingerprint_streaming_matches_to_vec_oracle() {
+        fn oracle(items: &[Value]) -> String {
+            let mut hasher = Sha256::new();
+            for item in items {
+                hasher.update(b"\0item\0");
+                hasher.update(serde_json::to_vec(item).unwrap_or_default());
+            }
+            hex::encode(hasher.finalize())
+        }
+
+        let body: Value = serde_json::from_str(
+            r#"{
+                "input": [
+                    {"type": "message", "role": "user", "content": "hi\n中文\"q\""},
+                    {"type": "function_call", "call_id": "c1", "arguments": "{\"z\":1.500,\"a\":900719925474099312345}"},
+                    {"z": 1, "a": 2, "n": 0.00}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let items = body["input"].as_array().unwrap();
+        assert_eq!(compute_input_prefix_fingerprint(&body), oracle(items));
+        for end in 0..=items.len() {
+            assert_eq!(
+                input_prefix_fingerprint(items, end),
+                oracle(&items[..end]),
+                "end={end}"
+            );
+        }
+        assert_eq!(input_prefix_fingerprint(items, items.len() + 1), "");
+
+        // 空 input 与非数组/缺失 input
+        assert_eq!(
+            compute_input_prefix_fingerprint(&json!({"input": []})),
+            oracle(&[])
+        );
+        assert_eq!(compute_input_prefix_fingerprint(&json!({})), oracle(&[]));
+        assert_eq!(
+            compute_input_prefix_fingerprint(&json!({"input": "not-array"})),
+            oracle(&[])
+        );
     }
 }

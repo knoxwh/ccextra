@@ -55,6 +55,8 @@ pub async fn handle_messages(
             unfit_generation,
         )
         .await?;
+        // 入站原文已在 prepare 内解析完毕，立即释放，避免在等待上游与流式转发期间常驻内存。
+        drop(bytes);
         fields = Some(crate::http::access_log::AccessFields::from_prepared(
             &prepared,
         ));
