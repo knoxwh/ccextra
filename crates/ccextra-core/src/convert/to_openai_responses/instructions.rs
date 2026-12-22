@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use crate::convert::{is_ignorable_system_text, strip_attribution_line};
 
-/// 为 GPT/Grok/Gemini 上游清洗 Claude system prompt(白名单保留核心上下文,剥离触发过度推理的块)。
+/// 为 GPT/Grok/Chat 上游清洗 Claude system prompt(白名单保留核心上下文,剥离触发过度推理的块)。
 ///
 /// **保留**(白名单):
 /// - `# Memory` — 持久化内存路径与 schema
@@ -15,7 +15,7 @@ use crate::convert::{is_ignorable_system_text, strip_attribution_line};
 /// - CLAUDE.md / memory / 项目指令内容
 /// - **无段落标记的普通文本**(用户自定义 system prompt)
 ///
-/// **丢弃**(触发 GPT-5/Grok/Gemini 过度推理):
+/// **丢弃**(触发 GPT-5/Grok 过度推理):
 /// - `<identity>` — Claude 品牌、模型族、平台描述
 /// - `<safety_guardrails>` — 风险分级决策树、注入防御、秘密保护
 /// - `<git_safety>` — commit/push 规则、破坏性操作确认
@@ -30,16 +30,12 @@ use crate::convert::{is_ignorable_system_text, strip_attribution_line};
 ///
 /// 实现策略:按 XML 标签 / markdown header 分段,白名单匹配保留,黑名单丢弃,其余保留。
 ///
-/// Gemini/OpenAI-Chat 调用别名(功能相同,名称区分用途)。
-pub fn strip_claude_system_for_gemini(system: &str) -> String {
-    strip_claude_system_for_gpt(system)
-}
-
+/// OpenAI-Chat 调用别名(功能相同,名称区分用途)。
 pub fn strip_claude_system_for_chat(system: &str) -> String {
     strip_claude_system_for_gpt(system)
 }
 
-/// 内部实现(GPT/Grok/Gemini/Chat 共用)
+/// 内部实现(GPT/Grok/Chat 共用)
 pub(crate) fn strip_claude_system_for_gpt(system: &str) -> String {
     // 先剥前导计费归属行:归属行与指令同块时保留剩余指令(对齐 sub2api be4a4990)
     let system = strip_attribution_line(system);

@@ -1,39 +1,24 @@
 // 协议转换:独立 body-to-body 转换
 //
 // - passthrough / to_openai_chat / to_openai_responses
-// - gemini / gemini_response / gemini_schema / claude_tool_args
-// - message_convert / reasoning_replay / kimi_thinking_replay
-// - fix_json / shorten / signature / tool_id / tool_sanitize
+// - message_convert / schema_refs / reasoning_replay / kimi_thinking_replay
+// - fix_json / shorten / signature / tool_id
 
 use thiserror::Error;
 
-pub mod claude_tool_args;
 pub mod fix_json;
-pub mod gemini;
-pub mod gemini_response;
-pub mod gemini_schema;
 pub mod kimi_thinking_replay;
 pub mod message_convert;
 pub mod passthrough;
 pub mod reasoning_replay;
+mod schema_refs;
 pub mod shorten;
 pub mod signature;
 pub mod to_openai_chat;
 pub mod to_openai_responses;
 pub mod tool_id;
-pub mod tool_sanitize;
 
-pub use claude_tool_args::{
-    ToolArgStreamState, claude_tool_is_parameterless, clean_claude_tool_arguments,
-    clean_claude_tool_arguments_raw,
-};
 pub use fix_json::fix_json_quotes;
-pub use gemini::{convert_to_gemini, convert_to_gemini_with_registry};
-pub use gemini_response::{
-    GeminiStreamState, convert_gemini_response, convert_gemini_stream_chunk,
-    finalize_gemini_stream, force_finalize_gemini_stream, resolve_claude_message_id,
-};
-pub use gemini_schema::clean_json_schema_for_gemini;
 pub use kimi_thinking_replay::{
     KimiThinkingReplayStreamAccumulator, content_from_message_response, content_is_replayable,
     is_kimi_thinking_replay_model, kimi_thinking_replay_model_family, normalize_cached_content,
@@ -118,7 +103,7 @@ pub fn is_ignorable_system_text(text: &str, upstream_model: &str) -> bool {
 /// messages 内 role=system 消息 → `<system-reminder>` 文本(对齐 CPA common.ClaudeMessageSystemReminderText)
 ///
 /// 仅取 text 块;剥 attribution 行,跳过 [`is_ignorable_system_text`];无有效内容返回 None。
-/// Gemini / Chat / Responses 三条转换链共用。
+/// Chat / Responses 两条转换链共用。
 pub(crate) fn system_reminder_text(
     content: Option<&serde_json::Value>,
     upstream_model: &str,

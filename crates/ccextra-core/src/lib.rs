@@ -2,7 +2,7 @@
 //
 // 职责:
 // - cache_stabilization/ & normalize: 缓存稳定化与归一化管线
-// - convert/: Claude / OpenAI Chat / Responses / Gemini 协议转换
+// - convert/: Claude / OpenAI Chat / Responses 协议转换
 // - route: model → provider 路由决策
 // - proxy: 代理配置解析(数据面与 OAuth 共用)
 // - session: 会话身份派生

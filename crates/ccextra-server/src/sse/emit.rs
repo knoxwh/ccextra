@@ -1,6 +1,6 @@
 // SSE 帧构造公共函数
 //
-// 提取自 chat/responses/gemini 状态机的无状态帧构造器。
+// 提取自 chat/responses 状态机的无状态帧构造器。
 
 use bytes::Bytes;
 use serde_json::{Value, json};

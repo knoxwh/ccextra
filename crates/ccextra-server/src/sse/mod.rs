@@ -5,13 +5,12 @@
 // - chat:     OpenAI chat SSE → Anthropic SSE 状态机
 // - responses: OpenAI responses SSE → Anthropic SSE 状态机
 // - emit:     无状态帧构造函数(chat/responses 共用)
-// - gemini / non_stream
+// - non_stream
 // - replay_cache / kimi_thinking_replay_cache
 // - ttl_lru:  replay 账本共用的 TTL + 容量上限缓存
 
 pub mod chat;
 pub mod emit;
-pub mod gemini;
 pub mod kimi_thinking_replay_cache;
 pub mod non_stream;
 pub mod parser;
@@ -132,14 +131,12 @@ where
 ///
 /// `tool_names`:short→original 工具名还原表(请求转换侧产出;stream 需 'static,
 /// 内部用 Arc 共享)。
-/// `original_claude_request`:Gemini 转换前 Claude 请求 tools 快照,用于响应侧回剥占位 args。
 /// `inbound_model`:客户端入站 model 别名;仅 OpenAiResponses 用于预填 message_start。
 pub fn relay<S>(
     protocol: Protocol,
     stream: S,
     estimated_input_tokens: Option<usize>,
     tool_names: Option<Arc<HashMap<String, String>>>,
-    original_claude_request: Option<Arc<serde_json::Value>>,
     inbound_model: Option<&str>,
 ) -> SseStreamPin
 where
@@ -156,12 +153,6 @@ where
             estimated_input_tokens,
             tool_names,
             inbound_model,
-        ),
-        Protocol::Gemini => gemini::relay_gemini_to_anthropic(
-            stream,
-            estimated_input_tokens,
-            tool_names,
-            original_claude_request,
         ),
     };
     with_idle_keepalive(inner)
@@ -342,7 +333,7 @@ mod tests {
             futures::stream::once(async move { Ok(Bytes::from(responses_frames)) })
                 .chain(futures::stream::pending()),
         );
-        let out = relay(Protocol::OpenAiResponses, hanging, None, None, None, None);
+        let out = relay(Protocol::OpenAiResponses, hanging, None, None, None);
         let drained = tokio::time::timeout(std::time::Duration::from_secs(2), drain(out))
             .await
             .expect("终态后不得等上游 EOF");
@@ -357,7 +348,7 @@ mod tests {
             futures::stream::once(async move { Ok(Bytes::from(chat_frames)) })
                 .chain(futures::stream::pending()),
         );
-        let out = relay(Protocol::OpenAiChat, hanging, None, None, None, None);
+        let out = relay(Protocol::OpenAiChat, hanging, None, None, None);
         let drained = tokio::time::timeout(std::time::Duration::from_secs(2), drain(out))
             .await
             .expect("终态后不得等上游 EOF");

@@ -9,10 +9,9 @@ use ccextra_core::cache_stabilization::{
     DriftApiKind, DriftObserveOptions, maybe_observe_request_drift_with, observe_cache_usage,
 };
 use ccextra_core::convert::{
-    clamp_passthrough_effort, convert_passthrough, convert_to_gemini_with_registry,
-    convert_to_openai_chat_with, convert_to_openai_responses_with, ensure_grok_reasoning_summary,
-    is_kimi_thinking_replay_model, is_thinking_signature_invalid,
-    kimi_thinking_replay_model_family, sanitize_gpt_reasoning_items,
+    clamp_passthrough_effort, convert_passthrough, convert_to_openai_chat_with,
+    convert_to_openai_responses_with, ensure_grok_reasoning_summary, is_kimi_thinking_replay_model,
+    is_thinking_signature_invalid, kimi_thinking_replay_model_family, sanitize_gpt_reasoning_items,
     sanitize_openai_chat_after_payload, sanitize_passthrough_prompt,
     trim_encrypted_reasoning_items,
 };
@@ -30,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::http::auth::check_secret;
 use crate::http::claude_relay::{claude_inbound_user_agent, claude_passthrough_headers};
-use crate::http::error::{AppError, to_anthropic_error, to_google_anthropic_error};
+use crate::http::error::{AppError, to_anthropic_error};
 use crate::http::retry::parse_retry_after;
 use crate::http::{AppState, PayloadRule};
 use crate::sse::SseStreamPin;
@@ -163,22 +162,10 @@ enum ReplayTap {
 /// 每个上游 SSE 字节块喂给 replay 提取器
 type ReplayPush = Box<dyn FnMut(&[u8]) + Send>;
 
-/// Gemini 响应侧回剥占位 tool args 只读原始请求的 tools;
-/// 快照仅保留 tools,避免长会话全量 body 深克隆。
-fn tools_only_snapshot(body: &Value) -> Value {
-    let mut snapshot = serde_json::Map::new();
-    if let Some(tools) = body.get("tools") {
-        snapshot.insert("tools".to_string(), tools.clone());
-    }
-    Value::Object(snapshot)
-}
-
 struct RelayParams {
     protocol: Protocol,
     estimated_input_tokens: Option<usize>,
     tool_names: Option<Arc<HashMap<String, String>>>,
-    /// 转换前 Claude 请求 tools 快照(Gemini 响应用来回剥占位 tool args)
-    original_claude_request: Option<Arc<Value>>,
     replay_tap: ReplayTap,
     /// 客户端入站 model 别名(Responses message_start 预填)
     inbound_model: Option<Arc<str>>,
@@ -246,7 +233,6 @@ where
         stream,
         params.estimated_input_tokens,
         params.tool_names,
-        params.original_claude_request,
         params.inbound_model.as_deref(),
     )
 }
@@ -324,8 +310,6 @@ pub(crate) struct PreparedMessageRequest {
     pub inbound_query: Option<String>,
     pub estimated_input_tokens: Option<usize>,
     pub tool_names: Option<Arc<HashMap<String, String>>>,
-    /// 转换前 Claude 请求 tools 快照(仅 Gemini;响应用来回剥占位 tool args)
-    pub original_claude_request: Option<Arc<Value>>,
     /// 按协议互斥的响应侧 replay 作用域(Responses / Kimi)
     pub replay: ReplayScope,
     /// 客户端入站 model 别名(body.model 路由前;Responses 回包 message_start 预填)
@@ -397,7 +381,7 @@ pub(crate) async fn prepare_message_request(
 ) -> Result<PreparedMessageRequest, AppError> {
     let normalize_enabled = config_snapshot.runtime.normalize.enabled;
     let drift_enabled = config_snapshot.runtime.normalize.drift_detector;
-    let mut drift_parent_for_usage: Option<String> = None;
+    let drift_parent_for_usage: Option<String>;
     let log_request_body = config_snapshot.runtime.logging.request_body;
     let thinking_registry = &config_snapshot.runtime.thinking_registry;
     let request_id = headers
@@ -460,7 +444,6 @@ pub(crate) async fn prepare_message_request(
     };
 
     let mut tool_names: Option<Arc<HashMap<String, String>>> = None;
-    let mut original_claude_request: Option<Arc<Value>> = None;
     let mut request_fingerprint = String::new();
     let mut kimi_replay_applied = false;
 
@@ -576,18 +559,6 @@ pub(crate) async fn prepare_message_request(
                 }
                 request_fingerprint =
                     ccextra_core::convert::compute_input_prefix_fingerprint(&body_json);
-            }
-        }
-        Protocol::Gemini => {
-            original_claude_request = Some(Arc::new(tools_only_snapshot(&body_json)));
-            let (gemini_body, short_to_original) = convert_to_gemini_with_registry(
-                &body_json,
-                &route.upstream_model,
-                thinking_registry,
-            );
-            body_json = gemini_body;
-            if !short_to_original.is_empty() {
-                tool_names = Some(Arc::new(short_to_original));
             }
         }
     }
@@ -780,7 +751,6 @@ pub(crate) async fn prepare_message_request(
             .map(str::to_string),
         estimated_input_tokens,
         tool_names,
-        original_claude_request,
         replay,
         inbound_model: Arc::from(model.as_str()),
         token_scope: session_id
@@ -1211,7 +1181,6 @@ async fn recover_upstream_error(
     }
 
     Ok(Err(build_upstream_error_response(
-        prepared.route.protocol,
         err.status,
         &err.bytes,
         err.truncated,
@@ -1327,7 +1296,7 @@ pub(crate) async fn deliver_response(
         }
         // 非 Claude 协议必须转换:converted 为 None 表示转换层无输出(非法 JSON、
         // 缺 choices/response 等形状问题),不得原样透传上游字节(客户端收到非 Anthropic
-        // 形状且状态码 200)。Gemini 的 {"error":…} 由转换层产出空消息,不经此路径。
+        // 形状且状态码 200)。
         let payload = if !matches!(prepared.route.protocol, Protocol::Claude) {
             match converted.and_then(|out| serde_json::to_vec(&out).ok()) {
                 Some(bytes) => Bytes::from(bytes),
@@ -1589,14 +1558,8 @@ fn observe_non_stream_success(prepared: &PreparedMessageRequest, v: &Value) {
                         .unwrap_or(0),
                 )
             }
-            _ => (0, 0),
         };
-        if matches!(
-            prepared.route.protocol,
-            Protocol::Claude | Protocol::OpenAiChat | Protocol::OpenAiResponses
-        ) {
-            observe_cache_usage(drift, parent, cache_read, cache_creation);
-        }
+        observe_cache_usage(drift, parent, cache_read, cache_creation);
     }
 }
 
@@ -1607,9 +1570,6 @@ fn record_non_stream_input_tokens(state: &AppState, prepared: &PreparedMessageRe
             Protocol::OpenAiChat => v.pointer("/usage/prompt_tokens").and_then(|t| t.as_i64()),
             Protocol::OpenAiResponses => responses_usage_root(v)
                 .pointer("/usage/input_tokens")
-                .and_then(|t| t.as_i64()),
-            Protocol::Gemini => v
-                .pointer("/usageMetadata/promptTokenCount")
                 .and_then(|t| t.as_i64()),
             Protocol::Claude => None,
         };
@@ -1633,20 +1593,11 @@ fn convert_non_stream_success(prepared: &PreparedMessageRequest, v: &Value) -> O
         Protocol::OpenAiResponses => {
             crate::sse::non_stream::responses_to_anthropic(v, prepared.tool_names.as_deref())
         }
-        Protocol::Gemini => {
-            use ccextra_core::convert::convert_gemini_response;
-            Some(convert_gemini_response(
-                v,
-                prepared.tool_names.as_deref().unwrap_or(&HashMap::new()),
-                prepared.original_claude_request.as_deref(),
-            ))
-        }
     }
 }
 
 /// 上游最终失败:转 Anthropic error 形状,透传/补齐 Retry-After。
 fn build_upstream_error_response(
-    protocol: Protocol,
     final_status: axum::http::StatusCode,
     final_bytes: &[u8],
     final_truncated: bool,
@@ -1664,9 +1615,6 @@ fn build_upstream_error_response(
             }
         }))
         .unwrap_or_default()
-    } else if matches!(protocol, Protocol::Gemini) {
-        // Google 输入 token 超限加 `prompt is too long: ` 前缀(对齐 CPA ff9339fe)
-        to_google_anthropic_error(final_bytes, final_status)
     } else {
         to_anthropic_error(final_bytes, final_status)
     };
@@ -1692,7 +1640,6 @@ fn build_stream_relay(
             protocol: prepared.route.protocol,
             estimated_input_tokens: prepared.estimated_input_tokens,
             tool_names: prepared.tool_names.clone(),
-            original_claude_request: prepared.original_claude_request.clone(),
             replay_tap: prepared.replay.stream_tap(),
             inbound_model: Some(Arc::clone(&prepared.inbound_model)),
             token_scope: prepared.token_scope.clone(),
@@ -1714,59 +1661,26 @@ mod tests {
         Box::pin(stream::iter(frames))
     }
 
-    async fn error_response_json(protocol: Protocol, body: &[u8]) -> Value {
-        let resp = build_upstream_error_response(
-            protocol,
-            axum::http::StatusCode::BAD_REQUEST,
-            body,
-            false,
-            None,
-        )
-        .unwrap();
+    async fn error_response_json(body: &[u8]) -> Value {
+        let resp =
+            build_upstream_error_response(axum::http::StatusCode::BAD_REQUEST, body, false, None)
+                .unwrap();
         let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
     }
 
-    /// 对齐 CPA ff9339fe:仅 Gemini 车道把输入 token 超限归一为 prompt is too long
+    /// 上游输入 token 超限错误消息在当前协议下原样透传,不加 Google 专用前缀
     #[tokio::test]
-    async fn google_token_exceeded_prefix_only_on_google_protocols() {
+    async fn google_token_exceeded_message_is_not_prefixed() {
         let msg = "The input token count (1050377) exceeds the maximum number of tokens allowed (1048576).";
         let body = serde_json::to_vec(
             &json!({"error": {"code": 400, "message": msg, "status": "INVALID_ARGUMENT"}}),
         )
         .unwrap();
-        let v = error_response_json(Protocol::Gemini, &body).await;
-        assert_eq!(v["error"]["message"], format!("prompt is too long: {msg}"));
-        for protocol in [
-            Protocol::OpenAiChat,
-            Protocol::OpenAiResponses,
-            Protocol::Claude,
-        ] {
-            let v = error_response_json(protocol, &body).await;
-            assert_eq!(v["error"]["message"], msg);
-        }
-    }
-
-    /// 快照仅保留 tools:响应侧回剥只读 tools,其余字段不进快照
-    #[test]
-    fn tools_only_snapshot_keeps_tools_and_drops_rest() {
-        let body = serde_json::json!({
-            "model": "m",
-            "messages": [{"role": "user", "content": "long history"}],
-            "tools": [{"name": "t", "input_schema": {"type": "object"}}],
-        });
-        let snapshot = tools_only_snapshot(&body);
-        assert_eq!(snapshot.get("tools"), body.get("tools"));
-        assert!(snapshot.get("messages").is_none());
-        assert!(snapshot.get("model").is_none());
-    }
-
-    #[test]
-    fn tools_only_snapshot_without_tools_is_empty_object() {
-        let body = serde_json::json!({"messages": []});
-        assert_eq!(tools_only_snapshot(&body), serde_json::json!({}));
+        let v = error_response_json(&body).await;
+        assert_eq!(v["error"]["message"], msg);
     }
 
     /// 多个心跳后到达 error 帧:心跳全部跳过,仍被首帧错误检测识别,message 可提取。
@@ -1827,7 +1741,6 @@ mod tests {
             inbound_query: None,
             estimated_input_tokens: None,
             tool_names: None,
-            original_claude_request: None,
             replay: ReplayScope::None,
             inbound_model: Arc::from("gpt-test"),
             token_scope: None,

@@ -124,14 +124,12 @@ fn test_openai_outbound_model_invalid_payload_falls_back_in_body() {
 
 #[test]
 fn test_non_openai_invalid_payload_model_keeps_body() {
-    for protocol in [Protocol::Claude, Protocol::Gemini] {
-        let mut body = json!({"model": null});
-        assert_eq!(
-            resolve_outbound_model(&mut body, "claude-opus-5", protocol),
-            "claude-opus-5"
-        );
-        assert!(body["model"].is_null());
-    }
+    let mut body = json!({"model": null});
+    assert_eq!(
+        resolve_outbound_model(&mut body, "claude-opus-5", Protocol::Claude),
+        "claude-opus-5"
+    );
+    assert!(body["model"].is_null());
 }
 
 #[test]
@@ -1840,7 +1838,7 @@ async fn retry_after_for_429(
         .await;
     let state = mock_state();
     let provider: ProviderConfig = yaml_serde::from_str(&format!(
-        "name: rl\nprotocol: {protocol}\nbase_url: {}\nkey: sk-test\nproxy_url: direct\nmodels:\n  - name: gemini-x\n    alias: rl\n",
+        "name: rl\nprotocol: {protocol}\nbase_url: {}\nkey: sk-test\nproxy_url: direct\nmodels:\n  - name: model-x\n    alias: rl\n",
         server.url
     ))
     .unwrap();
@@ -1855,17 +1853,19 @@ async fn retry_after_for_429(
 }
 
 #[tokio::test]
-async fn gemini_429_upstream_retry_after_header_passes_through() {
+async fn responses_429_upstream_retry_after_header_passes_through() {
     assert_eq!(
-        retry_after_for_429("gemini", Some("7")).await.as_deref(),
+        retry_after_for_429("openai_responses", Some("7"))
+            .await
+            .as_deref(),
         Some("7")
     );
 }
 
 #[tokio::test]
-async fn gemini_429_body_retry_info_not_used_for_retry_after() {
+async fn responses_429_body_retry_info_not_used_for_retry_after() {
     // 只透传上游 Retry-After 头,不从 body RetryInfo 推断
-    assert_eq!(retry_after_for_429("gemini", None).await, None);
+    assert_eq!(retry_after_for_429("openai_responses", None).await, None);
 }
 
 use crate::test_support::spawn_captured_server;

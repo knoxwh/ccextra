@@ -22,12 +22,7 @@ where
     // Claude 不提取 input tokens(下方 match 恒 None),整体跳过解析;
     // scope 缺失同样零成本透传。
     let active = scope.is_some() && !matches!(protocol, Protocol::Claude);
-    // 预过滤关键词按协议选:Gemini 的 usageMetadata 无小写 "usage" 子串,
-    // 其取值路径均含 promptTokenCount。
-    let usage_keyword = match protocol {
-        Protocol::Gemini => "promptTokenCount",
-        Protocol::Claude | Protocol::OpenAiChat | Protocol::OpenAiResponses => "usage",
-    };
+    let usage_keyword = "usage";
     let mut parser = crate::sse::parser::SseParser::new();
     async_stream::stream! {
         futures::pin_mut!(stream);
@@ -56,11 +51,6 @@ where
                                 .and_then(|tokens| usize::try_from(tokens).ok())
                                 .filter(|tokens| *tokens > 0),
                             Protocol::OpenAiResponses => extract_responses_input_tokens(&value),
-                            Protocol::Gemini => value
-                                .pointer("/usageMetadata/promptTokenCount")
-                                .and_then(serde_json::Value::as_u64)
-                                .and_then(|tokens| usize::try_from(tokens).ok())
-                                .filter(|tokens| *tokens > 0),
                             Protocol::Claude => None,
                         };
                         if let Some(tokens) = tokens
@@ -175,7 +165,6 @@ fn extract_cache_usage_tokens(
             Some((cache_read, cache_creation))
         }
         Protocol::OpenAiResponses => extract_responses_cache_usage(value),
-        Protocol::Gemini => None,
     }
 }
 
@@ -353,23 +342,6 @@ mod tests {
         )
         .await;
         assert_eq!(scope.0.lock().unwrap().get("s"), None);
-    }
-
-    #[tokio::test]
-    async fn tap_gemini_usage_survives_substring_prefilter() {
-        let scope = scope();
-        let frames = vec![
-            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n"
-                .to_string(),
-            "data: {\"usageMetadata\":{\"promptTokenCount\":9}}\n\n".to_string(),
-        ];
-        drain_tap(
-            ccextra_core::route::Protocol::Gemini,
-            Some(scope.clone()),
-            frames,
-        )
-        .await;
-        assert_eq!(scope.0.lock().unwrap().get("s"), Some(9));
     }
 
     #[tokio::test]

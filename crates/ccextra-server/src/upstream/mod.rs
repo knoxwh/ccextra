@@ -151,19 +151,11 @@ pub(crate) async fn encode_request_body(
 ///
 /// 版本前缀约定(与 参考实现/OpenAI 一致):anthropic 协议 base_url 不含版本,路径带 /v1;
 /// openai 协议 base_url 已含版本前缀(/v1 或 /v3 等),路径不带版本。
-fn endpoint_path(protocol: Protocol, is_stream: bool) -> String {
+fn endpoint_path(protocol: Protocol, _is_stream: bool) -> String {
     match protocol {
         Protocol::Claude => "/v1/messages".to_string(),
         Protocol::OpenAiChat => "/chat/completions".to_string(),
         Protocol::OpenAiResponses => "/responses".to_string(),
-        Protocol::Gemini => {
-            if is_stream {
-                // 对齐 Gemini CLI / CPA / sub2api:流式必须 ?alt=sse
-                "/v1beta/models/{model}:streamGenerateContent?alt=sse".to_string()
-            } else {
-                "/v1beta/models/{model}:generateContent".to_string()
-            }
-        }
     }
 }
 
@@ -561,13 +553,7 @@ impl UpstreamClient {
         // chatgpt-account-id 仅 Codex OAuth 订阅请求携带:禁 redirect(见 pool_key)+ zstd 压缩标记
         let codex_subscription = key.no_redirect;
 
-        // Gemini 端点需要替换 {model} 占位符
         let endpoint = endpoint_path(protocol, is_stream);
-        let endpoint = if matches!(protocol, Protocol::Gemini) {
-            endpoint.replace("{model}", upstream_model)
-        } else {
-            endpoint
-        };
 
         let endpoint = if matches!(protocol, Protocol::Claude) {
             append_inbound_query(&endpoint, query)
@@ -575,15 +561,10 @@ impl UpstreamClient {
             endpoint
         };
         let url = format!("{}{}", base_url.trim_end_matches('/'), endpoint);
-        // 认证头按协议:Gemini 直连用 x-goog-api-key(对齐 CPA gemini_executor,
-        // generativelanguage 不收 Bearer);其余 Bearer
         let ua = user_agent(protocol, upstream_model, user_agents, inbound_user_agent);
-        let mut req = axum::http::Request::builder().header(USER_AGENT, &ua);
-        if matches!(protocol, Protocol::Gemini) {
-            req = req.header("x-goog-api-key", api_key);
-        } else {
-            req = req.header(AUTHORIZATION, bearer_value(api_key)?);
-        }
+        let mut req = axum::http::Request::builder()
+            .header(USER_AGENT, &ua)
+            .header(AUTHORIZATION, bearer_value(api_key)?);
         for (name, value) in stream_headers(protocol, is_stream) {
             req = req.header(name, value);
         }
@@ -693,14 +674,6 @@ mod tests {
             endpoint_path(Protocol::OpenAiResponses, false),
             "/responses"
         );
-        assert_eq!(
-            endpoint_path(Protocol::Gemini, false),
-            "/v1beta/models/{model}:generateContent"
-        );
-        assert_eq!(
-            endpoint_path(Protocol::Gemini, true),
-            "/v1beta/models/{model}:streamGenerateContent?alt=sse"
-        );
     }
 
     #[test]
@@ -715,11 +688,8 @@ mod tests {
         );
         assert_eq!(append_inbound_query("/v1/messages", None), "/v1/messages");
         assert_eq!(
-            append_inbound_query(
-                "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
-                Some("beta=true")
-            ),
-            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&beta=true"
+            append_inbound_query("/v1/messages?foo=bar", Some("beta=true")),
+            "/v1/messages?foo=bar&beta=true"
         );
         assert_eq!(
             append_inbound_query("/v1/messages", Some("  beta=true  ")),
@@ -888,7 +858,6 @@ mod tests {
             .is_empty()
         );
         assert!(grok_cli_headers(Protocol::Claude, "grok-4.6", Some("sess"), "1.0.5").is_empty());
-        assert!(grok_cli_headers(Protocol::Gemini, "grok-4.6", Some("sess"), "1.0.5").is_empty());
     }
 
     #[test]
@@ -1056,13 +1025,6 @@ mod tests {
                 "gpt-4",
                 true,
                 "text/event-stream",
-            ),
-            (
-                Protocol::Gemini,
-                "/v1beta/models/gemini-2.5-pro:generateContent",
-                "gemini-2.5-pro",
-                false,
-                "application/json",
             ),
         ] {
             let (server, captured) =
@@ -1612,7 +1574,7 @@ mod tests {
             "input": [{"z": 1, "a": 2}], "service_tier": null, "stream": false, "model": "test"
         });
         let original = serde_json::to_vec(&body).unwrap();
-        for protocol in [Protocol::Claude, Protocol::OpenAiChat, Protocol::Gemini] {
+        for protocol in [Protocol::Claude, Protocol::OpenAiChat] {
             assert_eq!(serialize_request_body(protocol, &body).unwrap(), original);
         }
         assert_eq!(

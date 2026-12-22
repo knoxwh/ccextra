@@ -2,8 +2,8 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::num::IntErrorKind;
 
-use crate::convert::gemini_schema::inline_local_refs;
 use crate::convert::has_unsupported_unicode_property_escape;
+use crate::convert::schema_refs::inline_local_refs;
 use crate::convert::{SCHEMA_MAP_KEYWORDS, SCHEMA_VALUE_KEYWORDS};
 
 /// input_schema → parameters(对齐 normalizeToolParameters)

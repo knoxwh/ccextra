@@ -10,10 +10,9 @@
 | `claude` | 上游 Anthropic Messages 协议。 |
 | `openai_chat` | OpenAI Chat Completions 协议，端点为 `/chat/completions`。 |
 | `openai_responses` | OpenAI Responses 协议，端点为 `/responses`。 |
-| `gemini` | Google Gemini GenerateContent 协议。 |
 | SSE | `text/event-stream` 响应格式；ccextra 将所有流式路径输出为 Anthropic SSE。 |
 | 非流响应 | `stream` 为 `false` 或缺失时的单个 JSON 响应。 |
-| 会话输入用量缓存 | 按 session 保存上游真实输入 token 数，供下一轮流首和 count_tokens 使用。Chat/Responses/Gemini 的原始 SSE 正数输入用量也会写回；缺失或零值不覆盖旧值，占位值不写回。记录写入后 30 分钟过期，最多 512 条。 |
+| 会话输入用量缓存 | 按 session 保存上游真实输入 token 数，供下一轮流首和 count_tokens 使用。Chat/Responses 的原始 SSE 正数输入用量也会写回；缺失或零值不覆盖旧值，占位值不写回。记录写入后 30 分钟过期，最多 512 条。 |
 
 xAI Grok 与 Codex 不是独立 protocol。它们使用 OAuth 凭证动态创建 `openai_responses` provider。
 
@@ -52,16 +51,16 @@ xAI Grok 与 Codex 不是独立 protocol。它们使用 OAuth 凭证动态创建
 Anthropic 到 Claude 的路径。只改 `model`，并按规则转发身份头。非 Claude 模型额外清洗 system（剥计费归属指纹、Claude 身份声明与触发块）；匹配 `*claude*` 的模型跳过 system 清洗。所有模型（含 Claude 模型）都按 `models.json` 钳制越档 effort，条目可设 `force_effort` 固定档；未登记、值不变或 `thinking.type: disabled` 时不改写，保持逐字节直通。
 
 **转换路径**
-Anthropic 到 Chat、Responses 或 Gemini 的独立转换路径。它们重建目标 body，再在需要时映射响应。
+Anthropic 到 Chat 或 Responses 的独立转换路径。它们重建目标 body，再在需要时映射响应。
 
 **工具调用**
 Anthropic `tool_use` 和 `tool_result`。转换器保持 call ID 配对；空工具结果会补安全的非空输出。Responses 过长工具名在请求侧缩短、响应侧还原，缩短结果去掉前导 `_`/`-`（全为分隔符时保留原截断值）；超长网关 MCP 工具名剥掉中间 hex 实例 id，保留 server 词和工具名。
 
 **服务端 web search 工具**
-Claude `web_search_*` 工具。Chat 路径删除它；Responses 映射为 `web_search`；Gemini 风格路径删除它。
+Claude `web_search_*` 工具。Chat 路径删除它；Responses 映射为 `web_search`。
 
 **thinking**
-Anthropic 推理内容。目标协议会映射为 `reasoning_effort`、reasoning 项或 Gemini thinking 配置；不兼容签名会丢弃。
+Anthropic 推理内容。目标协议会映射为 `reasoning_effort` 或 reasoning 项；不兼容签名会丢弃。
 
 ## 缓存稳定化
 
@@ -69,7 +68,7 @@ Anthropic 推理内容。目标协议会映射为 `reasoning_effort`、reasoning
 对请求进行确定性变换，目标是上游 prompt cache，不保存本地模型响应。完整流程会稳定工具顺序、schema、历史 reminder、工具参数键序、列表和尾部空白，并处理易变日期。
 
 **pretransform / post-transform**
-转换前在 Anthropic body 上执行的归一化，以及 OpenAI 转换后在目标 body 上执行的归一化。Gemini 不运行 post-transform。
+转换前在 Anthropic body 上执行的归一化，以及 OpenAI 转换后在目标 body 上执行的归一化。
 
 **prompt_cache_key**
 OpenAI Chat 或 Responses 的 provider 级缓存桶标识。来自 Claude Code 会话 ID，不覆盖既有非空值；Chat+Grok 不注入。
@@ -98,7 +97,7 @@ messages 路径不做本地退避：429/5xx（含 52x）与网络错误在同轮
 复用池中已失效的连接（reset/broken pipe/提前关闭）。立刻丢掉缓存 Client 再重试一次；等响应头 `SEND_TIMEOUT`「上游请求超时」不走死连接重试，避免真慢被放大成双倍空等；普通建连失败/建连超时（传输层 `is_timeout`）不属于死连接，交给 URL 回退，避免单 URL 建连超时被内部重试放大。
 
 **relay 状态机**
-将 OpenAI 或 Gemini 风格 SSE 转成 Anthropic `message_start`、content block、delta 和终态事件的状态机。终态后忽略后续上游事件。
+将 OpenAI 风格 SSE 转成 Anthropic `message_start`、content block、delta 和终态事件的状态机。终态后忽略后续上游事件。
 
 **keepalive**
 流式输出空闲 10 秒后发送的 `: keepalive\n\n` SSE 注释，防止中间网络层关闭空闲连接。上游流本身另有 180s chunk idle（当前服务设置）；超时发 Anthropic error，不是心跳。首帧预读阶段跳过心跳帧，不当作首帧成功。
@@ -109,18 +108,11 @@ Responses 上游不保留完整会话时，服务端按模型和会话保存兼�
 **thinking signature**
 推理块的不透明连续性令牌。系统按 Claude、Gemini、GPT、Kimi 和 Grok 形状验证兼容性；不能匹配目标提供方时不转发。
 
-**Gemini contents/parts**
-Gemini 请求的对话表示。`contents` 是回合数组，`parts` 可含 text、`functionCall`、`functionResponse` 或内联图片。
-
-**VALIDATED 工具模式**
-Gemini 函数调用模式。任一工具带 `strict: true` 且 tool_choice 为 auto/缺省时使用。响应侧会按原始 Claude tools 声明把未声明的 `"reason"` / `"_"` 占位从 tool_use input 回剥（无参工具归一为 `{}`）。
-
 **schema 清洗**
-将 Anthropic `input_schema` 转成 Gemini 可接受 JSON Schema 的递归过程。它内联本地引用、移除不支持关键字、归一化布尔 `true` 子 schema、处理 enum 和 required；保留 `additionalProperties` 与标准约束。声明 `items` 但缺 `type` 的节点补 `type: array`；`type` 显式不是 `array` 时去掉 `items`。OpenAI Chat/Responses 转换另会删除 schema 节点中的 `required: null`，保留实例数据中的同名字段。Chat 将 schema 位置的 `true` 转为空对象，保留 `false`、布尔 `additionalProperties` 与 `default`/`enum` 实例数据。
+OpenAI Chat/Responses 转换会内联本地 `$ref`（`schema_refs`）并删除 schema 节点中的 `required: null`，保留实例数据中的同名字段。Chat 将 schema 位置的 `true` 转为空对象，保留 `false`、布尔 `additionalProperties` 与 `default`/`enum` 实例数据。
 
 **OAuth 动态 provider**
 由保存的 xAI 或 Codex 凭证生成的运行时 provider。启动和重载时扫描凭证目录，请求前按需刷新令牌。Codex 请求携带 `Chatgpt-Account-Id` 订阅身份头。
-
 
 **热重载**
 进程监视 `--config` 父目录与启动时钉死的 `models.json`：Write/Create/Rename 经 150ms debounce，内容 hash 未变则跳过（吸收 `secret_key` bcrypt 回写）。触发后与 `POST /reload` 走同一发布路径。

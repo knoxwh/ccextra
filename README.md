@@ -4,7 +4,7 @@
 
 **Use models from different providers in Claude Code**
 
-A local Anthropic Messages proxy: one port for Claude, OpenAI, Gemini and OAuth-based providers
+A local Anthropic Messages proxy: one port for Claude, OpenAI and OAuth-based providers
 
 <br>
 
@@ -26,7 +26,7 @@ ccextra sits between Claude Code (or any Anthropic Messages client) and your mod
 
 | | |
 | :--- | :--- |
-| **Route by model** | Claude, OpenAI and Gemini upstreams share one port. The inbound `alias` is configured separately from the upstream model `name`. |
+| **Route by model** | Claude and OpenAI upstreams share one port. The inbound `alias` is configured separately from the upstream model `name`. |
 | **Request stabilization** | Normalizes tools, schemas and history to reduce incidental drift between turns, which helps upstream prompt caching (the actual hit rate still depends on the upstream). |
 | **Capability adaptation** | Converts messages, tools and images per protocol; `models.json` clamps reasoning effort to what each model supports. |
 | **OAuth providers** | xAI Grok and Codex: credential login, loading and refresh. |
@@ -40,7 +40,6 @@ flowchart LR
     P -->|claude| A["Anthropic Messages"]
     P -->|openai_chat| B["Chat Completions"]
     P -->|openai_responses| C["Responses"]
-    P -->|gemini| D["Gemini GenerateContent"]
 ```
 
 Inbound requests are always Anthropic-shaped, and every response is converted back to the Anthropic format. See [docs/design.md](docs/design.md) for the design and [docs/glossary.md](docs/glossary.md) for terms.
@@ -52,7 +51,6 @@ Inbound requests are always Anthropic-shaped, and every response is converted ba
 | `claude` | Anthropic Messages | Rewrites the model; for non-Claude models also sanitizes system / effort; response is passed through |
 | `openai_chat` | Chat Completions | Messages, tools and images; Kimi thinking parameters and temperature constraints |
 | `openai_responses` | Responses | `instructions` + `input`; reasoning replay, search-domain filtering |
-| `gemini` | Gemini GenerateContent | Content blocks, tool results, schemas |
 
 > **OAuth-backed providers**: xAI Grok and Codex are exposed as `openai_responses` providers. Codex requests automatically carry `Chatgpt-Account-Id` and use zstd request bodies, matching the official CLI.
 
@@ -200,7 +198,7 @@ curl -X POST http://127.0.0.1:8222/reload
 
 Pipeline: auth → route → normalize → protocol conversion → payload override → upstream.
 
-- **Compatibility**: OpenAI paths strip `required: null`; Chat maps schema-position `true` to `{}`; Gemini fills in `type: object`; blocked-content codes map to `refusal`.
+- **Compatibility**: OpenAI paths strip `required: null`; Chat maps schema-position `true` to `{}`.
 - **Streaming**: Claude bodies are passed through; other protocols are converted to Anthropic SSE with a 10s `: keepalive`.
 - **Retries**: 429 / 5xx / network errors rotate through the configured `base_url`s; once exhausted, ccextra fails fast and passes `Retry-After` through. An error on the first streaming frame is retried once internally.
 - **Read limits**: success body 16 MiB, error body 256 KiB, 180s idle; OAuth control-plane requests have a 30s total timeout.

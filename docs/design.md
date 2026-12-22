@@ -24,7 +24,7 @@ ccextra 将 Anthropic Messages 入口接到不同上游协议，同时尽量保�
 | 端点 | 行为 |
 | --- | --- |
 | `POST /v1/messages` | 认证、路由、转换并返回 Anthropic 响应。 |
-| `POST /v1/messages/count_tokens` | Claude 路径转发精确请求；其他路径返回该会话上轮响应记录的输入 token 数，未命中返回 0。Chat/Responses/Gemini 从原始 SSE 提取正数输入用量并写回会话缓存；不记录转换后的占位值，缺字段或零值保留旧值。 |
+| `POST /v1/messages/count_tokens` | Claude 路径转发精确请求；其他路径返回该会话上轮响应记录的输入 token 数，未命中返回 0。Chat/Responses 从原始 SSE 提取正数输入用量并写回会话缓存；不记录转换后的占位值，缺字段或零值保留旧值。 |
 | `GET /v1/models` | 汇总 provider alias，返回 Anthropic 模型清单。 |
 | `GET /health` | 固定返回 `ok`。 |
 | 保存 `config.yaml` / `models.json` 或 `POST /reload` | 重新读取运行时配置（文件监视与 HTTP 共用发布路径）。 |
@@ -37,7 +37,7 @@ ccextra 将 Anthropic Messages 入口接到不同上游协议，同时尽量保�
 2. 由入站 `model` 解析 `(provider, protocol, upstream_model)`。
 3. 按协议执行转换前归一化。
 4. 转换成目标请求体，或在 Claude 路径只替换 `model`，再清洗非 Claude 模型的 system，并按 `models.json` 钳制已登记模型的越档 effort。
-5. OpenAI 路径执行转换后归一化；Gemini 跳过该步骤。
+5. OpenAI 路径执行转换后归一化。
 6. 应用 `payload` 顶层参数覆盖，保留已有非空 `prompt_cache_key`。
 7. 为符合条件的 OpenAI 请求注入会话 cache key，必要时写诊断日志。
 8. 选择 URL、代理、认证头和 User-Agent，发送上游请求并处理重试。
@@ -53,15 +53,15 @@ provider 的 `key` 必填且不能为空白；model 的 alias / name 不允许�
 
 ## 缓存稳定化
 
-归一化保持幂等。Claude 直通运行完整流程：工具和 schema 排序、历史 reminder 拆分、`tool_use.input` 键序、system 列表、尾部空白、客户端日期指纹，以及对前缀的 volatile 只读 WARN。转换路径先运行适合 Anthropic 输入的确定性子集；Gemini 在转换前补跑日期指纹与 volatile WARN。OpenAI 输出随后排序工具/schema、system reminder、日期字段，并做 volatile WARN（Chat 的 system/developer 消息计入前缀扫描）。
+归一化保持幂等。Claude 直通运行完整流程：工具和 schema 排序、历史 reminder 拆分、`tool_use.input` 键序、system 列表、尾部空白、客户端日期指纹，以及对前缀的 volatile 只读 WARN。转换路径先运行适合 Anthropic 输入的确定性子集。OpenAI 输出随后排序工具/schema、system reminder、日期字段，并做 volatile WARN（Chat 的 system/developer 消息计入前缀扫描）。
 
-`drift_detector` 对同一会话的结构哈希发出告警，不修改请求；仅 Claude 与 OpenAI 路径接线。Gemini 不做转换后归一化或 drift 观测，避免将 Anthropic/OpenAI 规则施加到 Gemini 出站形状。**建议与 `normalize.enabled` 同开**：先归一化再观测，否则键序/reminder 抖动易产生假阳。父级 `system`/`tools` 变化打 WARN（`scope=parent`）；会话级（含 `early_messages`，以及可选的 `tools_description` 软维）打 DEBUG（`scope=conversation`）。`request-id` / `anonymous` 父级不稳定，跳过基线。可选 `normalize.drift_tools_description`（默认 false）仅会话 DEBUG，永不进父级 WARN。上游 `cache_read`/`cache_creation` 经 pending 与父级 WARN 限速关联（DEBUG `cache_drift_usage_correlated`）。
+`drift_detector` 对同一会话的结构哈希发出告警，不修改请求；Claude 与 OpenAI 路径均已接线。**建议与 `normalize.enabled` 同开**：先归一化再观测，否则键序/reminder 抖动易产生假阳。父级 `system`/`tools` 变化打 WARN（`scope=parent`）；会话级（含 `early_messages`，以及可选的 `tools_description` 软维）打 DEBUG（`scope=conversation`）。`request-id` / `anonymous` 父级不稳定，跳过基线。可选 `normalize.drift_tools_description`（默认 false）仅会话 DEBUG，永不进父级 WARN。上游 `cache_read`/`cache_creation` 经 pending 与父级 WARN 限速关联（DEBUG `cache_drift_usage_correlated`）。
 
 ## 协议转换
 
 ### Claude
 
-`convert_passthrough` 只改 `model`，再做两件事。一是对非 Claude 模型做 system 清洗（对齐 chat/responses/gemini）：顶层 `system` 与 `messages` 内 `role: system` 项剥掉计费归属指纹（逐请求变化，破坏上游缓存前缀；归属行与指令同块时只剥前导行、保留剩余指令，对齐 sub2api）、Claude 身份声明与 `<identity>`/`<rules>`/`# Output Style:` 等 Claude 触发段，保留白名单段与 `cache_control`，清空后移除该块或消息。二是越档 effort 钳制（Claude 模型同样生效）：`thinking.type: disabled`、无显式 effort 或注册表未命中的请求跳过；写回优先顶层 `output_config.effort`，回退 `thinking.output_config.effort`，值不变不写回。条目设置 `force_effort` 时改写为该固定值（不钳制），跳过条件不变。`*claude*` 模型跳过 system 清洗；未登记或 effort 不变时保持逐字节直通。身份头按排除表透传，`anthropic-beta` 原样转发。
+`convert_passthrough` 只改 `model`，再做两件事。一是对非 Claude 模型做 system 清洗（对齐 chat/responses）：顶层 `system` 与 `messages` 内 `role: system` 项剥掉计费归属指纹（逐请求变化，破坏上游缓存前缀；归属行与指令同块时只剥前导行、保留剩余指令，对齐 sub2api）、Claude 身份声明与 `<identity>`/`<rules>`/`# Output Style:` 等 Claude 触发段，保留白名单段与 `cache_control`，清空后移除该块或消息。二是越档 effort 钳制（Claude 模型同样生效）：`thinking.type: disabled`、无显式 effort 或注册表未命中的请求跳过；写回优先顶层 `output_config.effort`，回退 `thinking.output_config.effort`，值不变不写回。条目设置 `force_effort` 时改写为该固定值（不钳制），跳过条件不变。`*claude*` 模型跳过 system 清洗；未登记或 effort 不变时保持逐字节直通。身份头按排除表透传，`anthropic-beta` 原样转发。
 
 ### OpenAI Chat
 
@@ -71,9 +71,6 @@ Anthropic `system` 成为 system message；o 系列（`o1-mini`/`o1-preview` 除
 
 所有 Responses 上游先剥离 Claude 系统触发段（与 GPT/Grok 同一套 scrub），白名单段落保留。普通上游把清洗后的 system 放到 `instructions`；GPT/Grok 上游再使用固定 developer 适配块组装。GPT-6 Astra 使用独立适配块，未指定 effort 时默认 `low`；其余 Responses 上游默认 `medium`。effort 再按用户 `models.json` 钳到该模型支持档（Astra 示例为 `low`/`medium`，更高档钳到 `medium`）；条目设置 `force_effort` 时固定使用该值（不钳制）。查不到或未配置文件则不钳。工具、tool choice、图片和自定义工具转换为 Responses 项；过长工具名使用请求侧缩写和响应侧反向映射，截断后清理前导 `_`/`-`（对齐 CPA `capResponsesChatToolName`；清理后为空则保留原截断值）；`mcp__` 名取末段后仍超长且末段为网关 MCP 工具 id（`[mcp_]<server>-<hex 实例 id…>_<tool>`）时，剥掉 hex 实例 id 得到 `mcp__<server>_<tool>`，避免同一长名 server 的工具截成同一前缀（对齐 CPA `08437a67`）。纯 const union（≥8 分支）简化为 enum 并清理 JSON Schema 方言关键字；工具 schema 节点的 `required: null` 删除而非替换为 `[]`，`default` 等实例数据不变。web_search 按家族映射：Grok 映射为 `filters.excluded_domains`，OpenAI 映射为 `filters.blocked_domains`，`allowed_domains` 优先。reasoning 清洗时将空 summary 的 `reasoning_text` 提升为 `summary_text`，强制 `reasoning.content: []`。严格 JSON schema 不满足 Responses 要求时自动降级 `strict`。会话中途 `role:"system"` 消息内的 `tool_addition`（`tool_definition`）在原位置（reminder 之后，待回 tool_use 时同 reminder 暂存）发 `{"type":"additional_tools","role":"developer","tools":[…]}`，与顶层工具同一转换（缩名、schema 清洗、strict=false），名字追加进缩名映射（去重，已有缩名不变，响应侧可还原），保持 prompt cache 前缀；同一消息内同名后者替换。`tool_reference`（顶层 tools 已含 defer_loading 工具）与 `tool_removal` 不处理。Grok 不认 additional_tools，并入顶层 `tools`，同名先到者优先（对齐 CPA `12d97cfe`、`promoteXAIAdditionalTools`）。
 
-### Gemini
-
-Gemini 路径使用 `contents`、`parts`、`functionCall` 和 `functionResponse` 模型，剥离 Claude system triggers。工具 schema 会清理本地引用和不支持关键字（含 `additionalItems`/`unevaluated*`/`contentSchema`），布尔 `true` 子 schema 归一化为空对象；enum 成员转字符串时剥离空串、纯空白与 null（剥空则删 enum，并在 description 留 `Allowed: ""`、`Empty string "" allowed` 或 `(nullable)` 提示，对齐 CPA `54ed2ba2`）；`parametersJsonSchema` 保留 `additionalProperties` 与 `pattern`/`minLength` 等标准约束。任一工具带 `strict: true` 且 tool_choice 为 auto/缺省时使用 `VALIDATED` 工具模式。`tool_choice=none` 时设 `mode=NONE` 且保留 tools 声明（对齐 CPA `80aa2b1d`，不再因 NONE 删 tools）。Claude `output_config.format`（`type` 去空白后大小写不敏感为 `json_schema` 且 `schema` 为对象，否则忽略）映射为 `generationConfig.responseMimeType: application/json`，schema 原样写入 `responseJsonSchema`；工具结果强制字符串化为 `response.result`，`is_error: true` 的工具结果改写 `response.error`（对齐 CPA `81de4b9c`/`068fe153`，含图结果同样适用）；user turn 尾部文本重排至 `functionResponse` 前，相邻 user 回合合并。Gemini 使用 API key 和 Google 端点。
 
 ### 各协议 System 提示词清洗差异矩阵
 
@@ -86,29 +83,28 @@ Gemini 路径使用 `contents`、`parts`、`functionCall` 和 `functionResponse`
 | **OpenAI Responses** (GPT-6 Astra) | 剥离 | 剥离 | 剥离 | 剥离 | 保留 | `instructions` 留空；注入 `GPT_6_ASTRA_ADAPTER_BLOCK` + 白名单入 `developer` message |
 | **OpenAI Responses** (xAI Grok) | 剥离 | 剥离 | 剥离 | 剥离 | 保留 | `instructions` 留空；注入 `GROK_ADAPTER_BLOCK` + 白名单入 `developer` message |
 | **OpenAI Responses** (其他上游，如 GLM/DeepSeek) | 剥离 | 剥离 | 剥离 | 剥离 | 保留 | 仅合并白名单段落直入 `instructions` 字段；无 developer 适配块注入 |
-| **Gemini 直连** | 剥离 | 剥离 | 剥离 | 剥离 | 保留 | 转换为 `systemInstruction.parts` |
 
 Responses 的 GPT adapters：`GPT_CODEX_ADAPTER_BLOCK` / `GPT_6_ASTRA_ADAPTER_BLOCK` = 公共段 `CC_LOOP_COMMON`（中文、工具卫生、通信）+ 族段（普通 GPT 偏守含 destructive；Astra 偏做完）；**不声明 Codex / 型号品牌身份**。常量名 `GPT_CODEX_*` 仅为历史命名。Grok 仍为独立 `GROK_ADAPTER_BLOCK`。仅 Responses 注入，Chat 路径不注。
 
 ## 传输与可靠性
 
-Responses 的最终 body 在 payload 覆盖后、zstd 压缩前序列化，对齐 codex `ed0cc1a4ab`，顶层按 `model`、`stream`、已有 `service_tier` 排在 instructions/input 前，避免增量解析网关先缓冲多 MiB prompt。缺失字段不补，显式值不改；其余顶层键与全部嵌套数据保持原顺序，不克隆大 input。Claude、Chat 和 Gemini 的序列化字节不受影响。
+Responses 的最终 body 在 payload 覆盖后、zstd 压缩前序列化，对齐 codex `ed0cc1a4ab`，顶层按 `model`、`stream`、已有 `service_tier` 排在 instructions/input 前，避免增量解析网关先缓冲多 MiB prompt。缺失字段不补，显式值不改；其余顶层键与全部嵌套数据保持原顺序，不克隆大 input。Claude 和 Chat 的序列化字节不受影响。
 
 Grok 交互身份对齐 sub2api `ad05eda15`：Chat/Responses 的 identifier 为 `grok-pager`，mode 为 `interactive`，UA 为 `grok-pager/{version} grok-shell/{version} ({os}; {arch})`。默认版本 `1.0.46`，已有 `user_agents.grok_version` 覆盖原样保留；不新增版本钳制。`x-authenticateresponse: authenticate-response` 仅解析后 host 等于 `cli-chat-proxy.grok.com` 时添加，不匹配子域或路径字面量；既有模型/协议门控与 session/doom-loop 语义不变。
 
-`UpstreamClient` 一张池表按 `PoolKey (代理, no_redirect)` 缓存 reqwest + rustls 的 `HttpClient`（ALPN 优先 h2、回落 HTTP/1.1，h2 keepalive 15s/5s），共用同一请求构建、出站头 scrub、响应头等待、stale 丢池重试与错误映射。`no_redirect` 仅 Codex 订阅（`chatgpt-account-id`）为 true。请求使用协议对应 URL、认证和 User-Agent：Gemini 使用 `x-goog-api-key`，其他协议使用 Bearer；Responses 的 GPT 请求带 Codex 会话头，Grok 请求带 CLI 身份头和会话亲和 `x-grok-conv-id`。连接池空闲 45s（TCP keepalive 30s；流 chunk idle 为服务当前设置 180s，不是池寿命）。`send()` 等到响应头：流式与 `count_tokens` 最多 60s，非流式最多 600s（上游生成完才回头，60s 会截断长生成并触发 URL 回退重发；对齐 sub2api `gateway.response_header_timeout` 默认 600s、Anthropic SDK 10 分钟，CPA 不设上限）。流式路径在转换前对上游 `stream.next()` 套 180s chunk idle，超时发 Anthropic `timeout_error`，不套 `Client::timeout` 掐整条 SSE。复用连接死亡（reset/broken pipe/提前关闭）先丢掉缓存 Client 再建池，再立刻重试一次；等响应头 `SEND_TIMEOUT`「上游请求超时」映射为 408 `timeout_error`（对齐 CPA Claude），且不走死连接重试，避免真慢被放大成双倍空等；普通建连失败/建连超时（传输层 `is_timeout`）不属于死连接，交给 URL 回退，避免单 URL 建连超时被内部重试放大。`build()` 失败返回错误，不回落到默认 Client。
+`UpstreamClient` 一张池表按 `PoolKey (代理, no_redirect)` 缓存 reqwest + rustls 的 `HttpClient`（ALPN 优先 h2、回落 HTTP/1.1，h2 keepalive 15s/5s），共用同一请求构建、出站头 scrub、响应头等待、stale 丢池重试与错误映射。`no_redirect` 仅 Codex 订阅（`chatgpt-account-id`）为 true。请求使用协议对应 URL、Bearer 认证和 User-Agent；Responses 的 GPT 请求带 Codex 会话头，Grok 请求带 CLI 身份头和会话亲和 `x-grok-conv-id`。连接池空闲 45s（TCP keepalive 30s；流 chunk idle 为服务当前设置 180s，不是池寿命）。`send()` 等到响应头：流式与 `count_tokens` 最多 60s，非流式最多 600s（上游生成完才回头，60s 会截断长生成并触发 URL 回退重发；对齐 sub2api `gateway.response_header_timeout` 默认 600s、Anthropic SDK 10 分钟，CPA 不设上限）。流式路径在转换前对上游 `stream.next()` 套 180s chunk idle，超时发 Anthropic `timeout_error`，不套 `Client::timeout` 掐整条 SSE。复用连接死亡（reset/broken pipe/提前关闭）先丢掉缓存 Client 再建池，再立刻重试一次；等响应头 `SEND_TIMEOUT`「上游请求超时」映射为 408 `timeout_error`（对齐 CPA Claude），且不走死连接重试，避免真慢被放大成双倍空等；普通建连失败/建连超时（传输层 `is_timeout`）不属于死连接，交给 URL 回退，避免单 URL 建连超时被内部重试放大。`build()` 失败返回错误，不回落到默认 Client。
 
 非流响应 body 有界读取：成功 body 上限 16 MiB（恰好上限可读，多 1 字节拒绝），错误 body 最多保留 256 KiB（超出停止读取并标记截断，截断前缀不当作完整 JSON 解析）；读取停顿与流 chunk idle 共用 180s，每次非空数据后重置，空 chunk 不续期。成功 body 超限返回 502（`api_error`）、停顿返回 504（`timeout_error`，对齐 CPA Claude）；错误 body 截断或读取失败保留已知上游状态（429/401 不被改写），生成有界 Anthropic error，不再触发上游重试。OAuth 控制面请求同样有界，保留各自 30s 请求总超时。非 Claude 协议非流响应 200 成功但转换层无输出（body 非 JSON、缺 `choices`/`response` 等关键字段、shape 不可识别）时返回 502 `api_error`，不透传上游字节；Claude 直通路径不受此限制。
 
-messages 路径不做本地退避重试：429、5xx（含 Cloudflare 52x）与网络错误在同轮内轮转多 `base_url`，耗尽后快速失败，把末次上游错误（Anthropic error 形状：官方 `error.type` 原样保留，百炼/OpenAI 裸类型按语义归类，其余按上游状态兜底——401 `authentication_error`、402 `billing_error`、403 `permission_error`、404 `not_found_error`、409 `conflict_error`、413 `request_too_large`、429 `rate_limit_error`、408/504 `timeout_error`、529 `overloaded_error`、其他 5xx `api_error`、其余 `invalid_request_error`，对齐 CPA `claudeErrorTypeFromStatus`；上游顶层 `request_id` 保留）返给客户端；Gemini 车道（含流内 `data: {"error":…}` 帧）在 `invalid_request_error` 且文案为 Google 输入 token 超限（`input token count` 后可带括号计数、紧跟 `exceeds the maximum`）时，message 前加 `prompt is too long: `（已有该前缀不重复加），让 Claude Code 识别上下文溢出并自动压缩，其他 provider 与其他错误不改写（对齐 CPA `ff9339fe`）；Gemini 流内错误帧（无 `event: error`，`error` 或 `response.error` 为对象或非空字符串，RPC 数组包装先解包；带非空 candidates 的帧不算；数组元素的“带错误”判定忽略 proto3 `code: 0`）按 `code`（正整数或纯数字字符串）→ 不在 400..599 时回退 `status_code` → gRPC code/status 映射（如 8→429、14→503，未识别 502）得到状态，转 Anthropic `event: error` 收尾，不补 `message_stop`（对齐 CPA `44c9b4e06`）；退避重试交客户端（如 Claude Code 自带退避），`Retry-After` 头透传，不从 body 合成。429 不本地重试对齐 codex 传输层 `retry_429: false`。流式 OpenAI 请求声明 `Accept: text/event-stream` 和 `Cache-Control: no-cache`。
+messages 路径不做本地退避重试：429、5xx（含 Cloudflare 52x）与网络错误在同轮内轮转多 `base_url`，耗尽后快速失败，把末次上游错误（Anthropic error 形状：官方 `error.type` 原样保留，百炼/OpenAI 裸类型按语义归类，其余按上游状态兜底——401 `authentication_error`、402 `billing_error`、403 `permission_error`、404 `not_found_error`、409 `conflict_error`、413 `request_too_large`、429 `rate_limit_error`、408/504 `timeout_error`、529 `overloaded_error`、其他 5xx `api_error`、其余 `invalid_request_error`，对齐 CPA `claudeErrorTypeFromStatus`；上游顶层 `request_id` 保留）返给客户端；退避重试交客户端（如 Claude Code 自带退避），`Retry-After` 头透传，不从 body 合成。429 不本地重试对齐 codex 传输层 `retry_429: false`。流式 OpenAI 请求声明 `Accept: text/event-stream` 和 `Cache-Control: no-cache`。
 
 上游 400/422 按错误文案识别特性不兼容（`response_format` / Responses `text.format`、reasoning `off`（须为独立词，offline/offset 不算）、`tool_choice`、tools+reasoning 冲突），按 `(provider, upstream_model)` 记入进程内 unfit 注册表并原地降级请求体重试一次：schema 注入 system/instructions 后剥 format——Chat/Claude 移除顶层 `response_format` / `output_config`，Responses 只剥 `text.format`（保留同级 `text.verbosity`，空则再删顶层 `text`）——effort `off`/`none` 提到 `low`，`tool_choice` 降为 `auto`，或移除 reasoning 配置；降级字段按目标协议形状写（Chat `messages`/`reasoning_effort`/字符串 `tool_choice`，Responses `instructions`/`reasoning.effort`，Claude `system`/`thinking`）。标记跨请求存活，已被标记的模型在首发前就按标记预降级，不再每请求先打一次 400；注入失败时不剥字段也不重试。`/reload` 清空注册表并增代，旧飞行请求的迟到标记丢弃。
 
 ## 响应转发
 
-Claude 响应字节直通，只在完整事件边界（`\n\n` / `\r\n\r\n`，含跨 chunk 分隔符）放行：EOF 原样冲刷剩余字节，读失败或空闲超时丢弃半截事件再发 `error`，因此心跳与错误帧不会插进半截事件。OpenAI Chat、OpenAI Responses 和 Gemini 分别由状态机转换为 Anthropic SSE。状态机维护 content block、thinking、工具调用、usage（含 `output_tokens_details.reasoning_tokens`）和终态，避免上游事件交错破坏 Anthropic 事件顺序。Chat 状态机在工具块未关闭前缓存交错文本与思考并在 finalize 时按序输出。Chat 的 usage-only 帧（无 `choices[0]`）只缓存 usage，仅当已收到 `finish_reason` 时才作为尾帧 finalize；内容中途的 usage-only 帧不收尾，后续内容照常输出（对齐 CPA `b5978ab2`）；`[DONE]` 仍可在缺 `finish_reason` 时收尾，clean EOF 缺 `finish_reason` 仍报错。Responses 在整轮尚未发出正文时从 `response.completed` 恢复终态正文。流式增量、`response.output_item.done` 补发的正文及工具调用期间暂存后发出的正文都计入整轮状态。0 token 的 `response.incomplete` 会直接抛出错误。Gemini 保持活跃思考块跨空文本片段不中断。Gemini 的 message id（流式 `message_start` 与非流响应）取上游 `responseId` 去空白后的值，缺失或空白时合成唯一的 `msg_<unix 纳秒十六进制>_<进程内计数>`（对齐 CPA `da4396fd`），不再返回空 id。Gemini 的 tool_use id 统一生成 `{name}-{unix 纳秒}_{进程内计数}`，ccextra 重启后续接老会话也不会撞出重复 id（Anthropic 拒绝重复 tool_use id，Claude Code 只能 /rewind；对齐 CPA `5d2835c3`）。Gemini 流式工具调用的续传块（无名 `functionCall`）留在原 tool_use 块：对象参数按 `{…` / `,…` 增量发、关块（含 `[DONE]`/EOF 强制收尾）时补 `}`，合并后的 `partial_json` 是一个合法对象；续传块的 thoughtSignature 延后到 tool 块关闭后以独立空 thinking carrier 发出，不提前切断参数流（对齐 CPA `3a353935`）。
+Claude 响应字节直通，只在完整事件边界（`\n\n` / `\r\n\r\n`，含跨 chunk 分隔符）放行：EOF 原样冲刷剩余字节，读失败或空闲超时丢弃半截事件再发 `error`，因此心跳与错误帧不会插进半截事件。OpenAI Chat 和 OpenAI Responses 分别由状态机转换为 Anthropic SSE。状态机维护 content block、thinking、工具调用、usage（含 `output_tokens_details.reasoning_tokens`）和终态，避免上游事件交错破坏 Anthropic 事件顺序。Chat 状态机在工具块未关闭前缓存交错文本与思考并在 finalize 时按序输出。Chat 的 usage-only 帧（无 `choices[0]`）只缓存 usage，仅当已收到 `finish_reason` 时才作为尾帧 finalize；内容中途的 usage-only 帧不收尾，后续内容照常输出（对齐 CPA `b5978ab2`）；`[DONE]` 仍可在缺 `finish_reason` 时收尾，clean EOF 缺 `finish_reason` 仍报错。Responses 在整轮尚未发出正文时从 `response.completed` 恢复终态正文。流式增量、`response.output_item.done` 补发的正文及工具调用期间暂存后发出的正文都计入整轮状态。0 token 的 `response.incomplete` 会直接抛出错误。
 
-OpenAI 首帧预读跳过 `: keepalive` 心跳帧，只认业务帧（心跳帧会骗过错误检测、提前提交 200 丧失重试窗口）；首帧 error 内部重试一次，仍失败返回 502 Anthropic error，不提交 200。已输出首帧后的错误、未满足终态的 EOF、空 Gemini 风格流、读取错误和上游 180s chunk idle 产生结构化 Anthropic error，而不是裸断开。终态事件（含 `message_stop`）完整下发后立即结束流并关闭上游连接，不等上游 EOF（上游在 keep-alive/HTTP2 复用连接上可能拖延关流）。每条流式路径统一包裹 10 秒空闲心跳 `: keepalive\n\n`。非流 Claude 直通；其他路径转换为 Anthropic JSON，无法转换时保留上游原始 body。
+OpenAI 首帧预读跳过 `: keepalive` 心跳帧，只认业务帧（心跳帧会骗过错误检测、提前提交 200 丧失重试窗口）；首帧 error 内部重试一次，仍失败返回 502 Anthropic error，不提交 200。已输出首帧后的错误、未满足终态的 EOF、读取错误和上游 180s chunk idle 产生结构化 Anthropic error，而不是裸断开。终态事件（含 `message_stop`）完整下发后立即结束流并关闭上游连接，不等上游 EOF（上游在 keep-alive/HTTP2 复用连接上可能拖延关流）。每条流式路径统一包裹 10 秒空闲心跳 `: keepalive\n\n`。非流 Claude 直通；其他路径转换为 Anthropic JSON，无法转换时保留上游原始 body。
 
 ## 会话、缓存与 reasoning
 
@@ -141,9 +137,7 @@ providers、payload 与运行时配置保存在统一不可变 `Arc<ConfigSnapsh
 以下行为经审计确认保留，不强制对齐对照实现（CPA / sub2api / Codex 等）：
 
 - Chat 的 `content_filter` 映射为 Anthropic `refusal`（非 `stop`）。
-- Gemini：到 `[DONE]` 或 clean EOF 时，只要尚未下发终态事件（缺 `finishReason` 或缺 `usageMetadata`），一律强制关块并补发终态，避免开放 tool_use JSON 截断或流无终态挂起。
 - Grok Responses 推理账本：空轮仍 append（跟 Codex，不因空内容跳过）。
-- `gemini_schema`：`const`→`enum` 求交与缺省 type 补齐比 CPA 更严。
 - Chat tool 结果抽图 notice 跟 sub2api（不跟 CPA）。
 - 已有表述见上文：Claude 直通仍可走 normalize；`logging.level` 仅启动生效；非 Claude `count_tokens` 读会话缓存；unfit 世代在 `/reload` 增代，与 `snapshot.version` 解耦。
 

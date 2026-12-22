@@ -37,9 +37,7 @@ use crate::convert::signature::is_codex_commentary_signature_marker;
 use crate::convert::system_reminder_text;
 use crate::convert::tool_id::shorten_call_id;
 
-pub use instructions::{
-    is_gpt_upstream, strip_claude_system_for_chat, strip_claude_system_for_gemini,
-};
+pub use instructions::{is_gpt_upstream, strip_claude_system_for_chat};
 pub use reasoning::{
     ensure_grok_reasoning_summary, is_thinking_signature_invalid, sanitize_gpt_reasoning_items,
     trim_encrypted_reasoning_items,

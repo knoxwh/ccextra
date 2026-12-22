@@ -4,7 +4,7 @@
 
 **在 Claude Code 里用不同上游的模型**
 
-本地 Anthropic Messages 代理 · 一个端口接入 Claude / OpenAI / Gemini / OAuth
+本地 Anthropic Messages 代理 · 一个端口接入 Claude / OpenAI / OAuth
 
 <br>
 
@@ -26,7 +26,7 @@ Claude Code 发来 Anthropic Messages 请求；ccextra 按模型别名选上游�
 
 | | |
 | :--- | :--- |
-| **按模型路由** | Claude、OpenAI、Gemini 共用一个端口；`alias` 与上游 `name` 分开配 |
+| **按模型路由** | Claude、OpenAI 共用一个端口；`alias` 与上游 `name` 分开配 |
 | **请求稳定化** | 归一化工具、schema、历史，降低无意义跨轮差异（命中率仍看上游） |
 | **能力适配** | 消息 / 工具 / 图片转换；`models.json` 钳制 reasoning 档位 |
 | **OAuth 接入** | xAI Grok、Codex — 凭证登录、加载、刷新 |
@@ -40,7 +40,6 @@ flowchart LR
     P -->|claude| A["Anthropic Messages"]
     P -->|openai_chat| B["Chat Completions"]
     P -->|openai_responses| C["Responses"]
-    P -->|gemini| D["Gemini GenerateContent"]
 ```
 
 入站始终是 Anthropic 形状；出口统一还原为 Anthropic 响应。细节见 [架构设计](docs/design.md)。
@@ -52,7 +51,6 @@ flowchart LR
 | `claude` | Anthropic Messages | 换模型；非 Claude 再清洗 system / effort；响应直通 |
 | `openai_chat` | Chat Completions | 消息 / 工具 / 图片；Kimi 思考参数与温度约束 |
 | `openai_responses` | Responses | `instructions` + `input`；reasoning replay、搜索域过滤 |
-| `gemini` | Gemini GenerateContent | 内容块、工具结果、schema |
 
 > **OAuth 合成**：xAI / Codex → `openai_responses`。Codex 自动带 `Chatgpt-Account-Id`，请求体 zstd（对齐 CLI）。
 
@@ -162,7 +160,7 @@ curl -H "Authorization: Bearer $ANTHROPIC_AUTH_TOKEN" http://127.0.0.1:8222/v1/m
 
 管线：认证 → 路由 → 归一化 → 协议转换 → payload 覆盖 → 上游。
 
-- **兼容**：OpenAI 清 `required: null`；Chat 将 schema 位 `true`→`{}`；Gemini 补 `type: object`；阻断码映射 `refusal`
+- **兼容**：OpenAI 清 `required: null`；Chat 将 schema 位 `true`→`{}`
 - **流式**：Claude 正文直通，其余转 Anthropic SSE；10s `: keepalive`
 - **重试**：同轮多 `base_url` 轮转 429/5xx/网络错误；耗尽快速失败并透传 `Retry-After`；流式首帧 error 内部再试一次
 - **读取上限**：成功正文 16 MiB、错误 256 KiB、idle 180s；OAuth 控制面请求 30s 总超时

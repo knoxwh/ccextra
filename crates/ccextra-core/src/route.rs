@@ -11,7 +11,6 @@ pub enum Protocol {
     OpenAiChat,
     #[serde(rename = "openai_responses")]
     OpenAiResponses,
-    Gemini,
 }
 
 #[derive(Debug, Clone)]
@@ -109,7 +108,7 @@ impl ProviderConfig {
         self
     }
 
-    /// 返回 base_url 列表;gemini 多值回退用
+    /// 返回 base_url 列表(支持多值配置)
     pub fn base_urls(&self) -> &[String] {
         &self.base_url
     }
@@ -378,24 +377,6 @@ models:
     }
 
     #[test]
-    fn test_gemini_protocol_parse() {
-        let yaml = r#"
-name: gemini-test
-protocol: gemini
-base_url: ""
-key: placeholder
-models:
-  - name: gemini-2.0-flash-thinking-exp
-    alias: gemini-thinking
-"#;
-        let provider: ProviderConfig = yaml_serde::from_str(yaml).unwrap();
-        assert_eq!(provider.protocol, Protocol::Gemini);
-        assert_eq!(provider.name, "gemini-test");
-        assert_eq!(provider.base_urls().len(), 1);
-        assert_eq!(provider.base_urls()[0], "");
-    }
-
-    #[test]
     fn test_base_url_single_string() {
         let yaml = r#"
 name: test
@@ -415,7 +396,7 @@ models:
     fn test_base_url_array() {
         let yaml = r#"
 name: test
-protocol: gemini
+protocol: claude
 base_url:
   - "https://daily.example.com"
   - "https://prod.example.com"

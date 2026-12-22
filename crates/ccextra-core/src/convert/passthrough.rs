@@ -52,7 +52,7 @@ fn is_claude_55_forced_tool_restricted(model: &str) -> bool {
     m.starts_with("claude-opus-5-5") || m.starts_with("claude-sonnet-5-5")
 }
 
-/// Claude 直通路径的 system 清洗(对齐 chat / responses / gemini)
+/// Claude 直通路径的 system 清洗(对齐 chat / responses)
 ///
 /// 非 Claude 模型经 claude 协议接第三方上游时,system 里的计费归属指纹块
 /// (逐请求变化,破坏上游缓存前缀)、Claude 身份声明与 Claude 触发块需要剥离。

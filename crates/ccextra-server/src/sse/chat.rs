@@ -2097,7 +2097,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         )
         .map(|r| r.unwrap())
         .collect()

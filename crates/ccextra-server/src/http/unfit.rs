@@ -107,7 +107,7 @@ pub fn detect_unfit_from_error(status: u16, body: &str) -> Option<UnfitKind> {
     let lower = body.to_lowercase();
 
     // response_format / text.format 拒绝
-    // (Gemini: "response_mime_type", Chat: "response_format", Responses: "text.format")
+    // (Chat: "response_format", Responses: "text.format")
     if lower.contains("response_mime_type")
         || lower.contains("response_format")
         || lower.contains("text.format")
@@ -320,8 +320,6 @@ fn inject_schema_instruction(
             }
             true
         }
-        // Gemini: 无 responseMimeType 路径,不注入
-        Protocol::Gemini => false,
     }
 }
 
@@ -361,7 +359,6 @@ fn force_reasoning_effort(body: &mut serde_json::Value, effort: &str, protocol: 
             }
             false
         }
-        Protocol::Gemini => false,
     }
 }
 
@@ -386,7 +383,6 @@ fn downgrade_tool_choice(body: &mut serde_json::Value, protocol: Protocol) -> bo
             }
             false
         }
-        Protocol::Gemini => false,
     }
 }
 
@@ -427,7 +423,6 @@ fn remove_reasoning_config(body: &mut serde_json::Value, protocol: Protocol) -> 
             .as_object_mut()
             .and_then(|m| m.remove("reasoning"))
             .is_some(),
-        Protocol::Gemini => false,
     }
 }
 
@@ -635,29 +630,6 @@ mod tests {
                 .unwrap()
                 .contains("IMPORTANT: Respond with valid JSON")
         );
-    }
-
-    /// Gemini 无注入字段:schema 探测得到但注入失败,不得置 adapted,
-    /// 也不得剥掉原 response_format(body 原样返回)。
-    #[test]
-    fn adapt_gemini_refuses_format_does_not_claim_adaptation() {
-        let reg = marked(UnfitKind::RefusesFormat);
-        let original = serde_json::json!({
-            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"schema": {"type": "object"}}
-            }
-        });
-        let mut body = original.clone();
-        assert!(!adapt_request_for_unfit(
-            &mut body,
-            "p",
-            "m",
-            &reg,
-            Protocol::Gemini
-        ));
-        assert_eq!(body, original, "response_format 不得被剥掉");
     }
 
     /// Chat 形 body 缺 messages 时注入失败,同样不得剥 response_format。
