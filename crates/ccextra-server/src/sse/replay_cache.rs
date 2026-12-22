@@ -133,6 +133,16 @@ impl ResponsesTerminalAccumulator {
     }
 }
 
+/// 解析 Responses SSE 事件类型:非空 `event:` 头优先,否则取 `value["type"]`。
+pub(crate) fn responses_event_type<'a>(
+    event_name: Option<&'a str>,
+    value: &'a Value,
+) -> Option<&'a str> {
+    event_name
+        .filter(|s| !s.is_empty())
+        .or_else(|| value.get("type").and_then(|v| v.as_str()))
+}
+
 /// Responses SSE 事件是否可能影响 replay 提取(供独立 `StreamReplayExtractor`
 /// 在反序列化 JSON 前预过滤,跳过高频 text/tool 参数 delta)。
 pub(crate) fn is_replay_relevant_event(event_name: Option<&str>, data: &str) -> bool {
@@ -175,10 +185,14 @@ impl ResponsesReplayObserver {
     }
 
     pub(crate) fn observe(&mut self, event_name: Option<&str>, value: &Value) {
-        let event_type = event_name
-            .filter(|s| !s.is_empty())
-            .or_else(|| value.get("type").and_then(|v| v.as_str()));
-        match event_type {
+        match responses_event_type(event_name, value) {
+            Some("response.completed") => self.store_completed_owned(value.clone()),
+            _ => self.observe_non_terminal(event_name, value),
+        }
+    }
+
+    pub(crate) fn observe_non_terminal(&mut self, event_name: Option<&str>, value: &Value) {
+        match responses_event_type(event_name, value) {
             // 上游真实事件名带 response. 前缀(见 sse/responses/state_machine.rs 的
             // event_type 判别,data.type 同为全名)
             Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
@@ -187,16 +201,14 @@ impl ResponsesReplayObserver {
             Some("response.output_item.done") => {
                 self.acc.collect_output_item_done(value);
             }
-            Some("response.completed") => {
-                let patched = self.acc.patch_terminal_output(value.clone());
-                self.cache.store_from_completed(
-                    &self.session_key,
-                    &patched,
-                    &self.request_fingerprint,
-                );
-            }
             _ => {}
         }
+    }
+
+    pub(crate) fn store_completed_owned(&mut self, completed: Value) {
+        let patched = self.acc.patch_terminal_output(completed);
+        self.cache
+            .store_from_completed(&self.session_key, &patched, &self.request_fingerprint);
     }
 }
 

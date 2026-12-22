@@ -188,7 +188,7 @@ pub fn convert_to_openai_responses_with(
     if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
         let (tool_items, web_search) = convert_tools(tools, upstream_model, &tool_name_map);
         has_web_search = web_search;
-        openai["tools"] = json!(tool_items);
+        openai["tools"] = Value::Array(tool_items);
     }
     // xAI 不认 additional_tools:并入顶层 tools,同名先到者优先(对齐 CPA promoteXAIAdditionalTools)
     if is_grok_upstream(upstream_model) {

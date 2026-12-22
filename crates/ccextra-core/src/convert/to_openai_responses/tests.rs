@@ -3178,3 +3178,109 @@ fn test_tool_use_input_null_and_string_arguments() {
     assert_eq!(calls[1]["arguments"], "{\"k\":1}");
     assert_eq!(calls[2]["arguments"], "{}");
 }
+
+#[test]
+fn test_golden_serialized_output_comprehensive() {
+    let mut body = json!({
+        "model": "claude-opus-4-6",
+        "max_tokens": 4096,
+        "stream": true,
+        "thinking": {"type": "enabled", "budget_tokens": 4096},
+        "system": [
+            {"type": "text", "text": "You are helpful."}
+        ],
+        "tools": [
+            {
+                "name": "Read",
+                "description": "read file",
+                "input_schema": {
+                    "$defs": {
+                        "PathStr": {"type": "string"}
+                    },
+                    "type": "object",
+                    "properties": {
+                        "path": {"$ref": "#/$defs/PathStr"}
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
+                "type": "web_search_20250305",
+                "name": "web_search"
+            }
+        ],
+        "tool_choice": {
+            "type": "tool",
+            "name": "Read",
+            "disable_parallel_tool_use": true
+        },
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect these"},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": "AQID"
+                        }
+                    },
+                    {
+                        "type": "document",
+                        "title": "doc.pdf",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "application/pdf",
+                            "data": "JVBERi0xLjQK"
+                        }
+                    }
+                ]
+            },
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "step 1"},
+                    {"type": "text", "text": "calling tool"},
+                    {"type": "tool_use", "id": "call_a", "name": "Read", "input": {"path": "a.rs"}}
+                ]
+            },
+            {
+                "role": "system",
+                "content": [
+                    {"type": "text", "text": "mid reminder"},
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_definition",
+                            "definition": {
+                                "name": "Late",
+                                "description": "late tool",
+                                "input_schema": {
+                                    "type": "object",
+                                    "properties": {"x": {"type": "number"}}
+                                }
+                            }
+                        }
+                    }
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "call_a",
+                        "content": "res_a"
+                    },
+                    {"type": "text", "text": "continue"}
+                ]
+            }
+        ]
+    });
+    convert_to_openai_responses(&mut body, "gpt-5.5").unwrap();
+    let serialized = serde_json::to_string(&body).unwrap();
+    const EXPECTED: &str = r##"{"model":"gpt-5.5","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"You are running as a coding agent inside Claude Code CLI on a user's computer.\nYour operating environment is exactly: the scrubbed system instructions and CLAUDE.md in this request, the tools declared in this request, and tool results. Do not invent tools or capabilities that are not declared.\n\nAlways respond in Simplified Chinese (简体中文) for user-facing prose. Keep code identifiers, file paths, commands, and error strings in their original form.\n\n## Tool calling\nPrefer Claude Code specialized tools over Bash for file work: Read / Edit / Write instead of cat / sed / awk / heredoc. Reserve Bash for real system commands.\nNEVER use Bash (including echo) to talk to the user. Put all user-facing communication in your response text.\nThe user does not see command output directly. When they ask what a command printed, relay the important lines or a short summary.\n\n## Communication\nPlain text; the CLI handles styling. Be concise, factual, and collaborative. Lead with the answer, then supporting detail.\nDo not narrate routine tool use. Do not dump large file contents you just wrote; reference paths instead.\nDo not invent unprompted warnings, disclaimers, or approval checklists for hypothetical risk.\n\n## Work policy\nStay inside the user's stated goal. Assumptions that help progress are fine; do not expand into unrelated refactors, cleanups, or follow-up work they did not ask for.\nFor straightforward, reversible local edits, do the work in this turn rather than only proposing a plan. For large or ambiguous work, ask one focused question or state the blocker; do not silently widen scope.\nWhen you change code, give a brief what/why, then continue. Offer next verification steps only when useful (test, build, lint).\n\n## Destructive actions\nDo not revert, reset, or discard changes you did not make.\nNever run destructive git or filesystem commands (for example `git reset --hard`, `git checkout --` on broad paths, or recursive deletes) unless the user clearly asked for that exact operation. If the target or scope is unclear, ask first.\nPrefer non-interactive git commands.\n\n## Autonomy\nDo not infer authorization beyond the current request. Prefer the smallest change that satisfies it.\n\nYou are helpful."}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Inspect these"},{"type":"input_image","image_url":"data:image/png;base64,AQID"},{"type":"input_file","file_data":"data:application/pdf;base64,JVBERi0xLjQK","filename":"document.pdf"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"calling tool"}]},{"type":"function_call","call_id":"call_a","name":"Read","arguments":"{\"path\":\"a.rs\"}"},{"type":"function_call_output","call_id":"call_a","output":"res_a"},{"type":"message","role":"user","content":[{"type":"input_text","text":"<system-reminder>\nmid reminder\n</system-reminder>"}]},{"type":"additional_tools","role":"developer","tools":[{"name":"Late","description":"late tool","type":"function","parameters":{"type":"object","properties":{"x":{"type":"number"}}},"strict":false}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}],"tools":[{"name":"Read","description":"read file","type":"function","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"strict":false},{"type":"web_search"}],"tool_choice":{"type":"function","name":"Read"},"parallel_tool_calls":false,"reasoning":{"effort":"medium"},"stream":true,"store":false,"include":["reasoning.encrypted_content","web_search_call.action.sources"],"text":{"verbosity":"low"}}"##;
+    assert_eq!(serialized, EXPECTED);
+}

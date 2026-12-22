@@ -66,7 +66,7 @@ impl ResponsesStreamObservers {
         }
     }
 
-    pub(crate) fn observe(&mut self, event_name: Option<&str>, root: &serde_json::Value) {
+    pub(crate) fn observe_borrowed(&mut self, event_name: Option<&str>, root: &serde_json::Value) {
         if let Some(scope) = self.token_scope.as_ref() {
             crate::http::session_tokens::record_responses_input_tokens(scope, root);
         }
@@ -84,7 +84,20 @@ impl ResponsesStreamObservers {
             self.drift_done = true;
         }
         if let Some(replay) = self.replay.as_mut() {
-            replay.observe(event_name, root);
+            replay.observe_non_terminal(event_name, root);
+        }
+    }
+
+    pub(crate) fn finish_completed_owned(
+        &mut self,
+        event_name: Option<&str>,
+        root: serde_json::Value,
+    ) {
+        if let Some(replay) = self.replay.as_mut()
+            && crate::sse::replay_cache::responses_event_type(event_name, &root)
+                == Some("response.completed")
+        {
+            replay.store_completed_owned(root);
         }
     }
 }
@@ -154,7 +167,8 @@ where
                 };
                 let outs = relay.process_parsed(&ev, &root);
                 if !outs.iter().any(|f| f.starts_with(b"event: error\n")) {
-                    observers.observe(ev.event.as_deref(), &root);
+                    observers.observe_borrowed(ev.event.as_deref(), &root);
+                    observers.finish_completed_owned(ev.event.as_deref(), root);
                 }
                 for out in outs {
                     yield Ok(out);
@@ -179,7 +193,8 @@ where
             };
             let outs = relay.process_parsed(&ev, &root);
             if !outs.iter().any(|f| f.starts_with(b"event: error\n")) {
-                observers.observe(ev.event.as_deref(), &root);
+                observers.observe_borrowed(ev.event.as_deref(), &root);
+                observers.finish_completed_owned(ev.event.as_deref(), root);
             }
             for out in outs {
                 yield Ok(out);

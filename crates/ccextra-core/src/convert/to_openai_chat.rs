@@ -155,18 +155,25 @@ pub fn convert_to_openai_chat_with(
     }
 
     // Messages 逐条转换
-    if let Some(message_arr) = body.get("messages").and_then(|v| v.as_array()) {
+    if let Some(mut message_arr) = body
+        .get_mut("messages")
+        .and_then(|v| v.as_array_mut())
+        .map(std::mem::take)
+    {
         let mut pending_tool_use_ids: Vec<String> = Vec::new();
         let mut pending_system_reminders: Vec<Value> = Vec::new();
         // 对齐 CPA toolNameByID:tool_result 回填 name
         let mut tool_name_by_id: HashMap<String, String> = HashMap::new();
 
-        for msg in message_arr {
+        for msg in &mut message_arr {
+            let content = msg
+                .get_mut("content")
+                .map(std::mem::take)
+                .unwrap_or_else(|| Value::String(String::new()));
             let role = msg
                 .get("role")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| ConvertError::MissingField("role".into()))?;
-            let content = msg.get("content").cloned().unwrap_or(json!(""));
 
             // messages 内 role=system:提取文本包 <system-reminder> 转 user
             // 当存在未应答 tool_use 时暂存 reminder,保持 tool 调用紧邻配对
@@ -235,7 +242,7 @@ pub fn convert_to_openai_chat_with(
     }
 
     // 对齐 键序:messages 在 tools 之前
-    openai.insert("messages".into(), json!(messages));
+    openai.insert("messages".into(), Value::Array(messages));
 
     // Tools: input_schema → parameters
     // 存活工具名集合,供 tool_choice declared 校验:命名 choice 只有在指向
@@ -245,8 +252,12 @@ pub fn convert_to_openai_chat_with(
     let mut declared_tools: HashSet<String> = HashSet::new();
     let mut openai_tools: Vec<Value> = Vec::new();
     let mut tool_index_by_name: HashMap<String, usize> = HashMap::new();
-    if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
-        for tool in tools {
+    if let Some(mut tools) = body
+        .get_mut("tools")
+        .and_then(|v| v.as_array_mut())
+        .map(std::mem::take)
+    {
+        for tool in &mut tools {
             let Some(fn_obj) = convert_chat_tool(tool) else {
                 continue;
             };
@@ -259,7 +270,7 @@ pub fn convert_to_openai_chat_with(
         }
     }
     // tool_addition 定义并入 tools[]:同名原地替换,否则追加(对齐 CPA 12d97cfe)
-    for def in &mid_conversation_tool_defs {
+    for def in &mut mid_conversation_tool_defs {
         let Some(fn_obj) = convert_chat_tool(def) else {
             continue;
         };
@@ -273,7 +284,7 @@ pub fn convert_to_openai_chat_with(
         }
     }
     if !openai_tools.is_empty() {
-        openai.insert("tools".into(), json!(openai_tools));
+        openai.insert("tools".into(), Value::Array(openai_tools));
     }
 
     // tool_choice 映射(仅当有存活工具时处理,对齐 sub2api 请求侧入口判断)
@@ -816,7 +827,7 @@ fn convert_message_parts(
             if has_tool_calls && !has_content {
                 // 省略 content 键
             } else if has_content {
-                msg["content"] = json!(content_items);
+                msg["content"] = Value::Array(content_items);
             } else {
                 msg["content"] = json!("");
             }
@@ -825,7 +836,7 @@ fn convert_message_parts(
                 msg["reasoning_content"] = json!(reasoning_parts.join("\n\n"));
             }
             if has_tool_calls {
-                msg["tool_calls"] = json!(tool_calls);
+                msg["tool_calls"] = Value::Array(tool_calls);
             }
             main_msg = Some(msg);
         }
@@ -970,7 +981,7 @@ fn document_to_openai_file(part: &Value) -> Option<Value> {
 /// (对齐 sub2api convertAnthropicToolChoiceToChat 的 tool 分支)。
 /// 单个 Claude 工具 → Chat function 工具;Anthropic 服务端工具返回 None
 /// (无法在客户端执行,对齐 sub2api 826ff2a70 anthropicToolsToChatTools)。
-fn convert_chat_tool(tool: &Value) -> Option<Value> {
+fn convert_chat_tool(tool: &mut Value) -> Option<Value> {
     let name = tool.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let tool_type = tool.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if super::is_anthropic_server_tool_type(tool_type) {
@@ -988,18 +999,18 @@ fn convert_chat_tool(tool: &Value) -> Option<Value> {
             "parameters": {"type": "object", "properties": {}, "required": []}
         }
     });
-    if let Some(schema) = tool.get("input_schema") {
-        fn_obj["function"]["parameters"] =
-            super::normalize_object_schema_properties(schema.clone());
+    let required_is_null = tool
+        .pointer("/input_schema/required")
+        .is_some_and(Value::is_null);
+    if let Some(schema) = tool.get_mut("input_schema").map(std::mem::take) {
+        fn_obj["function"]["parameters"] = super::normalize_object_schema_properties(schema);
     }
     // required 缺省时补空数组；显式 null 已在 schema 归一化中删除，须保持缺省。
     let params = &mut fn_obj["function"]["parameters"];
     if params.get("type").and_then(|v| v.as_str()) == Some("object")
         && params.get("properties").is_some()
         && params.get("required").is_none()
-        && !tool
-            .pointer("/input_schema/required")
-            .is_some_and(Value::is_null)
+        && !required_is_null
     {
         params["required"] = json!([]);
     }
@@ -2748,5 +2759,150 @@ IMPORTANT: Assist with authorized security testing.
         let tools = body["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["function"]["name"], "Deferred");
+    }
+
+    #[test]
+    fn test_golden_serialized_output_comprehensive() {
+        let mut body = json!({
+            "model": "claude-opus-4-6",
+            "max_tokens": 2048,
+            "temperature": 0.25,
+            "stream": true,
+            "user": "u-golden",
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "system": [
+                {"type": "text", "text": "You are helpful."}
+            ],
+            "tools": [
+                {
+                    "name": "Read",
+                    "description": "old read",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "nested": {"type": "object"}
+                        }
+                    }
+                },
+                {
+                    "name": "NullReq",
+                    "description": "explicit null required",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"k": {"type": "string"}},
+                        "required": null
+                    }
+                },
+                {
+                    "type": "web_search_20250305",
+                    "name": "web_search"
+                }
+            ],
+            "tool_choice": {
+                "type": "tool",
+                "name": "Late",
+                "disable_parallel_tool_use": true
+            },
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Inspect these"},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": "AQID"
+                            }
+                        },
+                        {
+                            "type": "document",
+                            "title": "doc.pdf",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": "JVBERi0xLjQK"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "step 1"},
+                        {"type": "text", "text": "calling two tools"},
+                        {"type": "tool_use", "id": "call_a", "name": "Read", "input": {"path": "a.rs"}},
+                        {"type": "tool_use", "id": "call_b", "name": "NullReq", "input": {"k": "v"}}
+                    ]
+                },
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "mid reminder"},
+                        {
+                            "type": "tool_addition",
+                            "tool": {
+                                "type": "tool_definition",
+                                "definition": {
+                                    "name": "Read",
+                                    "description": "new read",
+                                    "input_schema": {
+                                        "type": "object",
+                                        "properties": {"path": {"type": "string"}},
+                                        "required": ["path"]
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "type": "tool_addition",
+                            "tool": {
+                                "type": "tool_definition",
+                                "definition": {
+                                    "name": "Late",
+                                    "description": "late tool",
+                                    "input_schema": {
+                                        "type": "object",
+                                        "properties": {"x": {"type": "number"}}
+                                    }
+                                }
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_b",
+                            "content": "res_b"
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "call_a",
+                            "content": [
+                                {"type": "text", "text": "res_a"},
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/png",
+                                        "data": "BAUG"
+                                    }
+                                }
+                            ]
+                        },
+                        {"type": "text", "text": "continue"}
+                    ]
+                }
+            ]
+        });
+        convert_to_openai_chat(&mut body, "gpt-4o").unwrap();
+        let serialized = serde_json::to_string(&body).unwrap();
+        const EXPECTED: &str = r##"{"model":"gpt-4o","max_tokens":2048,"temperature":0.25,"stream":true,"reasoning_effort":"medium","messages":[{"role":"system","content":[{"type":"text","text":"You are helpful."}]},{"role":"user","content":[{"type":"text","text":"Inspect these"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}},{"type":"file","file":{"filename":"","file_data":"data:application/pdf;base64,JVBERi0xLjQK"}}]},{"role":"assistant","content":[{"type":"text","text":"calling two tools"}],"reasoning_content":"step 1","tool_calls":[{"id":"call_a","type":"function","function":{"name":"Read","arguments":"{\"path\":\"a.rs\"}"}},{"id":"call_b","type":"function","function":{"name":"NullReq","arguments":"{\"k\":\"v\"}"}}]},{"role":"tool","tool_call_id":"call_a","content":"res_a","name":"Read"},{"role":"tool","tool_call_id":"call_b","content":"res_b","name":"NullReq"},{"role":"user","content":[{"type":"text","text":"<system-reminder>\nmid reminder\n</system-reminder>"}]},{"role":"user","content":[{"type":"text","text":"continue"},{"type":"image_url","image_url":{"url":"data:image/png;base64,BAUG"}}]}],"tools":[{"type":"function","function":{"name":"Read","description":"new read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"NullReq","description":"explicit null required","parameters":{"type":"object","properties":{"k":{"type":"string"}}}}},{"type":"function","function":{"name":"Late","description":"late tool","parameters":{"type":"object","properties":{"x":{"type":"number"}},"required":[]}}}],"tool_choice":{"type":"function","function":{"name":"Late"}},"parallel_tool_calls":false,"user":"u-golden","stream_options":{"include_usage":true}}"##;
+        assert_eq!(serialized, EXPECTED);
     }
 }

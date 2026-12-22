@@ -1541,3 +1541,87 @@ async fn test_relay_responses_with_observers_single_parse_updates_caches_and_sto
     let mut err_body = serde_json::json!({"input": []});
     assert!(!err_replay_cache.apply_to_body("gpt-5:sess-err", &mut err_body, false));
 }
+
+#[tokio::test]
+async fn test_relay_responses_owned_completed_direct_output_and_finish_loop() {
+    use crate::sse::replay_cache::{ReplayCache, ResponsesReplayObserver};
+    use crate::sse::responses::{
+        ResponsesStreamObservers, relay_responses_to_anthropic_with_observers,
+    };
+    use futures::StreamExt;
+    use std::time::Duration;
+
+    // 1. response.completed 自带非空 output,且仅通过 data.type(无 event: 行)识别
+    let replay_direct = ReplayCache::new(Duration::from_secs(60), 64);
+    let observers_direct = ResponsesStreamObservers::new(
+        None,
+        None,
+        Some(ResponsesReplayObserver::new(
+            replay_direct.clone(),
+            "gpt-5:direct".to_string(),
+            String::new(),
+        )),
+    );
+    let chunks_direct = vec![Ok(Bytes::from(concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_d\",\"model\":\"gpt-5\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_d\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"gDIRECT\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":42,\"output_tokens\":3}}}\n\n",
+    )))];
+    let mut s1 = relay_responses_to_anthropic_with_observers(
+        futures::stream::iter(chunks_direct),
+        None,
+        None,
+        Some("gpt-5"),
+        observers_direct,
+    );
+    while let Some(frame) = s1.next().await {
+        frame.unwrap();
+    }
+    let mut body1 = serde_json::json!({"input": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}]});
+    assert!(replay_direct.apply_to_body("gpt-5:direct", &mut body1, false));
+    assert!(
+        body1["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["encrypted_content"] == "gDIRECT")
+    );
+
+    // 2. parser.finish() 路径(流尾无 \n\n)触发 owned completed + 空 output 补齐
+    let replay_finish = ReplayCache::new(Duration::from_secs(60), 64);
+    let observers_finish = ResponsesStreamObservers::new(
+        None,
+        None,
+        Some(ResponsesReplayObserver::new(
+            replay_finish.clone(),
+            "gpt-5:finish".to_string(),
+            String::new(),
+        )),
+    );
+    let chunks_finish = vec![Ok(Bytes::from(concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_f\",\"model\":\"gpt-5\"}}\n\n",
+        "event: response.output_item.done\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"gFINISH\"}}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_f\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":77,\"output_tokens\":1}}}",
+    )))];
+    let mut s2 = relay_responses_to_anthropic_with_observers(
+        futures::stream::iter(chunks_finish),
+        None,
+        None,
+        Some("gpt-5"),
+        observers_finish,
+    );
+    while let Some(frame) = s2.next().await {
+        frame.unwrap();
+    }
+    let mut body2 = serde_json::json!({"input": []});
+    assert!(replay_finish.apply_to_body("gpt-5:finish", &mut body2, false));
+    assert!(
+        body2["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["encrypted_content"] == "gFINISH")
+    );
+}
