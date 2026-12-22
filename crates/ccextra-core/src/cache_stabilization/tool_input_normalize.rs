@@ -15,7 +15,7 @@
 //! - 仅针对 Anthropic 形态;只在转换前的 Anthropic body 上调用。
 
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// 将 `tool_use.input` 的键顺序归一化,以匹配每个工具的 schema。
 /// 返回被重建的 `tool_use` 块数。
@@ -23,8 +23,29 @@ pub fn normalize_tool_use_inputs(body: &mut Value) -> usize {
     normalize_anthropic(body)
 }
 
+/// 零分配判断 `input` 是否已按目标顺序排列：
+/// 前段为 `input` 中存在的 schema 键（按 `schema_keys` 顺序），
+/// 后段为其余 schema 之外的键（按字典序）。
+fn is_input_in_desired_order(input: &Map<String, Value>, schema_keys: &[String]) -> bool {
+    let mut iter = input.keys().map(String::as_str);
+    for sk in schema_keys {
+        if input.contains_key(sk.as_str()) && iter.next() != Some(sk.as_str()) {
+            return false;
+        }
+    }
+    // 剩余未消费的键恰好是所有 schema 之外的键，验证是否已按字典序递增。
+    let mut prev: Option<&str> = None;
+    for ext in iter {
+        if prev.is_some_and(|p| p > ext) {
+            return false;
+        }
+        prev = Some(ext);
+    }
+    true
+}
+
 fn normalize_anthropic(body: &mut Value) -> usize {
-    // 构建 tool_name -> schema 属性键顺序的映射。
+    // 构建 tool_name -> schema 属性键顺序的映射（同名工具保持后者覆盖）。
     let mut schemas: HashMap<String, Vec<String>> = HashMap::new();
     if let Some(Value::Array(tools)) = body.get("tools") {
         for tool in tools {
@@ -56,47 +77,37 @@ fn normalize_anthropic(body: &mut Value) -> usize {
             if block.get("type").and_then(Value::as_str) != Some("tool_use") {
                 continue;
             }
-            let Some(name) = block.get("name").and_then(Value::as_str).map(String::from) else {
+            let Some(schema_keys) = block
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(|name| schemas.get(name))
+            else {
                 continue;
             };
-            let Some(schema_keys) = schemas.get(&name) else {
-                continue;
-            };
-            let Some(Value::Object(input)) = block.get("input") else {
+            let Some(Value::Object(input)) = block.get_mut("input") else {
                 continue;
             };
 
-            // 期望顺序:input 中存在的 schema 键(按 schema 顺序),
-            // 然后是 schema 之外的键(按字典序)。
-            let schema_set: HashSet<&str> = schema_keys.iter().map(|s| s.as_str()).collect();
-            let mut present_schema: Vec<String> = schema_keys
-                .iter()
-                .filter(|k| input.contains_key(k.as_str()))
-                .cloned()
-                .collect();
-            let mut external: Vec<String> = input
-                .keys()
-                .filter(|k| !schema_set.contains(k.as_str()))
-                .cloned()
-                .collect();
-            external.sort();
-
-            let mut desired = Vec::with_capacity(present_schema.len() + external.len());
-            desired.append(&mut present_schema);
-            desired.append(&mut external);
-
-            let current: Vec<String> = input.keys().cloned().collect();
-            if current == desired {
+            if is_input_in_desired_order(input, schema_keys) {
                 continue;
             }
 
-            let mut rebuilt = Map::new();
-            for k in &desired {
-                if let Some(v) = input.get(k) {
-                    rebuilt.insert(k.clone(), v.clone());
+            // 零值克隆重排：移出原 map，按目标顺序逐项 move 进新 map。
+            let mut old = std::mem::take(input);
+            let mut rebuilt = Map::with_capacity(old.len());
+            for sk in schema_keys {
+                if let Some((k, v)) = old.remove_entry(sk.as_str()) {
+                    rebuilt.insert(k, v);
                 }
             }
-            block["input"] = Value::Object(rebuilt);
+            if !old.is_empty() {
+                let mut external: Vec<(String, Value)> = old.into_iter().collect();
+                external.sort_by(|a, b| a.0.cmp(&b.0));
+                for (k, v) in external {
+                    rebuilt.insert(k, v);
+                }
+            }
+            *input = rebuilt;
             count += 1;
         }
     }
@@ -292,5 +303,63 @@ mod tests {
         let original = body.clone();
         assert_eq!(normalize_tool_use_inputs(&mut body), 0);
         assert_eq!(body, original);
+    }
+
+    #[test]
+    fn reorders_complex_values_and_handles_ordered_extra_keys() {
+        // 含缺失 schema 键、多个额外键乱序、嵌套对象/数组，以及已有序的含额外键场景
+        let mut body = json!({
+            "tools": tools(),
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "edit_file",
+                        "input": {
+                            "z_extra": [1, 2, {"nested": true}],
+                            "content": "hello",
+                            "a_extra": {"k": "v"}
+                        }
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "t2",
+                        "name": "edit_file",
+                        "input": {
+                            "path": "/a",
+                            "a_extra": 1,
+                            "z_extra": 2
+                        }
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "t3",
+                        "name": "edit_file",
+                        "input": {}
+                    }
+                ]
+            }]
+        });
+
+        let count = normalize_tool_use_inputs(&mut body);
+        assert_eq!(
+            count, 1,
+            "only t1 should be reordered; t2 and t3 already ordered"
+        );
+        assert_eq!(
+            keys(&body["messages"][0]["content"][0]["input"]),
+            vec!["content", "a_extra", "z_extra"]
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["input"]["z_extra"],
+            json!([1, 2, {"nested": true}])
+        );
+        assert_eq!(
+            keys(&body["messages"][0]["content"][1]["input"]),
+            vec!["path", "a_extra", "z_extra"]
+        );
+        assert_eq!(normalize_tool_use_inputs(&mut body), 0);
     }
 }

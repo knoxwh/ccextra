@@ -22,9 +22,9 @@
 //!   结尾 `</system-reminder>` 周围的尾部空白，使 CC 的字节级重新序列化
 //!   漂移（anthropics/claude-code#48734 form 1）不会使 prompt-cache
 //!   prefix 失效。确定性纯函数，幂等。
-//! - [`sort_stabilization`] — PR-E8：确定性地对 system prompt 内部的
-//!   skills 与 deferred-tools 列表块进行排序，使 CC 的不稳定列表顺序不会
-//!   使 cache prefix 漂移。仅作用于 system；
+//! - [`sort_stabilization`] — PR-E8：确定性地对 system prompt 及
+//!   `user`/`tool_result` 内 `<system-reminder>` 中的 skills 与 deferred-tools
+//!   列表块进行排序，使 CC 的不稳定列表顺序不会使 cache prefix 漂移；
 //!   tool 定义的排序由 [`tool_def_normalize`] 处理。
 //! - [`smoosh_split`] — PR-E9：从 `tool_result.content` 中剥离开被揉合的
 //!   `<system-reminder>` 块，拆成独立 text 块（幂等、无损；仅 Anthropic）。

@@ -95,8 +95,10 @@ pub fn normalize_anthropic_full(body: &mut Value) -> NormalizeCounts {
 
 /// 入站 anthropic 转换前归一化:精简子集(转换链路转换前调用)。
 ///
-/// 跑:tool_def 排序 + schema 键排序 → smoosh → tool_input。
-/// tool_def 排序提升隐式前缀缓存命中率(对齐 full 管线)。
+/// 跑:schema 键排序 → smoosh → tool_input。
+/// `tools[]` 数组排序由转换后的 `normalize_target_post` 按目标形态统一执行
+/// （避免转换前/后重复排序；`tool_input_normalize` 仅按工具名查 schema
+/// 键序，不依赖 `tools[]` 顺序），因此本函数 `tool_sorted` 恒为 `false`。
 /// schema 键必须在 tool_input 之前排:转换把 `tool_use.input` 冻成
 /// `arguments` 字符串,post 无法再改。
 ///
@@ -104,13 +106,8 @@ pub fn normalize_anthropic_full(body: &mut Value) -> NormalizeCounts {
 /// 转换后的 `normalize_target_post` 在 OpenAI 目标 body 上覆盖,
 /// 转换前不跑(避免双份工作)。
 pub fn normalize_anthropic_pretransform(body: &mut Value) -> NormalizeCounts {
-    let mut tool_sorted = false;
-
-    // tool_def 排序 + schema 键递归排序
+    // 仅排序 schema 键（供下方 tool_input_normalize 使用）；tools[] 排序留给 post。
     if let Some(tools) = body.get_mut("tools").and_then(|t| t.as_array_mut()) {
-        if !any_tool_has_cache_control(tools) {
-            tool_sorted = sort_tools_deterministically(tools);
-        }
         for tool in tools.iter_mut() {
             if let Some(schema) = tool.get_mut("input_schema") {
                 sort_schema_keys_recursive(schema);
@@ -122,7 +119,7 @@ pub fn normalize_anthropic_pretransform(body: &mut Value) -> NormalizeCounts {
     let tool_input_count = normalize_tool_use_inputs(body);
 
     NormalizeCounts {
-        tool_sorted,
+        tool_sorted: false,
         smoosh_count,
         tool_input_count,
         sort_count: 0,
@@ -229,7 +226,8 @@ mod tests {
 
     #[test]
     fn test_pretransform_skips_cache_control_injection() {
-        // 没有 cache_control 注入(转换前不注入:转换后 cache 语义丢弃)
+        // 没有 cache_control 注入(转换前不注入:转换后 cache 语义丢弃)，
+        // 且 tools[] 数组排序留给 post-transform 统一执行。
         let mut body = json!({
             "tools": [
                 {"name": "b", "input_schema": {"type": "object"}},
@@ -240,13 +238,12 @@ mod tests {
 
         let counts = normalize_anthropic_pretransform(&mut body);
 
-        // pretransform 现在排序 tool_def(提升缓存命中)
         assert!(
-            counts.tool_sorted,
-            "tool-def should be sorted for prefix stability"
+            !counts.tool_sorted,
+            "pretransform leaves tools[] sorting to normalize_target_post"
         );
-        assert_eq!(body["tools"][0]["name"], "a");
-        assert_eq!(body["tools"][1]["name"], "b");
+        assert_eq!(body["tools"][0]["name"], "b");
+        assert_eq!(body["tools"][1]["name"], "a");
     }
 
     #[test]
@@ -304,23 +301,35 @@ mod tests {
     }
 
     #[test]
-    fn test_pretransform_sorts_multiple_tools() {
-        // 多工具场景验证 pretransform 确实排序 tools 数组
+    fn test_pretransform_preserves_tool_order_and_sorts_schemas() {
+        // 多工具场景：pretransform 不重复排序 tools[]，但仍排序每个工具的 input_schema 键
         let mut body = json!({
             "tools": [
-                {"name": "z_tool", "input_schema": {"type": "object"}},
-                {"name": "a_tool", "input_schema": {"type": "object"}},
-                {"name": "m_tool", "input_schema": {"type": "object"}}
+                {"name": "z_tool", "input_schema": {"type": "object", "properties": {"b": {"type": "string"}, "a": {"type": "string"}}}},
+                {"name": "a_tool", "input_schema": {"type": "object", "properties": {"d": {"type": "string"}, "c": {"type": "string"}}}}
             ],
             "messages": [{"role": "user", "content": "hi"}]
         });
 
         let counts = normalize_anthropic_pretransform(&mut body);
 
-        assert!(counts.tool_sorted, "multiple tools should be sorted");
-        assert_eq!(body["tools"][0]["name"], "a_tool");
-        assert_eq!(body["tools"][1]["name"], "m_tool");
-        assert_eq!(body["tools"][2]["name"], "z_tool");
+        assert!(!counts.tool_sorted, "pretransform must not sort tools[]");
+        assert_eq!(body["tools"][0]["name"], "z_tool");
+        assert_eq!(body["tools"][1]["name"], "a_tool");
+        let z_props: Vec<&str> = body["tools"][0]["input_schema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(z_props, vec!["a", "b"]);
+        let a_props: Vec<&str> = body["tools"][1]["input_schema"]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(a_props, vec!["c", "d"]);
     }
 
     #[test]

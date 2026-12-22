@@ -111,7 +111,7 @@ fn normalize_dateline_message_content(content: &mut Value, reminder_scoped: bool
     }
 }
 
-const DATELINE_PREFIX_ASCII: &[u8] = b"Today";
+const DATELINE_PREFIX: &str = "Today";
 const REMINDER_OPEN: &str = "<system-reminder>";
 const REMINDER_CLOSE: &str = "</system-reminder>";
 
@@ -119,14 +119,26 @@ const REMINDER_CLOSE: &str = "</system-reminder>";
 /// 变体为多字节 UTF-8，长度 1/2/3 字节，按字节序从长到短排列避免前缀吞并。
 const DATELINE_APOSTROPHES: &[&str] = &["\u{2019}", "\u{02BC}", "\u{02B9}", "'"];
 
+#[derive(Clone, Copy)]
+struct DatelineMatch {
+    /// 句末偏移（紧随末尾 `.` 之后）。
+    end: usize,
+    /// `YYYY?MM?DD.` 的起始字节偏移。
+    date_start: usize,
+    /// 非 ASCII 撇号或非 `-` 分隔符时为 true。
+    needs_rewrite: bool,
+}
+
 /// 在 `pos` 处解析 dateline 尾部：撇号 + "s date is YYYY?MM?DD."。
-/// 两分隔符必须一致。命中时返回 (句末偏移, 规范形式)。
-fn parse_dateline_at(seg: &str, bytes: &[u8], pos: usize) -> Option<(usize, String)> {
+/// 两分隔符必须一致。命中时只返回偏移与是否需要改写（零分配）。
+fn parse_dateline_at(bytes: &[u8], pos: usize) -> Option<DatelineMatch> {
     let mut apo_end = pos;
+    let mut is_ascii_apo = false;
     let mut matched = false;
     for candidate in DATELINE_APOSTROPHES {
         if bytes[pos..].starts_with(candidate.as_bytes()) {
             matched = true;
+            is_ascii_apo = candidate.as_bytes() == b"'";
             apo_end = pos + candidate.len();
             break;
         }
@@ -154,109 +166,90 @@ fn parse_dateline_at(seg: &str, bytes: &[u8], pos: usize) -> Option<(usize, Stri
     if !(digit(5) && digit(6)) || w[7] != sep || !(digit(8) && digit(9)) || w[10] != b'.' {
         return None;
     }
-    let year = &seg[date_start..date_start + 4];
-    let month = &seg[date_start + 5..date_start + 7];
-    let day = &seg[date_start + 8..date_start + 10];
-    // 规范形式恒用 ASCII 撇号 + 连字符（对齐 sub2api canonicalize）
-    Some((
-        date_start + 11,
-        format!("Today's date is {year}-{month}-{day}."),
-    ))
+    Some(DatelineMatch {
+        end: date_start + 11,
+        date_start,
+        needs_rewrite: !is_ascii_apo || sep != b'-',
+    })
 }
 
-/// 在 `from` 起的字节偏移之后查找子串，返回绝对字节下标。
-fn find_sub(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || from >= hay.len() {
-        return None;
+/// 在 `s[start..end]` 内扫描指纹 dateline 句，仅在确实需要改写时懒分配输出缓冲。
+fn scan_dateline_region(
+    s: &str,
+    start: usize,
+    end: usize,
+    out: &mut Option<String>,
+    last: &mut usize,
+) {
+    let bytes = &s.as_bytes()[..end];
+    let mut i = start;
+    while i < end {
+        let Some(rel) = s[i..end].find(DATELINE_PREFIX) else {
+            break;
+        };
+        let whole_start = i + rel;
+        let after_prefix = whole_start + DATELINE_PREFIX.len();
+        if let Some(m) = parse_dateline_at(bytes, after_prefix) {
+            if m.needs_rewrite {
+                let buf = out.get_or_insert_with(|| String::with_capacity(s.len()));
+                buf.push_str(&s[*last..whole_start]);
+                // 规范形式恒用 ASCII 撇号 + 连字符（对齐 sub2api canonicalize）
+                buf.push_str("Today's date is ");
+                buf.push_str(&s[m.date_start..m.date_start + 4]);
+                buf.push('-');
+                buf.push_str(&s[m.date_start + 5..m.date_start + 7]);
+                buf.push('-');
+                buf.push_str(&s[m.date_start + 8..m.date_start + 10]);
+                buf.push('.');
+                *last = m.end;
+            }
+            i = m.end;
+        } else {
+            // "Today" 无自重叠，直接跳过前缀即可，不会漏掉紧随其后的 "Today..."
+            i = after_prefix;
+        }
     }
-    hay[from..]
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| p + from)
 }
 
 /// 在字符串内改写全部指纹 dateline 句。
 ///
 /// `reminder_scoped_only` 为 true 时只处理 `<system-reminder>` 块内的子串
 /// （messages 内容用），false 时全量（system/instructions 用）。
+///
+/// 快路径：只读扫描，全部句子已是规范形式（ASCII 撇号 + `-` 分隔符）时
+/// 零堆分配直接返回 0。
 fn normalize_dateline_text(s: &mut String, reminder_scoped_only: bool) -> usize {
-    // 门控:改写必命中 "Today" 前缀(DATELINE_PREFIX_ASCII),无该子串语义等价
-    // 直接返回,免长文本块每请求全量克隆+重拼。
-    if !s.contains("Today") {
+    if !s.contains(DATELINE_PREFIX) {
         return 0;
     }
-    let hay = s.clone();
-    let mut regions: Vec<(usize, usize)> = Vec::new();
+
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+
     if reminder_scoped_only {
-        let bytes = hay.as_bytes();
         let mut cursor = 0usize;
-        while let Some(rel) = find_sub(bytes, cursor, REMINDER_OPEN.as_bytes()) {
-            let start = rel + REMINDER_OPEN.len();
-            let end_rel = find_sub(bytes, start, REMINDER_CLOSE.as_bytes());
-            let end = end_rel.unwrap_or(hay.len()).min(hay.len());
-            cursor = end.min(hay.len());
-            regions.push((start, end));
-            if end >= hay.len() {
+        while let Some(rel) = s[cursor..].find(REMINDER_OPEN) {
+            let start = cursor + rel + REMINDER_OPEN.len();
+            let end = s[start..]
+                .find(REMINDER_CLOSE)
+                .map(|r| start + r)
+                .unwrap_or(s.len());
+            scan_dateline_region(s, start, end, &mut out, &mut last);
+            cursor = end;
+            if end >= s.len() {
                 break;
             }
         }
     } else {
-        regions.push((0, hay.len()));
+        scan_dateline_region(s, 0, s.len(), &mut out, &mut last);
     }
 
-    let mut changed = false;
-    let mut out = String::with_capacity(hay.len());
-    let mut last = 0usize;
-    for (start, end) in regions {
-        out.push_str(&hay[last..start]);
-        let (seg, seg_changed) = rewrite_datelines(&hay[start..end]);
-        out.push_str(&seg);
-        changed |= seg_changed;
-        last = end;
-    }
-    out.push_str(&hay[last..]);
-    if !changed {
+    let Some(mut buf) = out else {
         return 0;
-    }
-    *s = out;
+    };
+    buf.push_str(&s[last..]);
+    *s = buf;
     1
-}
-
-/// 扫描一段文本，把每个指纹 dateline 句还原为规范形式。
-/// 返回 (新文本, 是否有改写)；已规范的句子原样拼回。
-fn rewrite_datelines(seg: &str) -> (String, bool) {
-    let bytes = seg.as_bytes();
-    let mut pieces: Vec<(usize, usize, String)> = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !bytes[i..].starts_with(DATELINE_PREFIX_ASCII) {
-            i += 1;
-            continue;
-        }
-        i += DATELINE_PREFIX_ASCII.len();
-        if let Some((whole_end, canonical)) = parse_dateline_at(seg, bytes, i) {
-            let whole_start = i - DATELINE_PREFIX_ASCII.len();
-            if seg[whole_start..whole_end] != canonical {
-                pieces.push((whole_start, whole_end, canonical));
-            }
-            i = whole_end;
-            continue;
-        }
-        i += 1;
-    }
-
-    if pieces.is_empty() {
-        return (seg.to_string(), false);
-    }
-    let mut out = String::with_capacity(seg.len());
-    let mut last = 0usize;
-    for (start, end, replacement) in pieces {
-        out.push_str(&seg[last..start]);
-        out.push_str(&replacement);
-        last = end;
-    }
-    out.push_str(&seg[last..]);
-    (out, true)
 }
 
 #[cfg(test)]
@@ -473,6 +466,43 @@ mod tests {
         assert_eq!(
             resp["input"][1]["content"],
             "Today\u{2019}s date is 2026/12/21."
+        );
+    }
+
+    #[test]
+    fn dateline_fast_path_handles_canonical_mixed_and_boundary_cases() {
+        // 已规范文本返回 0 且字节完全不变
+        let mut canonical = json!({
+            "system": "Prefix. Today's date is 2026-12-22. Suffix.",
+            "messages": [
+                {"role": "user", "content": "<system-reminder>Today's date is 2026-12-22.</system-reminder>"}
+            ]
+        });
+        let snap = canonical.clone();
+        assert_eq!(
+            normalize_client_dateline(&mut canonical, ApiKind::Anthropic),
+            0
+        );
+        assert_eq!(canonical, snap);
+
+        // 混合：先规范后非规范 + 紧邻重复 Today 前缀 + 多 reminder 块
+        let mut mixed = json!({
+            "system": "Today's date is 2026-01-01. TodayToday\u{2019}s date is 2026/01/02.",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Today\u{2019}s date is 2026/01/03.<system-reminder>Today's date is 2026-01-04.</system-reminder><system-reminder>Today\u{02BC}s date is 2026/01/05.</system-reminder>"
+                }
+            ]
+        });
+        assert_eq!(normalize_client_dateline(&mut mixed, ApiKind::Anthropic), 2);
+        assert_eq!(
+            mixed["system"],
+            "Today's date is 2026-01-01. TodayToday's date is 2026-01-02."
+        );
+        assert_eq!(
+            mixed["messages"][0]["content"],
+            "Today\u{2019}s date is 2026/01/03.<system-reminder>Today's date is 2026-01-04.</system-reminder><system-reminder>Today's date is 2026-01-05.</system-reminder>"
         );
     }
 }

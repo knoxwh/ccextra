@@ -3,6 +3,9 @@
 //! 本模块为 Anthropic 和 OpenAI 两种工具形态提供 Phase E 归一化。
 //! 当任一工具带有显式 `cache_control` 标记时，跳过归一化。
 
+use std::borrow::Cow;
+use std::cmp::Ordering;
+
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -26,7 +29,7 @@ pub struct NormalizationApplied {
 ///
 /// # 稳定性
 ///
-/// 使用稳定排序（`sort_by_key`）：相同键保留原始顺序。两个恰好发生
+/// 使用稳定排序（`sort_by_cached_key`）：相同键保留原始顺序。两个恰好发生
 /// SHA-256 碰撞的无名工具将保持其原始相对顺序 —— 对任何实际输入而言
 /// 碰撞都极其罕见，但该契约仍然成立。
 ///
@@ -34,13 +37,53 @@ pub struct NormalizationApplied {
 /// 的 `ptr_arg` 建议：调用方可传入 `Vec` 或任意 `&mut [Value]`，
 /// 且我们不需要 `Vec` 特有的操作。
 pub fn sort_tools_deterministically(tools: &mut [Value]) -> bool {
-    // 捕获排序前的键序列，使返回值契约（`true` 当且仅当有元素移动）
-    // 精确成立。我们比较键而非完整值，因为排序是按键进行的 ——
-    // 相同键的交换不会影响缓存字节。
-    let before: Vec<String> = tools.iter().map(sort_key).collect();
-    tools.sort_by_key(sort_key);
-    let after: Vec<String> = tools.iter().map(sort_key).collect();
-    before != after
+    if tools.len() < 2 {
+        return false;
+    }
+    // 借用预检：有名工具直接比较 &str，已有序时零分配返回 false。
+    if tools
+        .windows(2)
+        .all(|pair| sort_key_cow(&pair[0]) <= sort_key_cow(&pair[1]))
+    {
+        return false;
+    }
+    // 每个工具仅计算一次排序键，避免比较期重复分配 String。
+    tools.sort_by_cached_key(sort_key);
+    true
+}
+
+fn tool_name_ref(tool: &Value) -> Option<&str> {
+    tool.get("name").and_then(Value::as_str).or_else(|| {
+        tool.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+    })
+}
+
+fn hex_encode_sha256(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn unnamed_tool_hash(tool: &Value) -> String {
+    // 无名工具的回退：canonical-JSON 序列化的 SHA-256。对于给定的 `Value`，
+    // `serde_json::to_vec` 是确定性的，因为 `preserve_order` 工作区特性
+    // 将对象键顺序固定为插入顺序。
+    let serialized = serde_json::to_vec(tool).unwrap_or_default();
+    let digest = Sha256::digest(&serialized);
+    hex_encode_sha256(&digest)
+}
+
+fn sort_key_cow(tool: &Value) -> Cow<'_, str> {
+    if let Some(name) = tool_name_ref(tool) {
+        return Cow::Borrowed(name);
+    }
+    Cow::Owned(unnamed_tool_hash(tool))
 }
 
 /// 为工具构建确定性排序键。仅在本模块内公开；公开 API 是
@@ -57,28 +100,10 @@ pub fn sort_tools_deterministically(tools: &mut [Value]) -> bool {
 /// 两家提供方都恰好把工具名称放在其中一个位置；两者都不匹配的工具
 /// 是罕见的畸形输入，会回退到 SHA-256-of-canonical-JSON 回退方案。
 fn sort_key(tool: &Value) -> String {
-    if let Some(name) = tool.get("name").and_then(Value::as_str) {
+    if let Some(name) = tool_name_ref(tool) {
         return name.to_string();
     }
-    if let Some(name) = tool
-        .get("function")
-        .and_then(|f| f.get("name"))
-        .and_then(Value::as_str)
-    {
-        return name.to_string();
-    }
-    // 无名工具的回退：canonical-JSON 序列化的 SHA-256。对于给定的 `Value`，
-    // `serde_json::to_vec` 是确定性的，因为 `preserve_order` 工作区特性
-    // 将对象键顺序固定为插入顺序。
-    let serialized = serde_json::to_vec(tool).unwrap_or_default();
-    let digest = Sha256::digest(&serialized);
-    // 手动十六进制编码以保持依赖面最小 —— 使用 `{:02x}` 的 `format!`
-    // 会生成与 `hex::encode` 相同的小写十六进制。
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    unnamed_tool_hash(tool)
 }
 
 /// 若任一工具对象在其顶层带有 `cache_control` 字段，则返回 `true`。
@@ -183,13 +208,11 @@ pub fn normalize_tool_definitions_responses(body: &mut Value) -> NormalizationAp
             }
         }
 
-        // 注意:responses_tool_sort_key / responses_tool_schema_hash 依赖上方
+        // 注意:重复 (type, name) 组内的 responses_tool_schema_hash 依赖上方
         // sort_responses_tool_schema_keys 已将各工具 schema 原地排序,调用顺序不可颠倒。
         if !any_tool_has_cache_control(tools) {
-            let keys: Vec<String> = tools.iter().map(responses_tool_sort_key).collect();
-            let changed = keys.windows(2).any(|pair| pair[0] > pair[1]);
+            let changed = sort_responses_tools_deterministically(tools);
             if changed {
-                tools.sort_by_cached_key(responses_tool_sort_key);
                 tracing::debug!("OpenAI Responses tools sorted deterministically (E1)");
             }
             applied.e1_tool_sort = changed;
@@ -197,6 +220,107 @@ pub fn normalize_tool_definitions_responses(body: &mut Value) -> NormalizationAp
     }
 
     applied
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ResponsesPrimaryKeyRef<'a> {
+    Named(&'a str, &'a str),
+    Unnamed(String),
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ResponsesPrimaryKeyOwned {
+    Named(String, String),
+    Unnamed(String),
+}
+
+fn responses_tool_type_and_name(tool: &Value) -> (&str, &str) {
+    let tool_type = tool.get("type").and_then(Value::as_str).unwrap_or("");
+    let name = tool_name_ref(tool).unwrap_or("");
+    (tool_type, name)
+}
+
+fn responses_primary_key_ref(tool: &Value) -> ResponsesPrimaryKeyRef<'_> {
+    let (tool_type, name) = responses_tool_type_and_name(tool);
+    if !tool_type.is_empty() || !name.is_empty() {
+        ResponsesPrimaryKeyRef::Named(tool_type, name)
+    } else {
+        ResponsesPrimaryKeyRef::Unnamed(sort_key(tool))
+    }
+}
+
+fn responses_primary_key_owned(tool: &Value) -> ResponsesPrimaryKeyOwned {
+    let (tool_type, name) = responses_tool_type_and_name(tool);
+    if !tool_type.is_empty() || !name.is_empty() {
+        ResponsesPrimaryKeyOwned::Named(tool_type.to_string(), name.to_string())
+    } else {
+        ResponsesPrimaryKeyOwned::Unnamed(sort_key(tool))
+    }
+}
+
+/// 按 `(type, name)` 主序排序 Responses 工具；仅对 `(type, name)` 重复的连续组
+/// 计算 schema SHA-256 做确定性 tie-break，工具名唯一时零 SHA-256 开销。
+fn sort_responses_tools_deterministically(tools: &mut [Value]) -> bool {
+    if tools.len() < 2 {
+        return false;
+    }
+
+    let mut primary_sorted = true;
+    let mut has_adjacent_tie = false;
+    for pair in tools.windows(2) {
+        match responses_primary_key_ref(&pair[0]).cmp(&responses_primary_key_ref(&pair[1])) {
+            Ordering::Less => {}
+            Ordering::Equal => has_adjacent_tie = true,
+            Ordering::Greater => {
+                primary_sorted = false;
+                break;
+            }
+        }
+    }
+
+    if primary_sorted && !has_adjacent_tie {
+        return false;
+    }
+
+    let mut changed = !primary_sorted;
+    if !primary_sorted {
+        tools.sort_by_cached_key(responses_primary_key_owned);
+    }
+
+    // 仅对 (type, name) 相同的连续组计算 schema SHA-256 做 tie-break。
+    let mut i = 0;
+    while i < tools.len() {
+        let mut j = i + 1;
+        let key_i = responses_tool_type_and_name(&tools[i]);
+        if !key_i.0.is_empty() || !key_i.1.is_empty() {
+            while j < tools.len() && responses_tool_type_and_name(&tools[j]) == key_i {
+                j += 1;
+            }
+            if j - i >= 2 && sort_responses_tie_group(&mut tools[i..j]) {
+                changed = true;
+            }
+        }
+        i = j;
+    }
+
+    changed
+}
+
+fn sort_responses_tie_group(group: &mut [Value]) -> bool {
+    let hashes: Vec<String> = group.iter().map(responses_tool_schema_hash).collect();
+    if hashes.windows(2).all(|pair| pair[0] <= pair[1]) {
+        return false;
+    }
+    let mut keyed: Vec<(String, Value)> = hashes
+        .into_iter()
+        .zip(group.iter_mut().map(std::mem::take))
+        .collect();
+    // 稳定排序：相同 schema hash 保留原始相对顺序。
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    for (slot, (_, val)) in group.iter_mut().zip(keyed) {
+        *slot = val;
+    }
+    true
 }
 
 fn sort_responses_tool_schema_keys(tool: &mut Value) -> bool {
@@ -217,24 +341,6 @@ fn sort_responses_tool_schema_keys(tool: &mut Value) -> bool {
     applied
 }
 
-fn responses_tool_sort_key(tool: &Value) -> String {
-    let tool_type = tool.get("type").and_then(Value::as_str).unwrap_or("");
-    let name = tool
-        .get("name")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            tool.get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-        })
-        .unwrap_or("");
-    let schema_hash = responses_tool_schema_hash(tool);
-    if !tool_type.is_empty() || !name.is_empty() {
-        return format!("{tool_type}\x00{name}\x00{schema_hash}");
-    }
-    sort_key(tool)
-}
-
 fn responses_tool_schema_hash(tool: &Value) -> String {
     let schema = tool
         .get("parameters")
@@ -244,14 +350,8 @@ fn responses_tool_schema_hash(tool: &Value) -> String {
         return String::new();
     };
     // schema 已由 sort_responses_tool_schema_keys 原地排序,直接序列化
-    let mut hasher = Sha256::new();
-    hasher.update(serde_json::to_vec(schema).unwrap_or_default());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+    let digest = Sha256::digest(serde_json::to_vec(schema).unwrap_or_default());
+    hex_encode_sha256(&digest)
 }
 
 #[cfg(test)]
@@ -614,5 +714,61 @@ mod tests {
         assert!(!applied.e1_tool_sort);
         assert_eq!(body["tools"][0]["name"].as_str(), Some("z_tool"));
         assert_eq!(body["tools"][1]["name"].as_str(), Some("a_tool"));
+    }
+
+    #[test]
+    fn normalize_responses_multi_tie_missing_schema_and_changed_flag() {
+        // 1. 唯一工具已有序：e1_tool_sort 必须为 false
+        let mut sorted_unique = json!({
+            "tools": [
+                {"type": "custom", "name": "alpha"},
+                {"type": "function", "name": "alpha", "parameters": {"type": "object"}},
+                {"type": "function", "name": "beta", "parameters": {"type": "object"}}
+            ]
+        });
+        let applied = normalize_tool_definitions_responses(&mut sorted_unique);
+        assert!(
+            !applied.e1_tool_sort,
+            "already sorted unique tools should not report change"
+        );
+
+        // 2. 多重同名冲突（含无 schema、null schema、对象 schema）与全量旧键对照
+        let legacy_key = |tool: &Value| -> String {
+            let t = tool.get("type").and_then(Value::as_str).unwrap_or("");
+            let n = tool_name_ref(tool).unwrap_or("");
+            let h = responses_tool_schema_hash(tool);
+            format!("{t}\x00{n}\x00{h}")
+        };
+        let mut body = json!({
+            "tools": [
+                {"type": "function", "name": "dup", "parameters": {"type": "object", "properties": {"z": {"type": "string"}}}},
+                {"type": "function", "name": "dup", "parameters": null},
+                {"type": "function", "name": "dup"},
+                {"type": "function", "name": "dup", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}
+            ]
+        });
+        let mut expected = body.clone();
+        for tool in expected["tools"].as_array_mut().unwrap() {
+            sort_responses_tool_schema_keys(tool);
+        }
+        expected["tools"]
+            .as_array_mut()
+            .unwrap()
+            .sort_by_cached_key(legacy_key);
+
+        let applied_first = normalize_tool_definitions_responses(&mut body);
+        assert!(
+            applied_first.e1_tool_sort,
+            "primary-sorted but tie-unsorted must report changed"
+        );
+        assert_eq!(
+            serde_json::to_vec(&body).unwrap(),
+            serde_json::to_vec(&expected).unwrap(),
+            "tie-break order must match legacy full-hash key byte-for-byte"
+        );
+
+        // 二次调用幂等且 e1_tool_sort 为 false
+        let applied_second = normalize_tool_definitions_responses(&mut body);
+        assert!(!applied_second.e1_tool_sort, "second pass must be no-op");
     }
 }
