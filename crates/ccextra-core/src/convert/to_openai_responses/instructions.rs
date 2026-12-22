@@ -2,55 +2,110 @@ use serde_json::Value;
 
 use crate::convert::{is_ignorable_system_text, strip_attribution_line};
 
-/// 为 GPT/Grok/Chat 上游清洗 Claude system prompt(白名单保留核心上下文,剥离触发过度推理的块)。
+/// 为非 Claude 上游清洗 Claude Code 2.1.354 system / role=system 提示词
+/// （保留核心工作区与会话上下文，剥离 Claude 身份、产品目录、Output Style 触发段与 agent 列表）。
 ///
-/// **保留**(白名单):
-/// - `# Memory` — 持久化内存路径与 schema
-/// - `# Environment` — cwd/OS/shell/git 状态
-/// - `# Language` — zh-CN 正字法要求
-/// - `# Harness` — 工具使用、权限模式
+/// **保留**（白名单 + 未分类段落）：
+/// - `# Memory` — 持久化内存路径与 schema（围栏代码块内容不切段）
+/// - `# Environment` — 工作目录 / OS / shell / git 状态（若顶层 `# Environment` 下全部行被剥离则自动裁剪空标题）
+/// - `# Language` — 输出语言与正字法要求
+/// - `# Harness` — 工具使用、权限模式（仅剥离其中的 Claude 身份行）
 /// - `# Session-specific guidance` — 会话级指令
 /// - `# MCP Server Instructions` — MCP 工具说明
-/// - `# Context management` — 上下文压缩提示
-/// - CLAUDE.md / memory / 项目指令内容
-/// - **无段落标记的普通文本**(用户自定义 system prompt)
+/// - skills / hooks / `Today's date` / CLAUDE.md / 用户自定义无标题文本
 ///
-/// **丢弃**(触发 GPT-5/Grok 过度推理):
-/// - `<identity>` — Claude 品牌、模型族、平台描述
-/// - `<safety_guardrails>` — 风险分级决策树、注入防御、秘密保护
-/// - `<git_safety>` — commit/push 规则、破坏性操作确认
-/// - `<content_safety>` — child safety、恶意代码拒绝、仇恨言论过滤
-/// - `IMPORTANT: Assist with authorized security testing...` — 安全预评估触发器
-/// - `When you use a pronoun for someone...` — 代词检查循环
-/// - `# Output Style: Concise` + `# Concise Style Active` — 严格简洁规则(被 adapter 替代)
-/// - `<response_style>`, `<capabilities>`, `<rules>` — 冗长行为约束(adapter 已覆盖)
-/// - `<investigate_before_answering>`, `<verification>`, `<tool_use>` — 过度规划触发器
-/// - `<default_to_action>`, `<context_awareness>` — 元指令(adapter 已简化)
-/// - 黑名单 XML 开标签对应的闭合行(如 `</rules>`)吞掉并回到未分类,后续无标记 Plain 保留
+/// **丢弃**（针对 CC 2.1.354，不兼容老版 XML 标签）：
+/// - `# Output Style:` / `# Concise Style Active` 及其子标题（`##` 等）
+/// - `Available agent types ...:` 列表块（遇空行后新段落或 Markdown 标题即安全终止，不误删后续 skills/hooks/日期）
+/// - 独立行黑名单：Claude Fable/Mythos 身份声明、Claude 5 模型目录、CLI/Fast mode 产品说明、
+///   安全预评估触发器、Output Style 悬空导语与 per-turn reminder
 ///
-/// 实现策略:按 XML 标签 / markdown header 分段,白名单匹配保留,黑名单丢弃,其余保留。
-///
-/// OpenAI-Chat 调用别名(功能相同,名称区分用途)。
+/// OpenAI-Chat / Passthrough 调用别名（功能相同）。
 pub fn strip_claude_system_for_chat(system: &str) -> String {
     strip_claude_system_for_gpt(system)
 }
 
-/// 内部实现(GPT/Grok/Chat 共用)
-pub(crate) fn strip_claude_system_for_gpt(system: &str) -> String {
-    // 先剥前导计费归属行:归属行与指令同块时保留剩余指令(对齐 sub2api be4a4990)
-    let system = strip_attribution_line(system);
-    let mut retained_sections = Vec::new();
-    let mut current_section = String::new();
-    let mut section_retention_state = SectionState::Unknown;
+/// 解析 CommonMark ATX 标题层级（1..=6），要求 `#` 后为空白或行尾（避免误伤 `#hashtag` / `#define`）。
+fn markdown_heading_level(trimmed: &str) -> Option<usize> {
+    let bytes = trimmed.as_bytes();
+    let level = bytes.iter().take_while(|&&b| b == b'#').count();
+    if level == 0 || level > 6 {
+        return None;
+    }
+    match bytes.get(level) {
+        None | Some(b' ') | Some(b'\t') => Some(level),
+        _ => None,
+    }
+}
 
-    #[derive(PartialEq)]
+/// 解析 CommonMark 围栏代码块起始行（至少 3 个反引号或波浪号）。
+fn parse_code_fence(trimmed: &str) -> Option<(char, usize)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    if len < 3 {
+        return None;
+    }
+    // CommonMark: 反引号围栏的 info string 不能再包含反引号
+    if first == '`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((first, len))
+}
+
+/// 判断是否为围栏代码块闭合行（仅含同字符且数量 >= 开启长度）。
+fn is_closing_code_fence(trimmed: &str, fence_char: char, min_len: usize) -> bool {
+    let len = trimmed
+        .bytes()
+        .take_while(|&b| b == fence_char as u8)
+        .count();
+    len >= min_len && trimmed[len..].trim().is_empty()
+}
+
+/// 判断是否为 `Available agent types` 列表标题行（仅匹配冒号结尾的列表头，避免误伤正文引用句）。
+fn is_agent_list_header(trimmed: &str) -> bool {
+    trimmed.starts_with("Available agent types") && trimmed.ends_with(':')
+}
+
+/// 判断段落是否仅剩 Markdown 标题行（无任何正文行），用于裁剪被行级规则清空后的悬空空标题。
+fn is_heading_only_section(section: &str) -> bool {
+    let mut saw_heading = false;
+    for line in section.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if markdown_heading_level(t).is_some() {
+            saw_heading = true;
+        } else {
+            return false;
+        }
+    }
+    saw_heading
+}
+
+/// 内部实现（GPT/Grok/Chat/Passthrough 共用）
+pub(crate) fn strip_claude_system_for_gpt(system: &str) -> String {
+    // 先剥前导计费归属行：归属行与指令同块时保留剩余指令（对齐 sub2api be4a4990）
+    let system = strip_attribution_line(system);
+    let mut retained_sections: Vec<String> = Vec::new();
+    let mut current_section = String::new();
+    let mut stripped_any_line = false;
+    let mut in_code_fence: Option<(char, usize)> = None;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum SectionState {
-        Retain,  // 白名单段落
-        Discard, // 黑名单段落
-        Unknown, // 未分类(默认保留)
+        Retain,
+        Discard { level: usize },
+        DiscardAgentList { seen_item: bool, seen_blank: bool },
+        Unknown,
     }
 
-    // 白名单 header 前缀(markdown 与 XML 标签)
+    let mut state = SectionState::Unknown;
+
+    // 白名单 Markdown header 前缀（CC 2.1.354）
     const RETAIN_HEADERS: &[&str] = &[
         "# Memory",
         "# Environment",
@@ -58,113 +113,191 @@ pub(crate) fn strip_claude_system_for_gpt(system: &str) -> String {
         "# Harness",
         "# Session-specific guidance",
         "# MCP Server Instructions",
-        "# Context management",
-        "# claudeMd",
-        "# currentDate",
-        "Contents of",
     ];
 
-    // 黑名单 header 前缀(明确丢弃)
-    const DISCARD_HEADERS: &[&str] = &[
-        "<identity>",
-        "<capabilities>",
-        "<response_style>",
-        "<rules>",
-        "<safety_guardrails>",
-        "<git_safety>",
-        "<content_safety>",
-        "<investigate_before_answering>",
-        "<verification>",
-        "<tool_use>",
-        "<default_to_action>",
-        "<context_awareness>",
-        "# Output Style:",
-        "# Concise Style Active",
-    ];
+    // 黑名单 Markdown header 前缀（CC 2.1.354）
+    const DISCARD_HEADERS: &[&str] = &["# Output Style:", "# Concise Style Active"];
 
-    // 黑名单独立行模式(整行匹配,不依赖段落结构)
+    // 黑名单独立行模式（整行匹配，不依赖段落结构；CC 2.1.354）
     const DISCARD_LINE_PATTERNS: &[&str] = &[
         "IMPORTANT: Assist with authorized security testing",
-        "When you use a pronoun for someone",
-        "Claude Code is available as a CLI", // 产品宣传
-        "Fast mode for Claude Code uses",    // 产品特性说明
+        "Claude Code is available as a CLI",
+        "Fast mode for Claude Code ",
+        "This iteration of Claude is",
+        "The most recent Claude models are",
+        "You are an interactive agent that helps users according to your \"Output Style\"",
+        "output style is active.",
     ];
 
-    // 段落级黑名单触发器(匹配到该行,整个段落丢弃直到下个段落标记)
-    const DISCARD_PARAGRAPH_TRIGGERS: &[&str] = &[
-        "Available agent types", // subagent 列表段落
-    ];
+    let flush_section = |retained: &mut Vec<String>, buf: &mut String, stripped: &mut bool| {
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() && !(*stripped && is_heading_only_section(trimmed)) {
+            retained.push(trimmed.to_string());
+        }
+        buf.clear();
+        *stripped = false;
+    };
 
     for line in system.lines() {
         let trimmed = line.trim();
 
-        // 独立行黑名单检测(立即跳过)
-        if DISCARD_LINE_PATTERNS.iter().any(|p| line.contains(p)) {
+        // 1. 围栏代码块状态跟踪：代码块内不触发标题切段、行黑名单或 agent 列表触发器
+        if let Some((fc, flen)) = in_code_fence {
+            if is_closing_code_fence(trimmed, fc, flen) {
+                in_code_fence = None;
+            }
+            if !matches!(
+                state,
+                SectionState::Discard { .. } | SectionState::DiscardAgentList { .. }
+            ) {
+                current_section.push_str(line);
+                current_section.push('\n');
+            }
+            continue;
+        }
+        if let Some(fence) = parse_code_fence(trimmed) {
+            if let SectionState::DiscardAgentList {
+                seen_item,
+                seen_blank,
+            } = state
+                && (seen_item || seen_blank)
+            {
+                state = SectionState::Unknown;
+            }
+            in_code_fence = Some(fence);
+            if !matches!(
+                state,
+                SectionState::Discard { .. } | SectionState::DiscardAgentList { .. }
+            ) {
+                current_section.push_str(line);
+                current_section.push('\n');
+            }
             continue;
         }
 
-        // 段落级黑名单触发器检测(触发后整段丢弃)
-        if DISCARD_PARAGRAPH_TRIGGERS.iter().any(|p| line.contains(p)) {
-            // 丢弃当前段落累积内容
-            current_section.clear();
-            section_retention_state = SectionState::Discard;
-            continue;
-        }
-
-        // 黑名单 XML 闭合行:吞掉闭合标签,状态回 Unknown,后续无标记 Plain 保留
-        if trimmed.starts_with("</") && trimmed.ends_with('>') && trimmed.len() > 3 {
-            let name = &trimmed[2..trimmed.len() - 1];
-            let open = format!("<{name}>");
-            if DISCARD_HEADERS.iter().any(|h| *h == open) {
-                if section_retention_state != SectionState::Discard
-                    && !current_section.trim().is_empty()
-                {
-                    retained_sections.push(current_section.trim().to_string());
-                }
-                current_section.clear();
-                section_retention_state = SectionState::Unknown;
+        // 2. Available agent types 列表丢弃状态：安全终止，避免吞掉后续 skills / hooks / 日期
+        if let SectionState::DiscardAgentList {
+            seen_item,
+            seen_blank,
+        } = state
+        {
+            if trimmed.is_empty() {
+                state = SectionState::DiscardAgentList {
+                    seen_item,
+                    seen_blank: true,
+                };
                 continue;
             }
-        }
-
-        // 检测新段落开始(markdown header 或 XML 标签)
-        let is_section_start = trimmed.starts_with('#') || trimmed.starts_with('<');
-
-        if is_section_start {
-            // 保存上一段落
-            if section_retention_state != SectionState::Discard
-                && !current_section.trim().is_empty()
-            {
-                retained_sections.push(current_section.trim().to_string());
-            }
-            current_section.clear();
-
-            // 判定新段落状态
-            if RETAIN_HEADERS
-                .iter()
-                .any(|h| trimmed.starts_with(h) || line.starts_with(h))
-            {
-                section_retention_state = SectionState::Retain;
-            } else if DISCARD_HEADERS
-                .iter()
-                .any(|h| trimmed.contains(h) || line.contains(h))
-            {
-                section_retention_state = SectionState::Discard;
+            if markdown_heading_level(trimmed).is_some() {
+                state = SectionState::Unknown;
+            } else if !seen_blank {
+                if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+                    state = SectionState::DiscardAgentList {
+                        seen_item: true,
+                        seen_blank: false,
+                    };
+                    continue;
+                }
+                if line.starts_with(' ') || line.starts_with('\t') {
+                    continue;
+                }
+                state = SectionState::Unknown;
+            } else if !seen_item && (trimmed.starts_with("- ") || trimmed.starts_with("* ")) {
+                state = SectionState::DiscardAgentList {
+                    seen_item: true,
+                    seen_blank: false,
+                };
+                continue;
             } else {
-                // 未分类段落默认保留
-                section_retention_state = SectionState::Unknown;
+                state = SectionState::Unknown;
             }
         }
 
-        if section_retention_state != SectionState::Discard {
+        // 3. Markdown 标题检测（含子标题层级：丢弃段内更深子标题保持丢弃）
+        if let Some(lvl) = markdown_heading_level(trimmed) {
+            if let SectionState::Discard { level: discard_lvl } = state {
+                if lvl > discard_lvl {
+                    continue;
+                }
+                if DISCARD_HEADERS.iter().any(|h| trimmed.starts_with(h)) {
+                    state = SectionState::Discard { level: lvl };
+                    continue;
+                }
+                state = if RETAIN_HEADERS.iter().any(|h| trimmed.starts_with(h)) {
+                    SectionState::Retain
+                } else {
+                    SectionState::Unknown
+                };
+                current_section.push_str(line);
+                current_section.push('\n');
+                continue;
+            }
+
+            if DISCARD_HEADERS.iter().any(|h| trimmed.starts_with(h)) {
+                flush_section(
+                    &mut retained_sections,
+                    &mut current_section,
+                    &mut stripped_any_line,
+                );
+                state = SectionState::Discard { level: lvl };
+                continue;
+            }
+
+            if lvl == 1 || RETAIN_HEADERS.iter().any(|h| trimmed.starts_with(h)) {
+                flush_section(
+                    &mut retained_sections,
+                    &mut current_section,
+                    &mut stripped_any_line,
+                );
+                state = if RETAIN_HEADERS.iter().any(|h| trimmed.starts_with(h)) {
+                    SectionState::Retain
+                } else {
+                    SectionState::Unknown
+                };
+            }
             current_section.push_str(line);
             current_section.push('\n');
+            continue;
         }
+
+        // 丢弃段内普通行直接跳过
+        if matches!(state, SectionState::Discard { .. }) {
+            continue;
+        }
+
+        // 4. 独立行黑名单检测
+        if DISCARD_LINE_PATTERNS.iter().any(|p| line.contains(p)) {
+            stripped_any_line = true;
+            continue;
+        }
+
+        // 5. Available agent types 列表头检测（先冲刷此前已保留内容）
+        if is_agent_list_header(trimmed) {
+            flush_section(
+                &mut retained_sections,
+                &mut current_section,
+                &mut stripped_any_line,
+            );
+            state = SectionState::DiscardAgentList {
+                seen_item: false,
+                seen_blank: false,
+            };
+            continue;
+        }
+
+        current_section.push_str(line);
+        current_section.push('\n');
     }
 
-    // 保存最后一段
-    if section_retention_state != SectionState::Discard && !current_section.trim().is_empty() {
-        retained_sections.push(current_section.trim().to_string());
+    if !matches!(
+        state,
+        SectionState::Discard { .. } | SectionState::DiscardAgentList { .. }
+    ) {
+        flush_section(
+            &mut retained_sections,
+            &mut current_section,
+            &mut stripped_any_line,
+        );
     }
 
     retained_sections.join("\n\n")

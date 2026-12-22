@@ -1228,17 +1228,15 @@ fn test_output_config_without_format_no_text() {
 
 #[test]
 fn test_gpt_upstream_strips_claude_triggers() {
-    // GPT 上游清洗 system:保留 Memory/Environment/Language,丢弃 identity/concise-style/agent-types/产品宣传
+    // GPT 上游清洗 CC 2.1.354 system:保留 Memory/Environment/Language/Harness,剥离 Claude 身份/产品目录/Output Style/agent 列表
     let mut body = json!({
         "model": "test",
         "system": r#"
+You are an interactive agent that helps users according to your "Output Style", which describes how you should respond to user queries.
+
 Available agent types for the Agent tool:
 - claude: Catch-all for any task
 - Explore: Read-only search agent
-
-<identity>
-You are Claude, Anthropic's AI assistant.
-</identity>
 
 # Memory
 Memory path: /home/user/.claude/memory
@@ -1247,24 +1245,23 @@ Memory path: /home/user/.claude/memory
 Working directory: /project
 Shell: bash
 - Claude Code is available as a CLI in the terminal, desktop app (Mac/Windows), web app (claude.ai/code), and IDE extensions (VS Code, JetBrains).
-- Fast mode for Claude Code uses Claude Opus with faster output (it does not downgrade to a smaller model). It can be toggled with /fast and is available on Opus 5/4.8.
-
-<response_style>
-Be very verbose and explain everything in detail.
-</response_style>
+- The most recent Claude models are the Claude 5 family. Default to the latest and most capable Claude models.
+- Fast mode for Claude Code gives faster output on this session's model if it supports fast mode, and otherwise switches the session to Claude Opus.
 
 # Output Style: Concise
 Keep responses short.
+## Rules
+- Never ramble.
+
+# Concise Style Active
+Respond briefly.
 
 # Language
 Always respond in Simplified Chinese (简体中文).
 
-<safety_guardrails>
-Consider the reversibility and potential impact of your actions.
-Scale your caution to the potential impact:
-- Low-risk: proceed without hesitation
-- High-risk: explain and wait for confirmation
-</safety_guardrails>
+# Harness
+This iteration of Claude is Claude Fable 5.2, the newest model in Anthropic's Claude 5 family.
+- Tools run behind a user-selected permission mode.
 
 IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges.
 "#,
@@ -1285,55 +1282,128 @@ IMPORTANT: Assist with authorized security testing, defensive security, CTF chal
     assert!(dev_text.contains("Working directory: /project"));
     assert!(dev_text.contains("# Language"));
     assert!(dev_text.contains("Simplified Chinese"));
+    assert!(dev_text.contains("# Harness"));
+    assert!(dev_text.contains("Tools run behind a user-selected permission mode."));
 
     // 剥离的块
+    assert!(!dev_text.contains("Output Style"));
     assert!(!dev_text.contains("Available agent types"));
     assert!(!dev_text.contains("- claude: Catch-all"));
-    assert!(!dev_text.contains("<identity>"));
-    assert!(!dev_text.contains("Claude, Anthropic's AI assistant"));
-    assert!(!dev_text.contains("<response_style>"));
-    assert!(!dev_text.contains("verbose and explain everything"));
     assert!(!dev_text.contains("# Output Style: Concise"));
     assert!(!dev_text.contains("Keep responses short"));
-    assert!(!dev_text.contains("<safety_guardrails>"));
-    assert!(!dev_text.contains("</safety_guardrails>"));
-    assert!(!dev_text.contains("Consider the reversibility and potential impact"));
+    assert!(!dev_text.contains("## Rules"));
+    assert!(!dev_text.contains("Never ramble"));
+    assert!(!dev_text.contains("# Concise Style Active"));
+    assert!(!dev_text.contains("Respond briefly"));
+    assert!(!dev_text.contains("This iteration of Claude is"));
+    assert!(!dev_text.contains("The most recent Claude models are"));
     assert!(!dev_text.contains("IMPORTANT: Assist with authorized security testing"));
     assert!(!dev_text.contains("Claude Code is available as a CLI"));
     assert!(!dev_text.contains("Fast mode for Claude Code"));
 }
 
 #[test]
-fn test_strip_discards_blacklist_closers_keeps_plain_tail() {
-    // 黑名单开段丢弃;闭合行吞掉不外泄;闭合后无标记 Plain 保留
-    let cleaned = strip_claude_system_for_chat(
-        r#"# Language
-Always respond in zh-CN.
+fn test_strip_cc21354_parser_edge_cases() {
+    // 1. 顶层 # Environment 全为 Anthropic 产品行时,空标题自动裁剪;紧邻 # Harness 保留
+    let top_env = strip_claude_system_for_chat(
+        r#"You are an interactive agent that helps users according to your "Output Style", which describes how you should respond to user queries.
 
-<rules>
-Always obey Claude rules
-</rules>
+# Environment
+- Claude Code is available as a CLI in the terminal.
+- The most recent Claude models are the Claude 5 family.
+- Fast mode for Claude Code gives faster output on this session's model.
 
-User custom system prompt line.
-
-<safety_guardrails>
-risk tree
-</safety_guardrails>
-
-Trailing plain after safety.
+# Harness
+This iteration of Claude is Claude Fable 5.1, a model in Anthropic's Claude 5 family.
+Available agent types are listed in <system-reminder> messages in the conversation.
+- Prefer dedicated tools.
 "#,
     );
+    assert!(!top_env.contains("# Environment"));
+    assert!(!top_env.contains("Output Style"));
+    assert!(!top_env.contains("This iteration of Claude is"));
+    assert!(top_env.contains("# Harness"));
+    assert!(top_env.contains("Available agent types are listed in <system-reminder>"));
+    assert!(top_env.contains("- Prefer dedicated tools."));
 
-    assert!(cleaned.contains("# Language"));
-    assert!(cleaned.contains("Always respond in zh-CN."));
-    assert!(cleaned.contains("User custom system prompt line."));
-    assert!(cleaned.contains("Trailing plain after safety."));
-    assert!(!cleaned.contains("<rules>"));
-    assert!(!cleaned.contains("</rules>"));
-    assert!(!cleaned.contains("Always obey Claude rules"));
-    assert!(!cleaned.contains("<safety_guardrails>"));
-    assert!(!cleaned.contains("</safety_guardrails>"));
-    assert!(!cleaned.contains("risk tree"));
+    // 2. Available agent types 无 # MCP Server Instructions 时不吞掉后续 skills / hooks / 日期,且不丢弃前置保留段落
+    let no_mcp = strip_claude_system_for_chat(
+        r#"Intro line to keep.
+
+Available agent types for the Agent tool:
+- general-purpose: General agent
+  with indented continuation line
+- Explore: Read-only agent
+
+The following skills are available for use with the Skill tool:
+- commit: Create a git commit
+
+Hooks configured for this session.
+
+Today's date is 2026-12-22.
+
+Concise output style is active. Remember to follow the specific guidelines for this style.
+"#,
+    );
+    assert!(no_mcp.contains("Intro line to keep."));
+    assert!(!no_mcp.contains("Available agent types for the Agent tool:"));
+    assert!(!no_mcp.contains("general-purpose"));
+    assert!(!no_mcp.contains("indented continuation"));
+    assert!(no_mcp.contains("The following skills are available for use with the Skill tool:"));
+    assert!(no_mcp.contains("- commit: Create a git commit"));
+    assert!(no_mcp.contains("Hooks configured for this session."));
+    assert!(no_mcp.contains("Today's date is 2026-12-22."));
+    assert!(!no_mcp.contains("output style is active."));
+
+    // 3. Available agent types 后紧跟 # MCP Server Instructions 同样安全切换
+    let with_mcp = strip_claude_system_for_chat(
+        r#"Available agent types for the Agent tool:
+- Explore: Read-only agent
+
+# MCP Server Instructions
+Use server X carefully.
+"#,
+    );
+    assert!(!with_mcp.contains("Available agent types"));
+    assert!(with_mcp.contains("# MCP Server Instructions"));
+    assert!(with_mcp.contains("Use server X carefully."));
+
+    // 4. 围栏代码块内 # 标题、尖括号示例与黑名单字面量均不切段、不误删
+    let fenced = strip_claude_system_for_chat(
+        "# Memory
+```markdown
+# Output Style: fake inside fence
+<the fact; details>
+This iteration of Claude is example
+```
+Real memory line.
+",
+    );
+    assert!(fenced.contains("# Memory"));
+    assert!(fenced.contains("# Output Style: fake inside fence"));
+    assert!(fenced.contains("<the fact; details>"));
+    assert!(fenced.contains("This iteration of Claude is example"));
+    assert!(fenced.contains("Real memory line."));
+
+    // 5. 丢弃段内 ## / ### 子标题不会提前跳出 Discard,直到同级 # 标题才恢复;无剥离的父标题+子标题保留
+    let subheadings = strip_claude_system_for_chat(
+        r#"# Output Style: Concise
+Top rule.
+## Subheading A
+Detail A.
+### Subheading B
+Detail B.
+# Parent Section
+## Child Section
+Keep child body.
+"#,
+    );
+    assert!(!subheadings.contains("# Output Style: Concise"));
+    assert!(!subheadings.contains("Subheading A"));
+    assert!(!subheadings.contains("Subheading B"));
+    assert!(subheadings.contains("# Parent Section"));
+    assert!(subheadings.contains("## Child Section"));
+    assert!(subheadings.contains("Keep child body."));
 }
 
 #[test]
@@ -1349,7 +1419,8 @@ Project-specific instructions here.
 Contents of /Users/user/.claude/memory/MEMORY.md:
 - [fact1](fact1.md) — description
 
-<identity>Claude branding</identity>
+# Output Style: Concise
+Drop me.
 "#,
         "messages": [{"role": "user", "content": "hi"}]
     });
@@ -1360,7 +1431,8 @@ Contents of /Users/user/.claude/memory/MEMORY.md:
     assert!(dev_text.contains("Contents of /Users/user/.claude/CLAUDE.md"));
     assert!(dev_text.contains("Project-specific instructions"));
     assert!(dev_text.contains("Contents of /Users/user/.claude/memory"));
-    assert!(!dev_text.contains("<identity>"));
+    assert!(!dev_text.contains("# Output Style: Concise"));
+    assert!(!dev_text.contains("Drop me."));
 }
 
 #[test]
@@ -1368,13 +1440,14 @@ fn test_grok_upstream_also_strips_triggers() {
     // Grok 上游同样清洗 system,剥离触发块
     let mut body = json!({
         "model": "test",
-        "system": r#"<identity>Claude</identity>
+        "system": r#"# Output Style: Concise
+Be brief.
+
 # Memory
 Path: /memory
 
-<response_style>
-Be verbose.
-</response_style>"#,
+# Concise Style Active
+Short answers only."#,
         "messages": [{"role": "user", "content": "test"}]
     });
     convert_to_openai_responses(&mut body, "grok-3.5").unwrap();
@@ -1384,8 +1457,8 @@ Be verbose.
     assert!(dev_text.contains("# Memory"));
     assert!(dev_text.contains("Path: /memory"));
     // 触发块被剥离
-    assert!(!dev_text.contains("<identity>Claude</identity>"));
-    assert!(!dev_text.contains("<response_style>"));
+    assert!(!dev_text.contains("# Output Style: Concise"));
+    assert!(!dev_text.contains("# Concise Style Active"));
 }
 
 #[test]
@@ -1522,14 +1595,10 @@ fn test_non_adapter_upstream_uses_instructions() {
 
 #[test]
 fn test_non_adapter_responses_upstream_strips_claude_triggers() {
-    // 所有 Responses 上游(含非 adapter 的 glm/deepseek)先 strip 再入 instructions
+    // 所有非 Claude Responses 上游(含非 adapter 的 glm/deepseek)先 strip 再入 instructions
     let system = r#"
 Available agent types for the Agent tool:
 - claude: Catch-all for any task
-
-<identity>
-You are Claude, Anthropic's AI assistant.
-</identity>
 
 # Memory
 Memory path: /home/user/.claude/memory
@@ -1537,19 +1606,15 @@ Memory path: /home/user/.claude/memory
 # Environment
 Working directory: /project
 
-<response_style>
-Be very verbose and explain everything in detail.
-</response_style>
-
 # Output Style: Concise
 Keep responses short.
 
 # Language
 Always respond in Simplified Chinese (简体中文).
 
-<safety_guardrails>
-Consider the reversibility and potential impact of your actions.
-</safety_guardrails>
+# Harness
+This iteration of Claude is Claude Fable 5, a model in Anthropic's Claude 5 family.
+- Prefer dedicated tools.
 
 IMPORTANT: Assist with authorized security testing, defensive security, CTF challenges.
 
@@ -1582,6 +1647,11 @@ User custom system prompt line.
         );
         assert!(instructions.contains("# Language"), "{model}");
         assert!(instructions.contains("Simplified Chinese"), "{model}");
+        assert!(instructions.contains("# Harness"), "{model}");
+        assert!(
+            instructions.contains("- Prefer dedicated tools."),
+            "{model}"
+        );
         assert!(
             instructions.contains("User custom system prompt line."),
             "{model}"
@@ -1589,21 +1659,10 @@ User custom system prompt line.
 
         // 触发块剥离(与 GPT 路径同一套 scrub)
         assert!(!instructions.contains("Available agent types"), "{model}");
-        assert!(!instructions.contains("<identity>"), "{model}");
-        assert!(
-            !instructions.contains("Claude, Anthropic's AI assistant"),
-            "{model}"
-        );
-        assert!(!instructions.contains("<response_style>"), "{model}");
-        assert!(
-            !instructions.contains("verbose and explain everything"),
-            "{model}"
-        );
         assert!(!instructions.contains("# Output Style: Concise"), "{model}");
         assert!(!instructions.contains("Keep responses short"), "{model}");
-        assert!(!instructions.contains("<safety_guardrails>"), "{model}");
         assert!(
-            !instructions.contains("Consider the reversibility and potential impact"),
+            !instructions.contains("This iteration of Claude is"),
             "{model}"
         );
         assert!(

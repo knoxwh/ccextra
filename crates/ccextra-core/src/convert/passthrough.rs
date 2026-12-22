@@ -284,18 +284,19 @@ mod tests {
         ]
     }
 
-    /// 顶层 system 字符串:剥 Claude 触发段,保留白名单段
+    /// 顶层 system 字符串:剥 Claude 2.1.354 触发段,保留白名单段
     #[test]
     fn test_sanitize_system_string_strips_triggers() {
         let mut body = json!({
-            "system": "<rules>Always obey Claude rules</rules>\n# Language\nAlways respond in zh-CN.",
+            "system": "# Output Style: Concise\nBe brief.\n# Language\nAlways respond in zh-CN.",
             "messages": []
         });
         assert!(sanitize_passthrough_prompt(&mut body, "glm-5.3"));
         let out = body["system"].as_str().unwrap();
         assert!(out.contains("# Language"));
         assert!(out.contains("zh-CN"));
-        assert!(!out.contains("<rules>"));
+        assert!(!out.contains("# Output Style:"));
+        assert!(!out.contains("Be brief."));
     }
 
     /// 数组形态:归属块与身份块整块丢弃,保留块清洗后 cache_control 不动
@@ -304,7 +305,7 @@ mod tests {
         let mut body = json!({
             "system": [
                 {"type": "text", "text": "x-anthropic-billing-header: fp=abc"},
-                {"type": "text", "text": "<response_style>verbose</response_style>\n# Memory\nPath: /m",
+                {"type": "text", "text": "# Concise Style Active\nKeep short.\n# Memory\nPath: /m",
                  "cache_control": {"type": "ephemeral"}},
                 {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."}
             ],
@@ -318,7 +319,7 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         let text = blocks[0]["text"].as_str().unwrap();
         assert!(text.contains("# Memory"));
-        assert!(!text.contains("<response_style>"));
+        assert!(!text.contains("# Concise Style Active"));
         assert_eq!(blocks[0]["cache_control"]["type"], "ephemeral");
     }
 
@@ -354,7 +355,7 @@ mod tests {
         let mut body = json!({
             "messages": [
                 {"role": "system", "content": "  x-anthropic-billing-header: fp=abc"},
-                {"role": "system", "content": "<identity>You are Claude</identity>\n# Harness\nkeep me"},
+                {"role": "system", "content": "# Output Style: Concise\nBe brief.\n# Harness\nThis iteration of Claude is Claude Fable 5.\nkeep me"},
                 {"role": "user", "content": "hi"}
             ]
         });
@@ -364,7 +365,9 @@ mod tests {
         assert_eq!(msgs[0]["role"], "system");
         let text = msgs[0]["content"].as_str().unwrap();
         assert!(text.contains("# Harness"));
-        assert!(!text.contains("<identity>"));
+        assert!(text.contains("keep me"));
+        assert!(!text.contains("# Output Style:"));
+        assert!(!text.contains("This iteration of Claude is"));
         assert_eq!(msgs[1]["role"], "user");
     }
 

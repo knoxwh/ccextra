@@ -1125,7 +1125,7 @@ mod tests {
         let mut body = json!({
             "model": "test",
             "system": r#"
-<identity>You are Claude</identity>
+You are an interactive agent that helps users according to your "Output Style", which describes how you should respond to user queries.
 
 # Memory
 Memory path: /home/.claude/memory
@@ -1133,9 +1133,14 @@ Memory path: /home/.claude/memory
 # Language
 Always respond in zh-CN.
 
-<response_style>
-Be very verbose.
-</response_style>
+# Output Style: Concise
+Be very concise.
+## Sub-rule
+Never ramble.
+
+# Harness
+This iteration of Claude is Claude Fable 5, a model in Anthropic's Claude 5 family.
+- Tools run behind a user-selected permission mode.
 
 IMPORTANT: Assist with authorized security testing.
 "#,
@@ -1151,12 +1156,14 @@ IMPORTANT: Assist with authorized security testing.
         assert!(content.contains("Memory path: /home/.claude/memory"));
         assert!(content.contains("# Language"));
         assert!(content.contains("zh-CN"));
+        assert!(content.contains("# Harness"));
+        assert!(content.contains("Tools run behind a user-selected permission mode."));
 
         // 剥离的块
-        assert!(!content.contains("<identity>"));
-        assert!(!content.contains("You are Claude"));
-        assert!(!content.contains("<response_style>"));
-        assert!(!content.contains("Be very verbose"));
+        assert!(!content.contains("Output Style"));
+        assert!(!content.contains("Be very concise"));
+        assert!(!content.contains("## Sub-rule"));
+        assert!(!content.contains("This iteration of Claude is"));
         assert!(!content.contains("IMPORTANT: Assist with authorized security testing"));
     }
 
@@ -1165,8 +1172,8 @@ IMPORTANT: Assist with authorized security testing.
         let mut body = json!({
             "model": "test",
             "system": [
-                {"type": "text", "text": "<identity>You are Claude</identity>\n# Memory\nPath: /m"},
-                {"type": "text", "text": "<response_style>verbose</response_style>\n# Language\nzh-CN"}
+                {"type": "text", "text": "# Output Style: Concise\nBe brief.\n# Memory\nPath: /m"},
+                {"type": "text", "text": "# Concise Style Active\nShort.\n# Language\nzh-CN"}
             ],
             "messages": [{"role": "user", "content": "hi"}]
         });
@@ -1178,11 +1185,11 @@ IMPORTANT: Assist with authorized security testing.
 
         let t0 = content_blocks[0]["text"].as_str().unwrap();
         assert!(t0.contains("# Memory"));
-        assert!(!t0.contains("<identity>"));
+        assert!(!t0.contains("# Output Style:"));
 
         let t1 = content_blocks[1]["text"].as_str().unwrap();
         assert!(t1.contains("# Language"));
-        assert!(!t1.contains("<response_style>"));
+        assert!(!t1.contains("# Concise Style Active"));
     }
 
     #[test]
