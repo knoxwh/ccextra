@@ -11,6 +11,9 @@
 
 use serde_json::Value;
 
+use crate::cache_stabilization::dateline_normalize::{
+    ApiKind as DatelineApiKind, normalize_client_dateline,
+};
 use crate::cache_stabilization::drift_detector::ApiKind as DriftApiKind;
 use crate::cache_stabilization::reminder_rstrip::normalize_reminder_trailing_whitespace;
 use crate::cache_stabilization::smoosh_split::split_smooshed_reminders;
@@ -20,18 +23,13 @@ use crate::cache_stabilization::tool_def_normalize::{
     normalize_tool_definitions_responses, sort_schema_keys_recursive, sort_tools_deterministically,
 };
 use crate::cache_stabilization::tool_input_normalize::normalize_tool_use_inputs;
-use crate::cache_stabilization::volatile_detector::{
-    ApiKind as VolatileApiKind, detect_volatile_content, emit_volatile_warnings,
-    normalize_client_dateline,
-};
-use crate::route::Protocol;
 
 /// 归一化命中的计数,便于测试与日志
 ///
-/// `volatile_count` 现在计 dateline 指纹句改写个数(撇号/分隔符隐写还原,
-/// 对齐 sub2api);占位符式 volatile strip 已下线。检测告警只读 WARN。
+/// `volatile_count` 计 dateline 指纹句改写个数(撇号/分隔符隐写还原,
+/// 对齐 sub2api);占位符式 volatile strip 已下线。
 /// OpenAI pretransform 不跑 dateline(改由 post),该字段恒 0;
-/// 非 OpenAI pre 与 full/post 会写入改写数。
+/// full/post 会写入改写数。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NormalizeCounts {
     pub tool_sorted: bool,
@@ -59,11 +57,10 @@ pub enum TargetShape {
 /// 4. system reminder 列表块排序
 /// 5. 尾部 reminder 空白归一化
 /// 6. 客户端 dateline 归一化(仅全量;撇号/分隔符隐写还原,对齐 sub2api)
-/// 7. volatile 检测→告警(只读,不改 body)
 ///
 /// drift 观测(compute_structural_hash + observe_drift)需要 DriftState,
 /// 由 server 层在调用本函数后单独执行。
-pub fn normalize_anthropic_full(body: &mut Value, request_id: &str) -> NormalizeCounts {
+pub fn normalize_anthropic_full(body: &mut Value) -> NormalizeCounts {
     let mut counts = NormalizeCounts::default();
 
     // 1. tool_def 排序 + schema 键递归排序
@@ -79,10 +76,10 @@ pub fn normalize_anthropic_full(body: &mut Value, request_id: &str) -> Normalize
     }
 
     // 2. smoosh 拆分
-    counts.smoosh_count = split_smooshed_reminders(body, DriftApiKind::Anthropic);
+    counts.smoosh_count = split_smooshed_reminders(body);
 
     // 3. tool_use.input 键序归一化
-    counts.tool_input_count = normalize_tool_use_inputs(body, DriftApiKind::Anthropic);
+    counts.tool_input_count = normalize_tool_use_inputs(body);
 
     // 4. system reminder 列表块排序
     counts.sort_count = stabilize_block_sort(body, DriftApiKind::Anthropic);
@@ -91,13 +88,7 @@ pub fn normalize_anthropic_full(body: &mut Value, request_id: &str) -> Normalize
     counts.rstrip_count = normalize_reminder_trailing_whitespace(body, DriftApiKind::Anthropic);
 
     // 6. 客户端 dateline 归一化(撇号/分隔符隐写还原,对齐 sub2api)
-    counts.volatile_count = normalize_client_dateline(body, VolatileApiKind::Anthropic);
-
-    // 7. volatile 检测→告警(只读,不改 body)
-    let findings = detect_volatile_content(body, VolatileApiKind::Anthropic);
-    if !findings.is_empty() {
-        emit_volatile_warnings(&findings, request_id);
-    }
+    counts.volatile_count = normalize_client_dateline(body, DatelineApiKind::Anthropic);
 
     counts
 }
@@ -109,22 +100,10 @@ pub fn normalize_anthropic_full(body: &mut Value, request_id: &str) -> Normalize
 /// schema 键必须在 tool_input 之前排:转换把 `tool_use.input` 冻成
 /// `arguments` 字符串,post 无法再改。
 ///
-/// sort(system reminder 列表块)与 rstrip(尾部空白)按协议分流:
-/// - openai_chat / openai_responses:转换后由 `normalize_target_post` 在
-///   目标 body 上覆盖,转换前不跑(避免双份工作)
-/// - 非 openai 协议:无 post-transform 归一化,且
-///   `convert_content_to_parts` 把 message 文本逐字节 verbatim 塞进
-///   parts,转换前必须跑 rstrip 修掉 #48734 尾部空白漂移,否则漂移字节
-///   直通出站 body 打掉隐式前缀缓存
-///
-/// dateline 与 volatile detect：
-/// - openai_chat / openai_responses：转换后由 `normalize_target_post` 覆盖
-/// - 非 openai 协议：转换前补跑（body 仍为 Anthropic 形）
-pub fn normalize_anthropic_pretransform(
-    body: &mut Value,
-    protocol: Protocol,
-    request_id: &str,
-) -> NormalizeCounts {
+/// sort(system reminder 列表块)、rstrip(尾部空白)与 dateline 由
+/// 转换后的 `normalize_target_post` 在 OpenAI 目标 body 上覆盖,
+/// 转换前不跑(避免双份工作)。
+pub fn normalize_anthropic_pretransform(body: &mut Value) -> NormalizeCounts {
     let mut tool_sorted = false;
 
     // tool_def 排序 + schema 键递归排序
@@ -139,49 +118,29 @@ pub fn normalize_anthropic_pretransform(
         }
     }
 
-    let smoosh_count = split_smooshed_reminders(body, DriftApiKind::Anthropic);
-    let tool_input_count = normalize_tool_use_inputs(body, DriftApiKind::Anthropic);
-
-    // 无 post-transform 的协议:转换前补 sort + rstrip + dateline + volatile WARN
-    let is_openai = matches!(protocol, Protocol::OpenAiChat | Protocol::OpenAiResponses);
-    let (sort_count, rstrip_count, volatile_count) = if is_openai {
-        (0, 0, 0)
-    } else {
-        let sort_count = stabilize_block_sort(body, DriftApiKind::Anthropic);
-        let rstrip_count = normalize_reminder_trailing_whitespace(body, DriftApiKind::Anthropic);
-        let volatile_count = normalize_client_dateline(body, VolatileApiKind::Anthropic);
-        let findings = detect_volatile_content(body, VolatileApiKind::Anthropic);
-        if !findings.is_empty() {
-            emit_volatile_warnings(&findings, request_id);
-        }
-        (sort_count, rstrip_count, volatile_count)
-    };
+    let smoosh_count = split_smooshed_reminders(body);
+    let tool_input_count = normalize_tool_use_inputs(body);
 
     NormalizeCounts {
         tool_sorted,
         smoosh_count,
         tool_input_count,
-        sort_count,
-        rstrip_count,
-        volatile_count,
+        sort_count: 0,
+        rstrip_count: 0,
+        volatile_count: 0,
     }
 }
 
-/// 转换后目标 body 二次归一化:tool_def + sort + rstrip + dateline + volatile WARN
+/// 转换后目标 body 二次归一化:tool_def + sort + rstrip + dateline
 ///
 /// 顺序(post-transform):
 /// 1. tool_def 归一化(按 chat / responses 形状区分)
 /// 2. system reminder 列表块排序(CC 注入的 skills/deferred 列表顺序不稳定)
 /// 3. 尾部 reminder 空白归一化(CC 重序列化历史内容时字节漂移 #48734)
 /// 4. 客户端 dateline 归一化(撇号/分隔符隐写还原,对齐 sub2api)
-/// 5. volatile 检测→告警(只读,不改 body)
 ///
 /// 排序在 rstrip 前,两条归一化都落在 drift 检测前。
-pub fn normalize_target_post(
-    body: &mut Value,
-    shape: TargetShape,
-    request_id: &str,
-) -> NormalizeCounts {
+pub fn normalize_target_post(body: &mut Value, shape: TargetShape) -> NormalizeCounts {
     let mut counts = NormalizeCounts::default();
 
     // 1. tool_def 归一化
@@ -207,13 +166,7 @@ pub fn normalize_target_post(
     counts.rstrip_count = normalize_reminder_trailing_whitespace(body, kind);
 
     // 4. 客户端 dateline 归一化(openai 两种形状共用;对齐 sub2api)
-    counts.volatile_count = normalize_client_dateline(body, VolatileApiKind::OpenAi);
-
-    // 5. volatile 检测→告警(只读,不改 body)
-    let findings = detect_volatile_content(body, VolatileApiKind::OpenAi);
-    if !findings.is_empty() {
-        emit_volatile_warnings(&findings, request_id);
-    }
+    counts.volatile_count = normalize_client_dateline(body, DatelineApiKind::OpenAi);
 
     counts
 }
@@ -234,15 +187,15 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
 
-        let counts = normalize_anthropic_full(&mut body, "test");
+        let counts = normalize_anthropic_full(&mut body);
 
         assert!(counts.tool_sorted);
         assert_eq!(body["tools"][0]["name"], "a_tool");
     }
 
     #[test]
-    fn test_pretransform_protocol_gates_sort_and_rstrip() {
-        // openai 两条路径:转换后由 normalize_target_post 覆盖,转换前跳过
+    fn test_pretransform_skips_sort_and_rstrip() {
+        // 转换路径:转换后由 normalize_target_post 覆盖,转换前跳过 sort/rstrip
         let mut body = json!({
             "messages": [
                 {"role": "user", "content": [
@@ -251,30 +204,27 @@ mod tests {
             ]
         });
 
-        let counts = normalize_anthropic_pretransform(&mut body, Protocol::OpenAiChat, "test");
-        assert_eq!(counts.rstrip_count, 0, "openai_chat 转换前跳过 rstrip");
-        assert_eq!(counts.sort_count, 0, "openai_chat 转换前跳过 sort");
+        let counts = normalize_anthropic_pretransform(&mut body);
+        assert_eq!(counts.rstrip_count, 0, "转换前跳过 rstrip");
+        assert_eq!(counts.sort_count, 0, "转换前跳过 sort");
         let text = body["messages"][0]["content"][0]["text"].as_str().unwrap();
-        assert!(text.ends_with("   "), "openai_chat 路径 body 不动");
+        assert!(text.ends_with("   "), "转换前 body 不动");
+    }
 
-        // 非 openai 协议:无 post-transform,转换前必须跑
-        {
-            let protocol = Protocol::Claude;
-            let mut body = json!({
-                "messages": [
-                    {"role": "user", "content": [
-                        {"type": "text", "text": "work\n   </system-reminder>   "}
-                    ]}
-                ]
-            });
-            let counts = normalize_anthropic_pretransform(&mut body, protocol, "test");
-            assert!(counts.rstrip_count > 0, "{protocol:?} 转换前应 rstrip");
-            let text = body["messages"][0]["content"][0]["text"].as_str().unwrap();
-            assert!(
-                text.ends_with("</system-reminder>"),
-                "{protocol:?} 已折叠: {text:?}"
-            );
-        }
+    #[test]
+    fn test_full_runs_rstrip() {
+        // Claude 直通全量管线:rstrip 折叠尾部 reminder 空白
+        let mut body = json!({
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "work\n   </system-reminder>   "}
+                ]}
+            ]
+        });
+        let counts = normalize_anthropic_full(&mut body);
+        assert!(counts.rstrip_count > 0, "full 应 rstrip");
+        let text = body["messages"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with("</system-reminder>"), "已折叠: {text:?}");
     }
 
     #[test]
@@ -288,7 +238,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
 
-        let counts = normalize_anthropic_pretransform(&mut body, Protocol::Claude, "test");
+        let counts = normalize_anthropic_pretransform(&mut body);
 
         // pretransform 现在排序 tool_def(提升缓存命中)
         assert!(
@@ -329,8 +279,8 @@ mod tests {
             json!({"path": "/p", "content": "c"}),
         );
 
-        let counts_a = normalize_anthropic_pretransform(&mut a, Protocol::Claude, "test");
-        normalize_anthropic_pretransform(&mut b, Protocol::Claude, "test");
+        let counts_a = normalize_anthropic_pretransform(&mut a);
+        normalize_anthropic_pretransform(&mut b);
 
         let keys = |body: &Value| -> Vec<String> {
             body["messages"][0]["content"][0]["input"]
@@ -365,7 +315,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
 
-        let counts = normalize_anthropic_pretransform(&mut body, Protocol::Claude, "test");
+        let counts = normalize_anthropic_pretransform(&mut body);
 
         assert!(counts.tool_sorted, "multiple tools should be sorted");
         assert_eq!(body["tools"][0]["name"], "a_tool");
@@ -384,7 +334,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}]
         });
 
-        let counts = normalize_target_post(&mut body, TargetShape::OpenAiChat, "test");
+        let counts = normalize_target_post(&mut body, TargetShape::OpenAiChat);
 
         assert!(counts.tool_sorted);
     }
@@ -400,7 +350,7 @@ mod tests {
             ]
         });
 
-        let counts = normalize_target_post(&mut body, TargetShape::OpenAiChat, "test");
+        let counts = normalize_target_post(&mut body, TargetShape::OpenAiChat);
 
         assert!(counts.sort_count > 0, "skill listing should be sorted");
         let content = body["messages"][0]["content"].as_str().unwrap();
@@ -420,7 +370,7 @@ mod tests {
             ]
         });
 
-        let counts = normalize_target_post(&mut body, TargetShape::OpenAiChat, "test");
+        let counts = normalize_target_post(&mut body, TargetShape::OpenAiChat);
 
         assert!(
             counts.rstrip_count > 0,
@@ -443,9 +393,9 @@ mod tests {
             ]
         });
 
-        let c1 = normalize_target_post(&mut body, TargetShape::OpenAiChat, "test");
+        let c1 = normalize_target_post(&mut body, TargetShape::OpenAiChat);
         let snapshot = body.clone();
-        let c2 = normalize_target_post(&mut body, TargetShape::OpenAiChat, "test");
+        let c2 = normalize_target_post(&mut body, TargetShape::OpenAiChat);
 
         assert!(c1.sort_count > 0, "skill listing should sort");
         assert!(c1.rstrip_count > 0, "trailing whitespace should collapse");
@@ -455,58 +405,25 @@ mod tests {
     }
 
     #[test]
-    fn test_pretransform_non_openai_runs_dateline() {
+    fn test_full_runs_dateline_and_pretransform_skips_it() {
         let stego = "Today\u{2019}s date is 2026/07/01.";
-        {
-            let protocol = Protocol::Claude;
-            let mut body = json!({
-                "system": stego,
-                "messages": [{"role": "user", "content": "hi"}]
-            });
-            let counts = normalize_anthropic_pretransform(&mut body, protocol, "test");
-            assert!(
-                counts.volatile_count > 0,
-                "{protocol:?} should rewrite dateline"
-            );
-            assert_eq!(body["system"], "Today's date is 2026-07-01.");
-        }
+        let mut body = json!({
+            "system": stego,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let counts = normalize_anthropic_full(&mut body);
+        assert!(counts.volatile_count > 0, "full should rewrite dateline");
+        assert_eq!(body["system"], "Today's date is 2026-07-01.");
 
         let mut openai_body = json!({
             "system": stego,
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let counts =
-            normalize_anthropic_pretransform(&mut openai_body, Protocol::OpenAiChat, "test");
-        assert_eq!(counts.volatile_count, 0, "openai pre skips dateline");
+        let counts = normalize_anthropic_pretransform(&mut openai_body);
+        assert_eq!(counts.volatile_count, 0, "pretransform skips dateline");
         assert_eq!(
             openai_body["system"], stego,
-            "openai pre must not touch dateline"
-        );
-    }
-
-    #[test]
-    fn test_target_post_detects_volatile_in_chat_system() {
-        use crate::cache_stabilization::volatile_detector::{ApiKind, detect_volatile_content};
-        let mut body = json!({
-            "model": "test",
-            "messages": [
-                {"role": "system", "content": "Today is 2026-05-04T14:30:00Z."},
-                {"role": "user", "content": "hi"}
-            ]
-        });
-        let _ = normalize_target_post(&mut body, TargetShape::OpenAiChat, "req-test");
-        let findings = detect_volatile_content(&body, ApiKind::OpenAi);
-        assert!(
-            !findings.is_empty(),
-            "chat system timestamp should be detectable after post: {findings:?}"
-        );
-        // detect is read-only; body system text unchanged by detect itself
-        assert!(
-            body["messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .contains("2026-05-04T14:30:00"),
-            "volatile detect must not strip timestamps"
+            "pretransform must not touch dateline"
         );
     }
 }

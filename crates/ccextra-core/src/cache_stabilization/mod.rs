@@ -5,10 +5,7 @@
 //!
 //! 目前已提供：
 //!
-//! - [`volatile_detector`] — PR-E5：扫描入站请求体，查找会破坏
-//!   prompt-cache 命中的模式（ISO 8601 时间戳、UUID v4、
-//!   以 ID 命名的字段）。仅发出 WARN 日志（只读观测）。
-//!   [`normalize_client_dateline`] 把 "Today's date is …" 指纹句还原为
+//! - [`dateline_normalize`] — PR-E5：[`normalize_client_dateline`] 把 "Today's date is …" 指纹句还原为
 //!   ASCII 撇号 + 连字符日期（对齐 sub2api anthropicfp，抹除
 //!   4 种撇号 × 2 种分隔符的 3 bit 隐写信号）。原占位符剥离路径已
 //!   下线并移除（替换改变上游可见语义）。
@@ -34,19 +31,19 @@
 //! - [`tool_input_normalize`] — PR-E11：将 `tool_use.input` 键顺序归一化
 //!   以匹配工具 schema（schema 键在前，其余字典序；无损、幂等；仅 Anthropic）。
 
+pub mod dateline_normalize;
 pub mod drift_detector;
-pub mod json_walker;
 pub mod reminder_rstrip;
 pub mod smoosh_split;
 pub mod sort_stabilization;
 pub mod tool_def_normalize;
 pub mod tool_input_normalize;
-pub mod volatile_detector;
 
+pub use dateline_normalize::normalize_client_dateline;
 pub use drift_detector::{
     ApiKind as DriftApiKind, DriftObserveOptions, DriftState, compute_structural_hash,
-    derive_session_key, is_stable_parent_bucket, maybe_observe_request_drift,
-    maybe_observe_request_drift_with, observe_cache_usage, observe_drift,
+    derive_session_key, is_stable_parent_bucket, maybe_observe_request_drift_with,
+    observe_cache_usage, observe_drift,
 };
 pub use reminder_rstrip::normalize_reminder_trailing_whitespace;
 pub use smoosh_split::split_smooshed_reminders;
@@ -55,4 +52,3 @@ pub use tool_def_normalize::{
     normalize_tool_definitions_openai_chat, normalize_tool_definitions_responses,
 };
 pub use tool_input_normalize::normalize_tool_use_inputs;
-pub use volatile_detector::normalize_client_dateline;

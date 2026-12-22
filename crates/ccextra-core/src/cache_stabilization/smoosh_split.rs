@@ -12,9 +12,8 @@
 //! # 性质
 //! - 幂等:第二次遍历找不到尾部 reminder,返回 0。
 //! - 无损:所有文本字节都被保留;只有结构发生变化。
-//! - 仅针对 Anthropic walker;OpenAI 分支返回 0。
+//! - 仅针对 Anthropic 形态;只在转换前的 Anthropic body 上调用。
 
-use crate::cache_stabilization::drift_detector::ApiKind;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
@@ -32,12 +31,8 @@ static TRAILING_SMOOSH: LazyLock<regex::Regex> = LazyLock::new(|| {
 
 /// 从 `tool_result.content` 字符串中剥离被揉合的 `<system-reminder>` 块。
 /// 返回被剥离的块数。
-pub fn split_smooshed_reminders(body: &mut Value, kind: ApiKind) -> usize {
-    match kind {
-        ApiKind::Anthropic => split_anthropic_messages(body),
-        // CC 特有模式;Anthropic 形式由入站全量归一化负责
-        ApiKind::OpenAiChat | ApiKind::OpenAiResponses => 0,
-    }
+pub fn split_smooshed_reminders(body: &mut Value) -> usize {
+    split_anthropic_messages(body)
 }
 
 fn split_anthropic_messages(body: &mut Value) -> usize {
@@ -135,7 +130,7 @@ mod tests {
                 }]
             }]
         });
-        let count = split_smooshed_reminders(&mut body, ApiKind::Anthropic);
+        let count = split_smooshed_reminders(&mut body);
         assert_eq!(count, 1);
         let msg = &body["messages"][0];
         assert_eq!(msg["content"][0]["content"], "result text");
@@ -158,7 +153,7 @@ mod tests {
                 }]
             }]
         });
-        let count = split_smooshed_reminders(&mut body, ApiKind::Anthropic);
+        let count = split_smooshed_reminders(&mut body);
         assert_eq!(count, 2);
         let content = &body["messages"][0]["content"];
         assert_eq!(content[0]["content"], "output");
@@ -184,10 +179,10 @@ mod tests {
                 }]
             }]
         });
-        let c1 = split_smooshed_reminders(&mut body, ApiKind::Anthropic);
+        let c1 = split_smooshed_reminders(&mut body);
         assert_eq!(c1, 1);
         let snapshot = body.clone();
-        let c2 = split_smooshed_reminders(&mut body, ApiKind::Anthropic);
+        let c2 = split_smooshed_reminders(&mut body);
         assert_eq!(c2, 0);
         assert_eq!(body, snapshot);
     }
@@ -206,19 +201,9 @@ mod tests {
             }]
         });
         let mut body = original.clone();
-        let count = split_smooshed_reminders(&mut body, ApiKind::Anthropic);
+        let count = split_smooshed_reminders(&mut body);
         assert_eq!(count, 0);
         assert_eq!(body, original);
-    }
-
-    #[test]
-    fn openai_branches_return_zero() {
-        let mut body = json!({"messages": [{"role": "user", "content": [{"type": "tool_result", "content": "x\n\n<system-reminder>\nA\n</system-reminder>"}]}]});
-        assert_eq!(split_smooshed_reminders(&mut body, ApiKind::OpenAiChat), 0);
-        assert_eq!(
-            split_smooshed_reminders(&mut body, ApiKind::OpenAiResponses),
-            0
-        );
     }
 
     #[test]
@@ -233,7 +218,7 @@ mod tests {
             }]
         });
         let mut body = original.clone();
-        let count = split_smooshed_reminders(&mut body, ApiKind::Anthropic);
+        let count = split_smooshed_reminders(&mut body);
         assert_eq!(count, 0);
         assert_eq!(body, original);
     }
@@ -253,7 +238,7 @@ mod tests {
                 ]
             }]
         });
-        let count = split_smooshed_reminders(&mut body, ApiKind::Anthropic);
+        let count = split_smooshed_reminders(&mut body);
         assert_eq!(count, 2);
         let content = &body["messages"][0]["content"];
         assert_eq!(content[0]["content"], "out0");

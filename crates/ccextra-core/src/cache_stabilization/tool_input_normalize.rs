@@ -12,20 +12,15 @@
 //! # 性质
 //! - 幂等:已排序的 input 保持原样,返回 0。
 //! - 无损:不丢弃任何键;仅改变顺序。
-//! - 仅针对 Anthropic walker;OpenAI 分支返回 0。
+//! - 仅针对 Anthropic 形态;只在转换前的 Anthropic body 上调用。
 
-use crate::cache_stabilization::drift_detector::ApiKind;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
 /// 将 `tool_use.input` 的键顺序归一化,以匹配每个工具的 schema。
 /// 返回被重建的 `tool_use` 块数。
-pub fn normalize_tool_use_inputs(body: &mut Value, kind: ApiKind) -> usize {
-    match kind {
-        ApiKind::Anthropic => normalize_anthropic(body),
-        // CC 特有模式;Anthropic 形式由入站全量归一化负责
-        ApiKind::OpenAiChat | ApiKind::OpenAiResponses => 0,
-    }
+pub fn normalize_tool_use_inputs(body: &mut Value) -> usize {
+    normalize_anthropic(body)
 }
 
 fn normalize_anthropic(body: &mut Value) -> usize {
@@ -145,7 +140,7 @@ mod tests {
                 }]
             }]
         });
-        let count = normalize_tool_use_inputs(&mut body, ApiKind::Anthropic);
+        let count = normalize_tool_use_inputs(&mut body);
         assert_eq!(count, 1);
         let input = &body["messages"][0]["content"][0]["input"];
         assert_eq!(keys(input), vec!["path", "content"]);
@@ -168,7 +163,7 @@ mod tests {
                 }]
             }]
         });
-        let count = normalize_tool_use_inputs(&mut body, ApiKind::Anthropic);
+        let count = normalize_tool_use_inputs(&mut body);
         assert_eq!(count, 1);
         let input = &body["messages"][0]["content"][0]["input"];
         assert_eq!(keys(input), vec!["path", "content", "alpha", "zeta"]);
@@ -189,7 +184,7 @@ mod tests {
             }]
         });
         let mut body = original.clone();
-        let count = normalize_tool_use_inputs(&mut body, ApiKind::Anthropic);
+        let count = normalize_tool_use_inputs(&mut body);
         assert_eq!(count, 0);
         assert_eq!(body, original);
     }
@@ -206,10 +201,10 @@ mod tests {
                 }]
             }]
         });
-        let c1 = normalize_tool_use_inputs(&mut body, ApiKind::Anthropic);
+        let c1 = normalize_tool_use_inputs(&mut body);
         assert_eq!(c1, 1);
         let snapshot = body.clone();
-        let c2 = normalize_tool_use_inputs(&mut body, ApiKind::Anthropic);
+        let c2 = normalize_tool_use_inputs(&mut body);
         assert_eq!(c2, 0);
         assert_eq!(body, snapshot);
     }
@@ -228,23 +223,17 @@ mod tests {
         };
         let mut a = mk(json!({"content": "c", "path": "/p"}));
         let mut b = mk(json!({"path": "/p", "content": "c"}));
-        normalize_tool_use_inputs(&mut a, ApiKind::Anthropic);
-        normalize_tool_use_inputs(&mut b, ApiKind::Anthropic);
+        normalize_tool_use_inputs(&mut a);
+        normalize_tool_use_inputs(&mut b);
         assert_eq!(a, b);
     }
 
     #[test]
     fn no_tools_or_no_messages_returns_zero() {
         let mut no_tools = json!({"messages": [{"role": "assistant", "content": []}]});
-        assert_eq!(
-            normalize_tool_use_inputs(&mut no_tools, ApiKind::Anthropic),
-            0
-        );
+        assert_eq!(normalize_tool_use_inputs(&mut no_tools), 0);
         let mut no_msgs = json!({"tools": tools()});
-        assert_eq!(
-            normalize_tool_use_inputs(&mut no_msgs, ApiKind::Anthropic),
-            0
-        );
+        assert_eq!(normalize_tool_use_inputs(&mut no_msgs), 0);
     }
 
     #[test]
@@ -260,19 +249,9 @@ mod tests {
             }]
         });
         let mut body = original.clone();
-        let count = normalize_tool_use_inputs(&mut body, ApiKind::Anthropic);
+        let count = normalize_tool_use_inputs(&mut body);
         assert_eq!(count, 0);
         assert_eq!(body, original);
-    }
-
-    #[test]
-    fn openai_branches_return_zero() {
-        let mut body = json!({"tools": tools(), "messages": []});
-        assert_eq!(normalize_tool_use_inputs(&mut body, ApiKind::OpenAiChat), 0);
-        assert_eq!(
-            normalize_tool_use_inputs(&mut body, ApiKind::OpenAiResponses),
-            0
-        );
     }
 
     #[test]
@@ -289,7 +268,7 @@ mod tests {
             }]
         });
         let mut body = original.clone();
-        assert_eq!(normalize_tool_use_inputs(&mut body, ApiKind::Anthropic), 0);
+        assert_eq!(normalize_tool_use_inputs(&mut body), 0);
         assert_eq!(body, original);
     }
 
@@ -311,7 +290,7 @@ mod tests {
             }]
         });
         let original = body.clone();
-        assert_eq!(normalize_tool_use_inputs(&mut body, ApiKind::Anthropic), 0);
+        assert_eq!(normalize_tool_use_inputs(&mut body), 0);
         assert_eq!(body, original);
     }
 }

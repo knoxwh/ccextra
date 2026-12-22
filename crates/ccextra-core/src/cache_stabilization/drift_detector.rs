@@ -841,28 +841,6 @@ pub fn observe_drift(
     wrote_pending
 }
 
-/// 热路径入口：按开关观测结构漂移。**绝不修改** `body`。
-///
-/// - `enabled == false`：直接返回
-/// - [`is_ancillary_request`]：跳过（避免标题生成等后台请求污染会话基线）
-/// - 否则：`derive_session_key` → `compute_structural_hash` → [`observe_drift`]
-pub fn maybe_observe_request_drift(
-    enabled: bool,
-    state: &DriftState,
-    headers: &HeaderMap,
-    body: &Value,
-    kind: ApiKind,
-) -> Option<String> {
-    maybe_observe_request_drift_with(
-        enabled,
-        state,
-        headers,
-        body,
-        kind,
-        DriftObserveOptions::default(),
-    )
-}
-
 /// drift 观测可选开关。默认全关：热路径成本与今日等价。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DriftObserveOptions {
@@ -870,7 +848,11 @@ pub struct DriftObserveOptions {
     pub tools_description: bool,
 }
 
-/// [`maybe_observe_request_drift`] 的可选项版本。
+/// 热路径入口：按开关观测结构漂移。**绝不修改** `body`。
+///
+/// - `enabled == false`：直接返回
+/// - [`is_ancillary_request`]：跳过（避免标题生成等后台请求污染会话基线）
+/// - 否则：`derive_session_key` → `compute_structural_hash` → [`observe_drift`]
 ///
 /// 仅在父级 WARN 写入 usage pending 时返回 `Some(parent)`，供响应路径
 /// 按需接线 `tap_drift_cache_usage`；稳定会话的播种/无漂移请求返回 `None`
@@ -2202,7 +2184,14 @@ mod tests {
         let headers = anthropic_headers();
         let body = anthropic_body("sys", json!([{"name": "bash"}]), vec!["hi", "more"]);
         let before = serde_json::to_vec(&body).unwrap();
-        maybe_observe_request_drift(false, &state, &headers, &body, ApiKind::Anthropic);
+        maybe_observe_request_drift_with(
+            false,
+            &state,
+            &headers,
+            &body,
+            ApiKind::Anthropic,
+            DriftObserveOptions::default(),
+        );
         assert_eq!(state.cache.lock().unwrap().0.len(), 0);
         assert_eq!(serde_json::to_vec(&body).unwrap(), before);
     }
@@ -2218,7 +2207,14 @@ mod tests {
             "messages": [{"role": "user", "content": "Write the title"}],
         });
         let before = serde_json::to_vec(&body).unwrap();
-        maybe_observe_request_drift(true, &state, &headers, &body, ApiKind::Anthropic);
+        maybe_observe_request_drift_with(
+            true,
+            &state,
+            &headers,
+            &body,
+            ApiKind::Anthropic,
+            DriftObserveOptions::default(),
+        );
         assert_eq!(state.cache.lock().unwrap().0.len(), 0);
         assert_eq!(serde_json::to_vec(&body).unwrap(), before);
     }
@@ -2229,9 +2225,23 @@ mod tests {
         let headers = anthropic_headers();
         let body = anthropic_body("sys", json!([{"name": "bash"}]), vec!["hi", "more"]);
         let before = serde_json::to_vec(&body).unwrap();
-        maybe_observe_request_drift(true, &state, &headers, &body, ApiKind::Anthropic);
+        maybe_observe_request_drift_with(
+            true,
+            &state,
+            &headers,
+            &body,
+            ApiKind::Anthropic,
+            DriftObserveOptions::default(),
+        );
         assert_eq!(state.cache.lock().unwrap().0.len(), 1);
-        maybe_observe_request_drift(true, &state, &headers, &body, ApiKind::Anthropic);
+        maybe_observe_request_drift_with(
+            true,
+            &state,
+            &headers,
+            &body,
+            ApiKind::Anthropic,
+            DriftObserveOptions::default(),
+        );
         assert_eq!(state.cache.lock().unwrap().0.len(), 1);
         assert_eq!(serde_json::to_vec(&body).unwrap(), before);
     }
@@ -2258,7 +2268,14 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("x-request-id", "req-only".parse().unwrap());
         let body = anthropic_body("sys", json!([{"name": "bash"}]), vec!["hi", "more"]);
-        maybe_observe_request_drift(true, &state, &headers, &body, ApiKind::Anthropic);
+        maybe_observe_request_drift_with(
+            true,
+            &state,
+            &headers,
+            &body,
+            ApiKind::Anthropic,
+            DriftObserveOptions::default(),
+        );
         assert_eq!(state.cache.lock().unwrap().0.len(), 0);
         assert_eq!(state.cache.lock().unwrap().1.len(), 0);
         assert!(state.unstable_parent_skips.load(Ordering::Relaxed) >= 1);
@@ -2319,17 +2336,37 @@ mod tests {
         let body2 = anthropic_body("sys-B", json!([{"name": "bash"}]), vec!["hi", "more"]);
         // seed: no parent WARN → None (do not wire usage tap)
         assert!(
-            maybe_observe_request_drift(true, &state, &headers, &body1, ApiKind::Anthropic)
-                .is_none()
+            maybe_observe_request_drift_with(
+                true,
+                &state,
+                &headers,
+                &body1,
+                ApiKind::Anthropic,
+                DriftObserveOptions::default()
+            )
+            .is_none()
         );
         // unchanged: None
         assert!(
-            maybe_observe_request_drift(true, &state, &headers, &body1, ApiKind::Anthropic)
-                .is_none()
+            maybe_observe_request_drift_with(
+                true,
+                &state,
+                &headers,
+                &body1,
+                ApiKind::Anthropic,
+                DriftObserveOptions::default()
+            )
+            .is_none()
         );
         // parent system drift: Some(parent)
-        let parent =
-            maybe_observe_request_drift(true, &state, &headers, &body2, ApiKind::Anthropic);
+        let parent = maybe_observe_request_drift_with(
+            true,
+            &state,
+            &headers,
+            &body2,
+            ApiKind::Anthropic,
+            DriftObserveOptions::default(),
+        );
         assert!(parent.is_some());
         assert!(is_stable_parent_bucket(parent.as_deref().unwrap()));
         assert!(

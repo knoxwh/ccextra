@@ -3,10 +3,8 @@
 //! 本模块为 Anthropic 和 OpenAI 两种工具形态提供 Phase E 归一化。
 //! 当任一工具带有显式 `cache_control` 标记时，跳过归一化。
 
-use super::json_walker::ToolWalker;
-use md5::{Digest, Md5};
 use serde_json::Value;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 /// 为可观测性记录的 Phase E 归一化标志。
 #[derive(Debug, Clone, Copy, Default)]
@@ -19,7 +17,7 @@ pub struct NormalizationApplied {
 ///
 /// 排序键：`tool["name"]` 作为字符串。对于缺少名称的工具（罕见；API
 /// 要求必须有名称，但畸形输入确实会到达代理），回退键为工具对象
-/// canonical-JSON 序列化的 MD5 十六进制摘要。MD5 足够 —— 该值不透明，
+/// canonical-JSON 序列化的 SHA-256 十六进制摘要。该值不透明，
 /// 仅用于进程内排序，从不持久化，也从不跨主机比较。
 ///
 /// 若排序改变了顺序则返回 `true`，若数组已有序则返回 `false`
@@ -29,7 +27,7 @@ pub struct NormalizationApplied {
 /// # 稳定性
 ///
 /// 使用稳定排序（`sort_by_key`）：相同键保留原始顺序。两个恰好发生
-/// MD5 碰撞的无名工具将保持其原始相对顺序 —— 对任何实际输入而言
+/// SHA-256 碰撞的无名工具将保持其原始相对顺序 —— 对任何实际输入而言
 /// 碰撞都极其罕见，但该契约仍然成立。
 ///
 /// 切片签名（`&mut [Value]`）优于 `&mut Vec<Value>`，符合 clippy
@@ -57,7 +55,7 @@ pub fn sort_tools_deterministically(tools: &mut [Value]) -> bool {
 ///      "parameters": ...}}`）。
 ///
 /// 两家提供方都恰好把工具名称放在其中一个位置；两者都不匹配的工具
-/// 是罕见的畸形输入，会回退到 MD5-of-canonical-JSON 回退方案。
+/// 是罕见的畸形输入，会回退到 SHA-256-of-canonical-JSON 回退方案。
 fn sort_key(tool: &Value) -> String {
     if let Some(name) = tool.get("name").and_then(Value::as_str) {
         return name.to_string();
@@ -69,16 +67,14 @@ fn sort_key(tool: &Value) -> String {
     {
         return name.to_string();
     }
-    // 无名工具的回退：canonical-JSON 序列化的 MD5。对于给定的 `Value`，
+    // 无名工具的回退：canonical-JSON 序列化的 SHA-256。对于给定的 `Value`，
     // `serde_json::to_vec` 是确定性的，因为 `preserve_order` 工作区特性
     // 将对象键顺序固定为插入顺序。
     let serialized = serde_json::to_vec(tool).unwrap_or_default();
-    let mut hasher = Md5::new();
-    hasher.update(&serialized);
-    let digest = hasher.finalize();
+    let digest = Sha256::digest(&serialized);
     // 手动十六进制编码以保持依赖面最小 —— 使用 `{:02x}` 的 `format!`
     // 会生成与 `hex::encode` 相同的小写十六进制。
-    let mut out = String::with_capacity(32);
+    let mut out = String::with_capacity(64);
     for byte in digest {
         out.push_str(&format!("{byte:02x}"));
     }
@@ -158,8 +154,8 @@ pub fn normalize_tool_definitions_openai_chat(body: &mut Value) -> Normalization
         }
     }
     // E2：在 function.parameters 上递归排序 schema 键。
-    if let Some(mut walker) = ToolWalker::new(body) {
-        walker.for_each(|tool| {
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools.iter_mut() {
             if let Some(schema) = tool
                 .get_mut("function")
                 .and_then(|f| f.get_mut("parameters"))
@@ -167,8 +163,7 @@ pub fn normalize_tool_definitions_openai_chat(body: &mut Value) -> Normalization
                 sort_schema_keys_recursive(schema);
                 applied.e2_schema_sort = true;
             }
-            0
-        });
+        }
     }
 
     applied
@@ -181,19 +176,16 @@ pub fn normalize_tool_definitions_openai_chat(body: &mut Value) -> Normalization
 pub fn normalize_tool_definitions_responses(body: &mut Value) -> NormalizationApplied {
     let mut applied = NormalizationApplied::default();
 
-    if let Some(mut walker) = ToolWalker::new(body) {
-        walker.for_each(|tool| {
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        for tool in tools.iter_mut() {
             if sort_responses_tool_schema_keys(tool) {
                 applied.e2_schema_sort = true;
             }
-            0
-        });
+        }
 
         // 注意:responses_tool_sort_key / responses_tool_schema_hash 依赖上方
         // sort_responses_tool_schema_keys 已将各工具 schema 原地排序,调用顺序不可颠倒。
-        if let Some(tools) = walker.tools_mut()
-            && !any_tool_has_cache_control(tools)
-        {
+        if !any_tool_has_cache_control(tools) {
             let keys: Vec<String> = tools.iter().map(responses_tool_sort_key).collect();
             let changed = keys.windows(2).any(|pair| pair[0] > pair[1]);
             if changed {
@@ -209,19 +201,18 @@ pub fn normalize_tool_definitions_responses(body: &mut Value) -> NormalizationAp
 
 fn sort_responses_tool_schema_keys(tool: &mut Value) -> bool {
     let mut applied = false;
-    for path in ["parameters", "parametersJsonSchema", "input_schema"] {
+    for path in ["parameters", "input_schema"] {
         if let Some(schema) = tool.get_mut(path) {
             sort_schema_keys_recursive(schema);
             applied = true;
         }
     }
-    if let Some(function) = tool.get_mut("function") {
-        for path in ["parameters", "parametersJsonSchema"] {
-            if let Some(schema) = function.get_mut(path) {
-                sort_schema_keys_recursive(schema);
-                applied = true;
-            }
-        }
+    if let Some(schema) = tool
+        .get_mut("function")
+        .and_then(|f| f.get_mut("parameters"))
+    {
+        sort_schema_keys_recursive(schema);
+        applied = true;
     }
     applied
 }
@@ -247,13 +238,8 @@ fn responses_tool_sort_key(tool: &Value) -> String {
 fn responses_tool_schema_hash(tool: &Value) -> String {
     let schema = tool
         .get("parameters")
-        .or_else(|| tool.get("parametersJsonSchema"))
         .or_else(|| tool.get("input_schema"))
-        .or_else(|| tool.get("function").and_then(|f| f.get("parameters")))
-        .or_else(|| {
-            tool.get("function")
-                .and_then(|f| f.get("parametersJsonSchema"))
-        });
+        .or_else(|| tool.get("function").and_then(|f| f.get("parameters")));
     let Some(schema) = schema else {
         return String::new();
     };
@@ -355,8 +341,8 @@ mod tests {
     }
 
     #[test]
-    fn unnamed_tool_uses_md5_fallback() {
-        // 两个无名工具 —— canonical JSON 的 MD5 确定性地打破平局。
+    fn unnamed_tool_uses_sha256_fallback() {
+        // 两个无名工具 —— canonical JSON 的 SHA-256 确定性地打破平局。
         // 序列化输出必须跨运行稳定。
         let mut tools = vec![
             json!({"description": "second"}),
@@ -374,7 +360,7 @@ mod tests {
 
         assert_eq!(
             bytes_run1, bytes_run2,
-            "unnamed-tool MD5 fallback must produce stable byte output"
+            "unnamed-tool SHA-256 fallback must produce stable byte output"
         );
     }
 
