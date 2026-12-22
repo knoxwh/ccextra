@@ -92,38 +92,57 @@ pub fn is_claude_identity_text(text: &str) -> bool {
         || t == CLAUDE_CODE_SDK_CLI_IDENTITY
 }
 
+/// 判定目标上游模型是否为 Claude 系列（不区分大小写包含 `claude`）
+pub(crate) fn is_claude_upstream(upstream_model: &str) -> bool {
+    upstream_model.to_ascii_lowercase().contains("claude")
+}
+
 /// 是否为目标上游需忽略的系统提示文本(空白、计费头或非 Claude 目标的身份声明)
 pub fn is_ignorable_system_text(text: &str, upstream_model: &str) -> bool {
     let t = text.trim();
     t.is_empty()
         || is_attribution_text(t)
-        || (!upstream_model.to_lowercase().contains("claude") && is_claude_identity_text(t))
+        || (!is_claude_upstream(upstream_model) && is_claude_identity_text(t))
+}
+
+/// 单块 system / role=system 文本清洗（Passthrough / OpenAI Chat / OpenAI Responses 共用）。
+///
+/// 1. 剥离前导计费归属行（`x-anthropic-billing-header:`）
+/// 2. 非 `*claude*` 上游经 [`to_openai_responses::strip_claude_system_for_chat`] 清洗 CC 2.1.354 触发段
+/// 3. trim 后为空或仍为 [`is_ignorable_system_text`] 则返回 `None`
+pub(crate) fn sanitize_system_text(text: &str, upstream_model: &str) -> Option<String> {
+    let text = strip_attribution_line(text);
+    let owned;
+    let cleaned = if is_claude_upstream(upstream_model) {
+        text
+    } else {
+        owned = to_openai_responses::strip_claude_system_for_chat(text);
+        owned.as_str()
+    };
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || is_ignorable_system_text(trimmed, upstream_model) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 /// messages 内 role=system 消息 → `<system-reminder>` 文本(对齐 CPA common.ClaudeMessageSystemReminderText)
 ///
-/// 仅取 text 块;剥 attribution 行,跳过 [`is_ignorable_system_text`];无有效内容返回 None。
-/// Chat / Responses 两条转换链共用。
+/// 仅取 text 块;逐块走 [`sanitize_system_text`]（剥 attribution 行、非 `*claude*` 清洗 CC 2.1.354 触发段、
+/// 跳过 [`is_ignorable_system_text`]）;无有效内容返回 None。Chat / Responses 两条转换链共用。
 pub(crate) fn system_reminder_text(
     content: Option<&serde_json::Value>,
     upstream_model: &str,
 ) -> Option<String> {
     let parts: Vec<String> = match content {
-        Some(serde_json::Value::String(s)) => {
-            let s = strip_attribution_line(s);
-            if !is_ignorable_system_text(s, upstream_model) {
-                vec![s.trim().to_string()]
-            } else {
-                Vec::new()
-            }
-        }
+        Some(serde_json::Value::String(s)) => sanitize_system_text(s, upstream_model)
+            .into_iter()
+            .collect(),
         Some(serde_json::Value::Array(items)) => items
             .iter()
             .filter(|i| i.get("type").and_then(|v| v.as_str()) == Some("text"))
             .filter_map(|i| i.get("text").and_then(|v| v.as_str()))
-            .map(strip_attribution_line)
-            .filter(|t| !is_ignorable_system_text(t, upstream_model))
-            .map(|t| t.trim().to_string())
+            .filter_map(|t| sanitize_system_text(t, upstream_model))
             .collect(),
         _ => Vec::new(),
     };

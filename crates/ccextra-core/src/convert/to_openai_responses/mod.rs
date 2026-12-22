@@ -71,7 +71,11 @@ pub fn convert_to_openai_responses_with(
         .get("system")
         .map_or_default(|system| system_to_instructions_text(system, upstream_model));
     let needs_adapter = needs_adapter_block(upstream_model);
-    let cleaned_system = strip_claude_system_for_gpt(&system);
+    let cleaned_system = if super::is_claude_upstream(upstream_model) {
+        system
+    } else {
+        strip_claude_system_for_gpt(&system)
+    };
     let instructions = if needs_adapter {
         String::new()
     } else {

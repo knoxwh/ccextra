@@ -123,22 +123,16 @@ pub fn convert_to_openai_chat_with(
         let mut items: Vec<Value> = Vec::new();
         match system {
             Value::String(s) => {
-                let cleaned = super::to_openai_responses::strip_claude_system_for_chat(s);
-                if !cleaned.trim().is_empty()
-                    && !super::is_ignorable_system_text(&cleaned, upstream_model)
-                {
-                    items.push(json!({"type": "text", "text": cleaned.trim()}));
+                if let Some(cleaned) = super::sanitize_system_text(s, upstream_model) {
+                    items.push(json!({"type": "text", "text": cleaned}));
                 }
             }
             Value::Array(blocks) => {
                 for b in blocks {
-                    if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
-                        let cleaned = super::to_openai_responses::strip_claude_system_for_chat(t);
-                        if !cleaned.trim().is_empty()
-                            && !super::is_ignorable_system_text(&cleaned, upstream_model)
-                        {
-                            items.push(json!({"type": "text", "text": cleaned.trim()}));
-                        }
+                    if let Some(t) = b.get("text").and_then(|v| v.as_str())
+                        && let Some(cleaned) = super::sanitize_system_text(t, upstream_model)
+                    {
+                        items.push(json!({"type": "text", "text": cleaned}));
                     }
                 }
             }
@@ -2911,5 +2905,90 @@ IMPORTANT: Assist with authorized security testing.
         let serialized = serde_json::to_string(&body).unwrap();
         const EXPECTED: &str = r##"{"model":"gpt-4o","max_tokens":2048,"temperature":0.25,"stream":true,"reasoning_effort":"medium","messages":[{"role":"system","content":[{"type":"text","text":"You are helpful."}]},{"role":"user","content":[{"type":"text","text":"Inspect these"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}},{"type":"file","file":{"filename":"","file_data":"data:application/pdf;base64,JVBERi0xLjQK"}}]},{"role":"assistant","content":[{"type":"text","text":"calling two tools"}],"reasoning_content":"step 1","tool_calls":[{"id":"call_a","type":"function","function":{"name":"Read","arguments":"{\"path\":\"a.rs\"}"}},{"id":"call_b","type":"function","function":{"name":"NullReq","arguments":"{\"k\":\"v\"}"}}]},{"role":"tool","tool_call_id":"call_a","content":"res_a","name":"Read"},{"role":"tool","tool_call_id":"call_b","content":"res_b","name":"NullReq"},{"role":"user","content":[{"type":"text","text":"<system-reminder>\nmid reminder\n</system-reminder>"}]},{"role":"user","content":[{"type":"text","text":"continue"},{"type":"image_url","image_url":{"url":"data:image/png;base64,BAUG"}}]}],"tools":[{"type":"function","function":{"name":"Read","description":"new read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},{"type":"function","function":{"name":"NullReq","description":"explicit null required","parameters":{"type":"object","properties":{"k":{"type":"string"}}}}},{"type":"function","function":{"name":"Late","description":"late tool","parameters":{"type":"object","properties":{"x":{"type":"number"}},"required":[]}}}],"tool_choice":{"type":"function","function":{"name":"Late"}},"parallel_tool_calls":false,"user":"u-golden","stream_options":{"include_usage":true}}"##;
         assert_eq!(serialized, EXPECTED);
+    }
+
+    #[test]
+    fn test_cc21354_role_system_scrubbing_and_post_normalize_chat() {
+        use crate::normalize::{TargetShape, normalize_target_post};
+
+        let mut body = json!({
+            "model": "test",
+            "system": r#"# Environment
+- Claude Code is available as a CLI in the terminal.
+- The most recent Claude models are the Claude 5 family.
+- Fast mode for Claude Code gives faster output on this session's model.
+
+# Harness
+This iteration of Claude is Claude Fable 5.
+- Prefer dedicated tools."#,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "# Output Style: Concise\nKeep short.\n\n# Concise Style Active\n## Sub\nBrief.\n\nAvailable agent types for the Agent tool:\n- Explore: Read-only\n\n# Environment\nWorking directory: /repo\n\nThe following skills are available for use with the Skill tool:\n- zebra: Z\n- alpha: A\n\nToday\u{2019}s date is 2026-12-22."
+                        }
+                    ]
+                },
+                {
+                    "role": "system",
+                    "content": "The following skills are available for use with the Skill tool:
+- zebra: Z
+- alpha: A"
+                },
+                {
+                    "role": "system",
+                    "content": "Concise output style is active. Remember to follow the specific guidelines for this style."
+                },
+                {"role": "user", "content": "hi"}
+            ]
+        });
+
+        convert_to_openai_chat(&mut body, "gpt-4o").unwrap();
+        let counts = normalize_target_post(&mut body, TargetShape::OpenAiChat);
+        assert!(counts.sort_count >= 1);
+        assert!(counts.volatile_count >= 1);
+
+        let msgs = body["messages"].as_array().unwrap();
+        // system + 2 scrubbed reminders + user = 4（纯 Concise reminder 消息已丢弃）
+        assert_eq!(msgs.len(), 4);
+
+        let sys_text = msgs[0]["content"][0]["text"].as_str().unwrap();
+        assert!(!sys_text.contains("# Environment"));
+        assert!(!sys_text.contains("This iteration of Claude is"));
+        assert!(sys_text.contains("# Harness"));
+        assert!(sys_text.contains("- Prefer dedicated tools."));
+
+        let rem_text = msgs[1]["content"][0]["text"].as_str().unwrap();
+        assert!(!rem_text.contains("# Output Style: Concise"));
+        assert!(!rem_text.contains("# Concise Style Active"));
+        assert!(!rem_text.contains("Available agent types"));
+        assert!(rem_text.contains("# Environment"));
+        assert!(rem_text.contains("Working directory: /repo"));
+        let skills_text = msgs[2]["content"][0]["text"].as_str().unwrap();
+        assert!(skills_text.find("- alpha: A").unwrap() < skills_text.find("- zebra: Z").unwrap());
+        assert!(rem_text.contains("Today's date is 2026-12-22."));
+    }
+
+    #[test]
+    fn test_claude_target_chat_keeps_native_triggers_and_role_system() {
+        let mut body = json!({
+            "model": "test",
+            "system": "x-anthropic-billing-header: fp=abc\n# Harness\nThis iteration of Claude is Claude Fable 5.",
+            "messages": [
+                {"role": "system", "content": "# Output Style: Concise\nBe brief.\nConcise output style is active."},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        convert_to_openai_chat(&mut body, "claude-opus-5").unwrap();
+        let msgs = body["messages"].as_array().unwrap();
+        let sys_text = msgs[0]["content"][0]["text"].as_str().unwrap();
+        assert!(!sys_text.contains("x-anthropic-billing-header"));
+        assert!(sys_text.contains("This iteration of Claude is Claude Fable 5."));
+
+        let rem_text = msgs[1]["content"][0]["text"].as_str().unwrap();
+        assert!(rem_text.contains("# Output Style: Concise"));
+        assert!(rem_text.contains("Concise output style is active."));
     }
 }

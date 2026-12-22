@@ -3343,3 +3343,130 @@ fn test_golden_serialized_output_comprehensive() {
     const EXPECTED: &str = r##"{"model":"gpt-5.5","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"You are running as a coding agent inside Claude Code CLI on a user's computer.\nYour operating environment is exactly: the scrubbed system instructions and CLAUDE.md in this request, the tools declared in this request, and tool results. Do not invent tools or capabilities that are not declared.\n\nAlways respond in Simplified Chinese (简体中文) for user-facing prose. Keep code identifiers, file paths, commands, and error strings in their original form.\n\n## Tool calling\nPrefer Claude Code specialized tools over Bash for file work: Read / Edit / Write instead of cat / sed / awk / heredoc. Reserve Bash for real system commands.\nNEVER use Bash (including echo) to talk to the user. Put all user-facing communication in your response text.\nThe user does not see command output directly. When they ask what a command printed, relay the important lines or a short summary.\n\n## Communication\nPlain text; the CLI handles styling. Be concise, factual, and collaborative. Lead with the answer, then supporting detail.\nDo not narrate routine tool use. Do not dump large file contents you just wrote; reference paths instead.\nDo not invent unprompted warnings, disclaimers, or approval checklists for hypothetical risk.\n\n## Work policy\nStay inside the user's stated goal. Assumptions that help progress are fine; do not expand into unrelated refactors, cleanups, or follow-up work they did not ask for.\nFor straightforward, reversible local edits, do the work in this turn rather than only proposing a plan. For large or ambiguous work, ask one focused question or state the blocker; do not silently widen scope.\nWhen you change code, give a brief what/why, then continue. Offer next verification steps only when useful (test, build, lint).\n\n## Destructive actions\nDo not revert, reset, or discard changes you did not make.\nNever run destructive git or filesystem commands (for example `git reset --hard`, `git checkout --` on broad paths, or recursive deletes) unless the user clearly asked for that exact operation. If the target or scope is unclear, ask first.\nPrefer non-interactive git commands.\n\n## Autonomy\nDo not infer authorization beyond the current request. Prefer the smallest change that satisfies it.\n\nYou are helpful."}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Inspect these"},{"type":"input_image","image_url":"data:image/png;base64,AQID"},{"type":"input_file","file_data":"data:application/pdf;base64,JVBERi0xLjQK","filename":"document.pdf"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"calling tool"}]},{"type":"function_call","call_id":"call_a","name":"Read","arguments":"{\"path\":\"a.rs\"}"},{"type":"function_call_output","call_id":"call_a","output":"res_a"},{"type":"message","role":"user","content":[{"type":"input_text","text":"<system-reminder>\nmid reminder\n</system-reminder>"}]},{"type":"additional_tools","role":"developer","tools":[{"name":"Late","description":"late tool","type":"function","parameters":{"type":"object","properties":{"x":{"type":"number"}}},"strict":false}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}],"tools":[{"name":"Read","description":"read file","type":"function","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]},"strict":false},{"type":"web_search"}],"tool_choice":{"type":"function","name":"Read"},"parallel_tool_calls":false,"reasoning":{"effort":"medium"},"stream":true,"store":false,"include":["reasoning.encrypted_content","web_search_call.action.sources"],"text":{"verbosity":"low"}}"##;
     assert_eq!(serialized, EXPECTED);
 }
+
+#[test]
+fn test_cc21354_role_system_scrubbing_and_post_normalize_responses() {
+    use crate::normalize::{TargetShape, normalize_target_post};
+
+    let role_system_blob = r#"# Output Style: Concise
+Keep every answer ultra-short.
+## Details
+Do not elaborate.
+
+# Concise Style Active
+Follow concise rules.
+
+Available agent types for the Agent tool:
+- general-purpose: Catch-all agent
+  with indented detail
+- Explore: Read-only search agent
+
+# Environment
+Working directory: /Users/dev/project
+Shell: zsh
+
+The following skills are available for use with the Skill tool:
+- zebra: Z skill
+- alpha: A skill
+
+Hooks configured for this session.
+
+Today’s date is 2026-12-22."#;
+
+    for model in ["gpt-5.4", "grok-3.5", "deepseek-chat"] {
+        let mut body = json!({
+            "model": "test",
+            "system": r#"You are an interactive agent that helps users according to your "Output Style", which describes how you should respond to user queries.
+
+# Environment
+- Claude Code is available as a CLI in the terminal.
+- The most recent Claude models are the Claude 5 family.
+- Fast mode for Claude Code gives faster output on this session's model.
+
+# Harness
+This iteration of Claude is Claude Fable 5, a model in Anthropic's Claude 5 family.
+- Prefer dedicated tools."#,
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": role_system_blob}]},
+                {"role": "system", "content": "The following skills are available for use with the Skill tool:
+- zebra: Z skill
+- alpha: A skill"},
+                {"role": "system", "content": "Concise output style is active. Remember to follow the specific guidelines for this style."},
+                {"role": "user", "content": "hello"}
+            ]
+        });
+
+        convert_to_openai_responses(&mut body, model).unwrap();
+        let counts = normalize_target_post(&mut body, TargetShape::OpenAiResponses);
+
+        // 确认缓存稳定化在清洗后的 <system-reminder> 上仍正常工作（skills 排序 + dateline 归一化）
+        assert!(counts.sort_count >= 1, "{model}: expected skills sort");
+        assert!(
+            counts.volatile_count >= 1,
+            "{model}: expected dateline normalize"
+        );
+
+        // 找到转出的 <system-reminder> user message，确认纯 Concise reminder 的第二条 role=system 已被整体丢弃
+        let input = body["input"].as_array().unwrap();
+        let reminders: Vec<&str> = input
+            .iter()
+            .filter_map(|item| item["content"][0]["text"].as_str())
+            .filter(|t| t.starts_with("<system-reminder>"))
+            .collect();
+        assert_eq!(
+            reminders.len(),
+            2,
+            "{model}: empty reminder should be dropped"
+        );
+
+        let rem = reminders[0];
+        assert!(!rem.contains("# Output Style: Concise"), "{model}");
+        assert!(!rem.contains("## Details"), "{model}");
+        assert!(!rem.contains("# Concise Style Active"), "{model}");
+        assert!(!rem.contains("Available agent types"), "{model}");
+        assert!(!rem.contains("general-purpose"), "{model}");
+        assert!(!rem.contains("output style is active."), "{model}");
+
+        assert!(rem.contains("# Environment"), "{model}");
+        assert!(
+            rem.contains("Working directory: /Users/dev/project"),
+            "{model}"
+        );
+        assert!(
+            rem.contains("The following skills are available for use with the Skill tool:"),
+            "{model}"
+        );
+        let skills_rem = reminders[1];
+        assert!(
+            skills_rem.find("- alpha: A skill").unwrap()
+                < skills_rem.find("- zebra: Z skill").unwrap(),
+            "{model}"
+        );
+        assert!(
+            rem.contains("Hooks configured for this session."),
+            "{model}"
+        );
+        assert!(rem.contains("Today's date is 2026-12-22."), "{model}");
+    }
+}
+
+#[test]
+fn test_claude_target_responses_keeps_native_system_and_role_system() {
+    let mut body = json!({
+        "model": "test",
+        "system": "x-anthropic-billing-header: fp=abc\n# Harness\nThis iteration of Claude is Claude Fable 5.",
+        "messages": [
+            {"role": "system", "content": "# Output Style: Concise\nBe brief.\nConcise output style is active."},
+            {"role": "user", "content": "hi"}
+        ]
+    });
+    convert_to_openai_responses(&mut body, "claude-opus-5").unwrap();
+
+    let instructions = body["instructions"].as_str().unwrap();
+    assert!(!instructions.contains("x-anthropic-billing-header"));
+    assert!(instructions.contains("This iteration of Claude is Claude Fable 5."));
+
+    let rem = body["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(rem.contains("# Output Style: Concise"));
+    assert!(rem.contains("Concise output style is active."));
+}

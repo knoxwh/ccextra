@@ -59,22 +59,12 @@ fn is_claude_55_forced_tool_restricted(model: &str) -> bool {
 /// `*claude*` 模型逐字节直通;清洗保持 Anthropic 结构:字符串/数组形态不变,
 /// 保留块的 `cache_control` 不动。返回是否发生改写。
 pub fn sanitize_passthrough_prompt(body: &mut Value, upstream_model: &str) -> bool {
-    if upstream_model.to_ascii_lowercase().contains("claude") {
+    if super::is_claude_upstream(upstream_model) {
         return false;
     }
     let system_changed = sanitize_system_field(body, upstream_model);
     let messages_changed = sanitize_system_messages(body, upstream_model);
     system_changed || messages_changed
-}
-
-/// 单块文本清洗:先剥 Claude 触发段落,仍为空或纯归属/身份文本 → None(丢弃)
-fn sanitize_system_text(text: &str, upstream_model: &str) -> Option<String> {
-    let cleaned = super::to_openai_responses::strip_claude_system_for_chat(text);
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() || super::is_ignorable_system_text(trimmed, upstream_model) {
-        return None;
-    }
-    Some(trimmed.to_string())
 }
 
 /// 顶层 system(字符串或 text 块数组)
@@ -83,7 +73,7 @@ fn sanitize_system_field(body: &mut Value, upstream_model: &str) -> bool {
         return false;
     };
     match system {
-        Value::String(s) => match sanitize_system_text(&s, upstream_model) {
+        Value::String(s) => match super::sanitize_system_text(&s, upstream_model) {
             Some(cleaned) if cleaned != s => {
                 body["system"] = Value::String(cleaned);
                 true
@@ -100,7 +90,7 @@ fn sanitize_system_field(body: &mut Value, upstream_model: &str) -> bool {
             for mut block in blocks {
                 let is_text = block.get("type").and_then(|t| t.as_str()) == Some("text");
                 if is_text && let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                    match sanitize_system_text(text, upstream_model) {
+                    match super::sanitize_system_text(text, upstream_model) {
                         Some(cleaned) => {
                             if cleaned != text {
                                 block["text"] = Value::String(cleaned);
@@ -130,8 +120,7 @@ fn sanitize_system_field(body: &mut Value, upstream_model: &str) -> bool {
 
 /// messages 内 role=system 项同样清洗;内容清空后整条丢弃(对齐 chat)
 fn sanitize_system_messages(body: &mut Value, upstream_model: &str) -> bool {
-    // 预检:无 role=system 消息直接返回。Claude Code 不发 system 消息,
-    // 避免长会话每请求为找 system 白克隆全量 messages(MB 级)。
+    // 预检:无 role=system 消息直接返回,避免长会话每请求白克隆全量 messages(MB 级)。
     let has_system = body
         .get("messages")
         .and_then(|m| m.as_array())
@@ -153,7 +142,7 @@ fn sanitize_system_messages(body: &mut Value, upstream_model: &str) -> bool {
             continue;
         }
         match msg.get("content").cloned() {
-            Some(Value::String(s)) => match sanitize_system_text(&s, upstream_model) {
+            Some(Value::String(s)) => match super::sanitize_system_text(&s, upstream_model) {
                 Some(cleaned) => {
                     if cleaned != s {
                         msg["content"] = Value::String(cleaned);
@@ -169,7 +158,7 @@ fn sanitize_system_messages(body: &mut Value, upstream_model: &str) -> bool {
                     if item.get("type").and_then(|t| t.as_str()) == Some("text")
                         && let Some(text) = item.get("text").and_then(|t| t.as_str())
                     {
-                        match sanitize_system_text(text, upstream_model) {
+                        match super::sanitize_system_text(text, upstream_model) {
                             Some(cleaned) => {
                                 if cleaned != text {
                                     item["text"] = Value::String(cleaned);
