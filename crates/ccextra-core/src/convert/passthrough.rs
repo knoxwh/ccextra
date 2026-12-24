@@ -9,7 +9,7 @@ use crate::convert::signature::restore_codex_commentary_markers;
 use crate::thinking::{ModelCapability, clamp_effort};
 use serde_json::Value;
 
-/// Claude 直通转换:改 model,并对 Claude 5.5 降级强制 tool_choice
+/// Claude 直通转换:改 model,并对 Claude 5.5/5.6 降级强制 tool_choice
 ///
 /// 输入:归一化后的 anthropic body
 /// 输出:改完 model(及必要时 tool_choice)的 body,其余原样
@@ -22,7 +22,8 @@ pub fn convert_passthrough(body: &mut Value, upstream_model: &str) -> Result<()>
 }
 
 /// 对齐 CPA `1d45a5f3` `NormalizeClaudeToolChoice`:
-/// Claude 5.5(opus/sonnet) 拒强制 `tool_choice`(any/tool),降为 auto。
+/// Claude 5.5/5.6(opus/sonnet) 拒强制 `tool_choice`(any/tool),降为 auto。
+/// 5.6 对齐 CPA `0a50e3490`。
 /// 在直通路径尽早执行,避免上游 400 后再走 unfit 重试。
 fn normalize_claude_55_tool_choice(body: &mut Value, upstream_model: &str) -> bool {
     if !is_claude_55_forced_tool_restricted(upstream_model) {
@@ -45,11 +46,14 @@ fn normalize_claude_55_tool_choice(body: &mut Value, upstream_model: &str) -> bo
 }
 
 /// 对齐 CPA `claude55Model`(ParseSuffix / 去 bracket 后缀后):
-/// 仅 opus/sonnet 5.5,不含 haiku。
+/// 仅 opus/sonnet 5.5 与 5.6,不含 haiku。5.6 对齐 CPA `0a50e3490`。
 fn is_claude_55_forced_tool_restricted(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
     let m = m.split('[').next().unwrap_or(&m);
-    m.starts_with("claude-opus-5-5") || m.starts_with("claude-sonnet-5-5")
+    m.starts_with("claude-opus-5-5")
+        || m.starts_with("claude-sonnet-5-5")
+        || m.starts_with("claude-opus-5-6")
+        || m.starts_with("claude-sonnet-5-6")
 }
 
 /// Claude 直通路径的 system 清洗(对齐 chat / responses)
@@ -575,6 +579,12 @@ mod tests {
                 "claude-opus-5-5-high",
                 json!({"type": "tool", "name": "Bash"}),
             ),
+            ("claude-sonnet-5-6", json!({"type": "any"})),
+            (
+                "claude-opus-5-6-high",
+                json!({"type": "tool", "name": "Bash"}),
+            ),
+            ("claude-sonnet-5-6[1m]", json!({"type": "tool", "name": "Bash"})),
         ] {
             let mut body = json!({
                 "model": "alias",
@@ -599,8 +609,8 @@ mod tests {
 
     #[test]
     fn test_non_claude_55_forced_tool_choice_preserved() {
-        // haiku 5.5 / opus-5 / 非 5.5 不降级
-        for model in ["claude-haiku-5-5", "claude-opus-5", "claude-sonnet-4-6"] {
+        // haiku 5.5/5.6 / opus-5 / 非 5.5 且非 5.6 不降级
+        for model in ["claude-haiku-5-5", "claude-haiku-5-6", "claude-opus-5", "claude-sonnet-4-6"] {
             let mut body = json!({
                 "model": "a",
                 "tool_choice": {"type": "tool", "name": "Bash"},
