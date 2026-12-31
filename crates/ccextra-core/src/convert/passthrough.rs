@@ -584,7 +584,10 @@ mod tests {
                 "claude-opus-5-6-high",
                 json!({"type": "tool", "name": "Bash"}),
             ),
-            ("claude-sonnet-5-6[1m]", json!({"type": "tool", "name": "Bash"})),
+            (
+                "claude-sonnet-5-6[1m]",
+                json!({"type": "tool", "name": "Bash"}),
+            ),
         ] {
             let mut body = json!({
                 "model": "alias",
@@ -610,7 +613,12 @@ mod tests {
     #[test]
     fn test_non_claude_55_forced_tool_choice_preserved() {
         // haiku 5.5/5.6 / opus-5 / 非 5.5 且非 5.6 不降级
-        for model in ["claude-haiku-5-5", "claude-haiku-5-6", "claude-opus-5", "claude-sonnet-4-6"] {
+        for model in [
+            "claude-haiku-5-5",
+            "claude-haiku-5-6",
+            "claude-opus-5",
+            "claude-sonnet-4-6",
+        ] {
             let mut body = json!({
                 "model": "a",
                 "tool_choice": {"type": "tool", "name": "Bash"},
