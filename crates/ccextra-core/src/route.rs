@@ -22,6 +22,8 @@ pub struct RouteDecision {
     pub provider_index: usize,
     pub protocol: Protocol,
     pub upstream_model: String,
+    /// 实际命中的入站模型名（剥离泄漏 `[1m]` 后缀后命中时为剥离后的名称，供 payload 规则与回包预填使用）
+    pub matched_model: String,
 }
 
 impl RouteDecision {
@@ -166,30 +168,65 @@ fn is_wildcard_model(model: &ModelConfig) -> bool {
     model.alias.ends_with('*') || model.name.ends_with('*')
 }
 
+const CLAUDE_CODE_LONG_CONTEXT_SUFFIX: &str = "[1m]";
+
+/// 剥离 Claude Code 客户端上下文选择器泄漏的尾部 `[1m]` 后缀（ASCII 大小写不敏感，
+/// 含重复形式如 `[1M][1m]`；对齐 sub2api `e08d83476` `normalizeClaudeCodeLongContextModel`）。
+/// 剥离后若仅剩空串或空白则返回原值，避免将裸 `"[1m]"` / `" [1m]"` 归约为空。
+pub fn strip_claude_long_context_suffix(model: &str) -> &str {
+    let suffix_len = CLAUDE_CODE_LONG_CONTEXT_SUFFIX.len();
+    let mut trimmed = model;
+    while trimmed.len() > suffix_len {
+        let tail_start = trimmed.len() - suffix_len;
+        if !trimmed.is_char_boundary(tail_start)
+            || !trimmed[tail_start..].eq_ignore_ascii_case(CLAUDE_CODE_LONG_CONTEXT_SUFFIX)
+        {
+            break;
+        }
+        trimmed = &trimmed[..tail_start];
+    }
+    if trimmed.trim().is_empty() {
+        model
+    } else {
+        trimmed
+    }
+}
+
 /// 路由决策:从入站 model 解析到 (provider, protocol, upstream_model)
 ///
 /// 启动时由 [`validate_providers`] 保证 alias 全局唯一。
 /// provider name 允许重复;alias 可等于其他模型的 name(自身 alias==name 也允许)。
-/// 精确阶段跳过通配条目。
+/// 精确阶段跳过通配条目;精确未命中时剥离 Claude Code 尾部 `[1m]`/`[1M]` 后缀再试一次。
 pub fn resolve_route(
     inbound_model: &str,
     providers: &[ProviderConfig],
 ) -> Result<RouteDecision, RouteError> {
+    resolve_exact(inbound_model, providers)
+        .or_else(|| {
+            let normalized = strip_claude_long_context_suffix(inbound_model);
+            (normalized != inbound_model)
+                .then(|| resolve_exact(normalized, providers))
+                .flatten()
+        })
+        .ok_or_else(|| RouteError::ModelNotFound(inbound_model.to_string()))
+}
+
+fn resolve_exact(candidate: &str, providers: &[ProviderConfig]) -> Option<RouteDecision> {
     // alias 优先(Claude Code 主对话发别名);name 兜底(部分内部门如
     // count_tokens 发上游裸名);两者均跳过通配条目
-    find_route(providers, |m| {
-        !is_wildcard_model(m) && m.alias == inbound_model
+    find_route(providers, candidate, |m| {
+        !is_wildcard_model(m) && m.alias == candidate
     })
     .or_else(|| {
-        find_route(providers, |m| {
-            !is_wildcard_model(m) && m.name == inbound_model
+        find_route(providers, candidate, |m| {
+            !is_wildcard_model(m) && m.name == candidate
         })
     })
-    .ok_or_else(|| RouteError::ModelNotFound(inbound_model.to_string()))
 }
 
 fn find_route(
     providers: &[ProviderConfig],
+    matched_model: &str,
     matches: impl Fn(&ModelConfig) -> bool,
 ) -> Option<RouteDecision> {
     providers
@@ -202,6 +239,7 @@ fn find_route(
                 provider_index,
                 protocol: provider.protocol,
                 upstream_model: model.name.clone(),
+                matched_model: matched_model.to_string(),
             })
         })
 }
@@ -575,5 +613,92 @@ models:
             validate_providers(&[relay_wc]),
             Err(RouteError::InvalidWildcardModel(..))
         ));
+    }
+
+    #[test]
+    fn test_strip_claude_long_context_suffix() {
+        assert_eq!(
+            strip_claude_long_context_suffix("gpt-6.3-astra[1m]"),
+            "gpt-6.3-astra"
+        );
+        assert_eq!(strip_claude_long_context_suffix("gpt-5.4[1M]"), "gpt-5.4");
+        assert_eq!(
+            strip_claude_long_context_suffix("gpt-5.4[1M][1m]"),
+            "gpt-5.4"
+        );
+        assert_eq!(
+            strip_claude_long_context_suffix("gpt-5.4[1m]-preview"),
+            "gpt-5.4[1m]-preview"
+        );
+        assert_eq!(strip_claude_long_context_suffix("[1m]"), "[1m]");
+        assert_eq!(strip_claude_long_context_suffix(" [1m]"), " [1m]");
+        assert_eq!(strip_claude_long_context_suffix("  [1M][1m]"), "  [1M][1m]");
+        assert_eq!(strip_claude_long_context_suffix(""), "");
+        // 多字节 UTF-8 边界安全
+        assert_eq!(strip_claude_long_context_suffix("模型[1m]"), "模型");
+        assert_eq!(strip_claude_long_context_suffix("中文"), "中文");
+    }
+
+    #[test]
+    fn test_resolve_route_strips_claude_long_context_suffix() {
+        let yaml = r#"
+- name: openai-p
+  protocol: openai_responses
+  base_url: "https://example.com"
+  key: sk-test
+  models:
+    - name: gpt-6.3-astra
+      alias: gpt-6.3-astra
+    - name: gpt-6.3-astra-preview
+      alias: gpt-6.3-astra-preview
+    - name: glm-5.3-upstream
+      alias: glm-5.3
+- name: explicit-p
+  protocol: claude
+  base_url: "https://claude.example.com"
+  key: sk-claude
+  models:
+    - name: claude-opus-1m-upstream
+      alias: custom-opus[1m]
+    - name: claude-opus-base
+      alias: custom-opus
+"#;
+        let providers: Vec<ProviderConfig> = yaml_serde::from_str(yaml).unwrap();
+
+        // 大小写与重复 [1m] 后缀均剥离后命中
+        for input in [
+            "gpt-6.3-astra[1m]",
+            "gpt-6.3-astra[1M]",
+            "gpt-6.3-astra[1M][1m]",
+        ] {
+            let route = resolve_route(input, &providers).unwrap();
+            assert_eq!(route.provider, "openai-p");
+            assert_eq!(route.upstream_model, "gpt-6.3-astra");
+            assert_eq!(route.matched_model, "gpt-6.3-astra");
+        }
+
+        // alias 映射场景:matched_model 为剥离后的别名,upstream_model 为映射后上游名
+        let mapped = resolve_route("glm-5.3[1m]", &providers).unwrap();
+        assert_eq!(mapped.upstream_model, "glm-5.3-upstream");
+        assert_eq!(mapped.matched_model, "glm-5.3");
+
+        // name 兜底同样支持剥离 [1m]
+        let by_name = resolve_route("glm-5.3-upstream[1M]", &providers).unwrap();
+        assert_eq!(by_name.upstream_model, "glm-5.3-upstream");
+        assert_eq!(by_name.matched_model, "glm-5.3-upstream");
+
+        // 显式配置的 [1m] 别名精确优先,不被剥离覆盖
+        let explicit = resolve_route("custom-opus[1m]", &providers).unwrap();
+        assert_eq!(explicit.upstream_model, "claude-opus-1m-upstream");
+        assert_eq!(explicit.matched_model, "custom-opus[1m]");
+
+        // 中间位置的 [1m]、裸 [1m]、前导空白+[1m] 均不错误剥离
+        for miss in ["gpt-6.3-astra[1m]-preview", "[1m]", " [1m]"] {
+            let err = resolve_route(miss, &providers).unwrap_err();
+            assert!(
+                matches!(err, RouteError::ModelNotFound(ref m) if m == miss),
+                "unexpected error for {miss:?}: {err:?}"
+            );
+        }
     }
 }

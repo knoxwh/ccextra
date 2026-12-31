@@ -135,16 +135,15 @@ pub(crate) async fn prepare_message_request(
     let mut body_json: Value = serde_json::from_slice(body_bytes)
         .map_err(|e| AppError::bad_request(format!("请求体 JSON 解析失败: {e}")))?;
 
-    // 1. 入站 model(复制为 String,避免借用 body_json 阻碍后续可变借用)
-    let model = body_json
+    // 1. 入站 model
+    let raw_model = body_json
         .get("model")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| AppError::bad_request("缺少 model 字段"))?
-        .to_string();
+        .ok_or_else(|| AppError::bad_request("缺少 model 字段"))?;
 
     // 2. 路由决策(基于不可变配置快照,无须持锁)
     let providers = &config_snapshot.providers;
-    let route = resolve_route(&model, providers)?;
+    let route = resolve_route(raw_model, providers)?;
     let payload_rules = &config_snapshot.payload_rules;
 
     // 3. 归一化第一遍(按协议:claude 直通全量 / 其他转换前精简)
@@ -314,7 +313,12 @@ pub(crate) async fn prepare_message_request(
     }
 
     // 5. payload 参数覆盖
-    apply_payload_overrides(&mut body_json, &model, route.protocol, payload_rules);
+    apply_payload_overrides(
+        &mut body_json,
+        &route.matched_model,
+        route.protocol,
+        payload_rules,
+    );
 
     let outbound_model =
         resolve_outbound_model(&mut body_json, &route.upstream_model, route.protocol);
@@ -472,6 +476,7 @@ pub(crate) async fn prepare_message_request(
         .await
         .map_err(AppError::new)?;
 
+    let inbound_model: Arc<str> = Arc::from(route.matched_model.as_str());
     Ok(PreparedMessageRequest {
         route,
         body_json,
@@ -494,7 +499,7 @@ pub(crate) async fn prepare_message_request(
         estimated_input_tokens,
         tool_names,
         replay,
-        inbound_model: Arc::from(model.as_str()),
+        inbound_model,
         token_scope: session_id
             .map(|session| (Arc::clone(&state.last_input_tokens), session.to_string())),
         drift_usage_scope: drift_parent_for_usage.map(|parent| (state.drift.clone(), parent)),

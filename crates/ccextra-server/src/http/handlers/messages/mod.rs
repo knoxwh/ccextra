@@ -169,6 +169,7 @@ mod tests {
                 provider_index: 0,
                 protocol: Protocol::OpenAiResponses,
                 upstream_model: "gpt-test".into(),
+                matched_model: "gpt-test".into(),
             },
             body_json,
             encoded_body: Bytes::new(),

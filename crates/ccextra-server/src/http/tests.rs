@@ -3561,3 +3561,164 @@ async fn test_openai_route_drift_detector_preserves_metadata_user_id_session() {
         .expect("parent drift should be observed via pre-conversion cc_session");
     assert_eq!(parent, format!("claude-code:{session_id}"));
 }
+
+/// /v1/messages 剥离 Claude Code 尾部 [1m]/[1M] 后缀（对齐 sub2api e08d83476）：
+/// 出站 body.model、精确 payload 规则、以及上游省略 response.model 时的 message_start.message.model 均保持剥离结果；
+/// 中间位置的 [1m]、裸 [1m] 与空白+[1m] 保持 404 不误剥离。
+#[tokio::test]
+async fn test_messages_strips_claude_code_long_context_suffix() {
+    let thin_sse = concat!(
+        "event: response.created\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1m\"}}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1m\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n"
+    );
+
+    let cases = [
+        (
+            "lowercase",
+            "gpt-6.3-astra[1m]",
+            "gpt-6.3-astra",
+            "gpt-6.3-astra",
+            false,
+        ),
+        ("uppercase", "gpt-5.4[1M]", "gpt-5.4", "gpt-5.4", false),
+        ("duplicated", "gpt-5.4[1M][1m]", "gpt-5.4", "gpt-5.4", false),
+        (
+            "mapped_alias",
+            "glm-5.3[1m]",
+            "glm-5.3-upstream",
+            "glm-5.3",
+            true,
+        ),
+    ];
+
+    for (name, inbound, want_upstream, want_response, want_tier) in cases {
+        let (server, captured) =
+            spawn_captured_sse_server("/responses", StatusCode::OK, thin_sse).await;
+        let state = mock_state();
+        let provider: ProviderConfig = yaml_serde::from_str(&format!(
+            r#"
+name: responses-1m
+protocol: openai_responses
+base_url: "{}"
+key: sk-test
+proxy_url: "direct"
+models:
+  - name: gpt-6.3-astra
+    alias: gpt-6.3-astra
+  - name: gpt-5.4
+    alias: gpt-5.4
+  - name: glm-5.3-upstream
+    alias: glm-5.3
+"#,
+            server.url
+        ))
+        .unwrap();
+        {
+            let mut cfg = state.config.write().await;
+            let snapshot = Arc::make_mut(&mut cfg);
+            snapshot.providers.push(provider);
+            snapshot.payload_rules = yaml_serde::from_str(
+                "- models: ['glm-5.3']\n  protocol: openai_responses\n  params:\n    service_tier: priority\n",
+            )
+            .unwrap();
+            PayloadRule::compile_all(&mut snapshot.payload_rules).unwrap();
+        }
+
+        let req = Request::builder()
+            .uri("/v1/messages")
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "model": inbound,
+                    "max_tokens": 32,
+                    "stream": true,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "case={name}");
+        assert_eq!(
+            captured.body()["model"],
+            want_upstream,
+            "case={name} upstream model"
+        );
+        if want_tier {
+            assert_eq!(
+                captured.body()["service_tier"],
+                "priority",
+                "case={name} exact payload rule should match normalized model"
+            );
+        }
+        let body_bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let sse_text = std::str::from_utf8(&body_bytes).unwrap();
+        let (_, after) = sse_text
+            .split_once("event: message_start\ndata: ")
+            .expect("message_start 应存在");
+        let start_line = after.lines().next().unwrap();
+        let start_json: Value = serde_json::from_str(start_line).unwrap();
+        assert_eq!(
+            start_json["message"]["model"], want_response,
+            "case={name} response message.model"
+        );
+    }
+
+    // 不可剥离形态:仍返回 404
+    for bad in ["gpt-5.4[1m]-preview", "[1m]", " [1m]"] {
+        let state = mock_state();
+        let req = Request::builder()
+            .uri("/v1/messages")
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "model": bad,
+                    "max_tokens": 32,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app(state).oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "bad model {bad:?} 应返回 404"
+        );
+    }
+}
+
+/// /v1/messages/count_tokens 同样支持剥离尾部 [1m] 后缀并按映射上游名转发。
+#[tokio::test]
+async fn test_count_tokens_strips_claude_code_long_context_suffix() {
+    let (server, captured) = spawn_captured_server(
+        "/v1/messages/count_tokens",
+        StatusCode::OK,
+        r#"{"input_tokens":123}"#.to_string(),
+    )
+    .await;
+    let state = mock_state();
+    Arc::make_mut(&mut *state.config.write().await).providers[0]
+        .set_base_url_for_test(server.url.clone());
+
+    let req = Request::builder()
+        .uri("/v1/messages/count_tokens")
+        .method("POST")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({"model": "test-opus[1M][1m]", "messages": []}).to_string(),
+        ))
+        .unwrap();
+    let resp = app(state).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(captured.body()["model"], "claude-opus-5");
+    let body = to_bytes(resp.into_body(), 1024).await.unwrap();
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["input_tokens"], 123);
+}
